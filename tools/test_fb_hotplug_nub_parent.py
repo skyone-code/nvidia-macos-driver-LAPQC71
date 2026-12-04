@@ -5,14 +5,17 @@ Every framebuffer instance refused to start at boot (nothing to drive), so IOKit
 getProvider() returned nothing; the hot-plug path then walked no nubs ("0 idle nub(s) matched again") and the monitor
 stayed dark until a restart. The parent service is remembered before anything can fail. The real helper is compiled
 from nvrm-fb-safety.h and the call sites are checked in nvrm-fb.cpp; the control is the old lookup (provider only)."""
-import pathlib, subprocess, tempfile
+import pathlib, re, subprocess, tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
 src = (root / 'kexts/NVRMFB/fb/nvrm-fb.cpp').read_text()
 assert 'nvrmPickNubParent<IOService>(nub0 ? nub0->getProvider() : nullptr, gNubParent)' in src, 'hotplugFire does not fall back to the remembered parent'
 start = src.index('static thread_call_t gHotplug = nullptr;')
 assert 'gNubParent = provider->getProvider()' in src
-# remembered in start(), before kapiInit() can fail
-assert src.index('gNubParent = provider->getProvider()') < src.index('bool kapiOk = kapiInit();'), 'parent remembered too late'
+# remembered in start(), before kapiInit() can fail. The call site's spelling is not fixed: the 4.43 port made it
+# `const bool kapiOk = kapiInit() && configureControllerIdentity(provider);`, so match the call itself.
+kapi = re.search(r'kapiOk = kapiInit\(\)', src)
+assert kapi, 'kapiInit() call site not found'
+assert src.index('gNubParent = provider->getProvider()') < kapi.start(), 'parent remembered too late'
 fixture = r'''
 #include <cassert>
 #include <cstdio>
