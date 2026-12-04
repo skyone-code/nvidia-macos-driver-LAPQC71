@@ -39,7 +39,7 @@ struct Kms {
 };
 struct NVRMNVDAFramebuffer {
     Kms *fKms=nullptr;void *fDev=this;unsigned fDisplay=1,fIndex=0;
-    NvU32 fW=0,fH=0,fScalerMaxW=0,fScalerMaxH=0,fRasterMaxW=0;
+    NvU32 fW=0,fH=0,fScalerMaxW=0,fScalerMaxH=0,fRasterMaxW=0,fPanelW=0,fPanelH=0;
     NvU64 fSize=0,fAllocSize=0,fModesAllocSize=0;
     void computeScanoutCaps(NvU32 pitchAlign);
 };

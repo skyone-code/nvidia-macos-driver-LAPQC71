@@ -48,6 +48,9 @@ static inline thread_call_t nvrmfbCall(thread_call_func_t fn, thread_call_param_
 #include "nvrm-hud.h"
 #include "nvrm-fb-safety.h"
 #include "nvrmfb_scanout_reserve.h"
+#include "nvrmfb_scaled_desktop.h"
+#include "nvrmfb_start_rate.h"
+#include "nvrmfb_derived_rates.h"
 #include <IOKit/i2c/IOI2CInterface.h>
 #include "../nvrm_ddc_abi.h"
 #include "../../NVRM/nvrm_display_identity.h"
@@ -636,6 +639,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     unsigned long long fScalerLimit = 0;   // learned head-scaler load limit (nvrmScalerLoad), 0 = none known
     bool trialScaledMode(const IODetailedTimingInformationV2 &d);
     void probeScalerLimit();
+    bool fTimingCapsPublished = false;   // publishTimingCaps ran (the EDID may arrive later and change the range)
     bool fHdrCapable = false, fHdrActive = false, fScan30 = false, fHdrMetaSet = false; unsigned fHdrMaxLumCode = 0;
     struct NvKmsHDRStaticMetadata fHdrMeta = {};
     IOReturn setHdrMeta(const void *meta);
@@ -690,6 +694,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     IODisplayModeID fCurId = 1;
     struct NvKmsKapiDisplayMode fBootMode = {};
     NvU32 fBootW = 0, fBootH = 0, fBootPitch = 0;
+    NvU32 fPanelW = 0, fPanelH = 0;   // the panel's largest validated raster, whatever the firmware lit it at
     NvU32 fRasterW = 0, fRasterH = 0;
     // The gamma table WindowServer last set (Night Shift, True Tone, ColorSync calibration, fades), in NVKMS's output-LUT
     // form. Every modeset carries it so a mode change does not drop it; setGammaTable commits it on its own.
@@ -732,6 +737,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool edidModeFor(const IODetailedTimingInformationV2 *d, struct NvKmsKapiDisplayMode *m);
     unsigned addKmsRefreshModes(unsigned n);
     unsigned addDsrModes(unsigned n);
+    unsigned addDerivedRateModes(unsigned n);
     unsigned addRotatedDesktops(unsigned n);
     void computeScanoutCaps(NvU32 pitchAlign);
     unsigned fEdidHits = 0;
@@ -871,6 +877,8 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool fSysSlept = false;               // NVRM put the GPU in standby since this framebuffer last powered on
 
     thread_call_t fGpuWake = nullptr;
+    unsigned fWakeRetries = 0;   // refused display wakes retried since the last good one (bounded, see wakeRetry)
+    void wakeRetry();
     static void gpuWakeFire(thread_call_param_t p0, thread_call_param_t);
     bool rmGpuReady();
     void familyDidWake();
@@ -1597,6 +1605,42 @@ bool NVRMNVDAFramebuffer::kapiInit()
               gBootMode.timings.hVisible, gBootMode.timings.vVisible,
               fMode.timings.hVisible, fMode.timings.vVisible);
     }
+    if (!fStandby) {   // boot-arg nvfbhz=N: start on the preferred raster's highest NVKMS-validated refresh rate <= N instead of the
+        // EDID-preferred one, so WindowServer's first modeset is already that rate (nvrmfb_start_rate.h, issue #93).
+        UInt32 wantHz = 0;
+        if (PE_parse_boot_argn("nvfbhz", &wantHz, sizeof wantHz) && wantHz >= 24) {
+            const NvU64 pt = (NvU64)fMode.timings.hTotal * fMode.timings.vTotal;
+            const NvU32 prefHz = pt ? (NvU32)((fMode.timings.pixelClockHz + pt / 2) / pt) : 0;
+            // On the heap: 256 modes are ~20 KB, and as locals they sat in kapiInit's frame on EVERY start (the compiler
+            // reserves a block's locals for the whole function). kapiInit runs on IOConfigThread's 16 KB kernel stack:
+            // as locals they overran it and the driver's start panicked in the stack probe.
+            unsigned *rates = (unsigned *)IOMallocZero(256 * sizeof *rates);
+            struct NvKmsKapiDisplayMode *cand = (struct NvKmsKapiDisplayMode *)IOMallocZero(256 * sizeof *cand);
+            if (!rates || !cand) {
+                if (rates) IOFree(rates, 256 * sizeof *rates);
+                if (cand) IOFree(cand, 256 * sizeof *cand);
+                FBLOG("nvfbhz=%u: no memory for the mode list; keeping the EDID-preferred rate", (unsigned)wantHz);
+            } else {
+                for (NvU32 i = 0; i < 256; i++) {
+                    struct NvKmsKapiDisplayMode m = {}; NvBool valid = NV_FALSE, preferred = NV_FALSE;
+                    int r = fKms->getDisplayMode(fDev, fDisplay, i, &m, &valid, &preferred);
+                    if (r < 0) break;
+                    if (r == 0 || !valid) continue;
+                    const struct NvKmsKapiDisplayModeTimings &k = m.timings;
+                    if (k.hVisible != fMode.timings.hVisible || k.vVisible != fMode.timings.vVisible) continue;
+                    if (k.flags.interlaced || k.flags.doubleScan || !k.pixelClockHz || k.hTotal <= k.hVisible || k.vTotal <= k.vVisible) continue;
+                    const NvU64 tot = (NvU64)k.hTotal * k.vTotal;
+                    rates[i] = (unsigned)((k.pixelClockHz + tot / 2) / tot); cand[i] = m;
+                }
+                const unsigned pickHz = nvrmfb_start_rate(rates, 256, prefHz, wantHz);
+                if (pickHz != prefHz)
+                    for (unsigned i = 0; i < 256; i++) if (rates[i] == pickHz) { fMode = cand[i]; break; }
+                FBLOG("nvfbhz=%u: display 0x%x starts at %ux%u @%u Hz (EDID-preferred %u Hz)", (unsigned)wantHz, fDisplay,
+                      fMode.timings.hVisible, fMode.timings.vVisible, pickHz, (unsigned)prefHz);
+                IOFree(rates, 256 * sizeof *rates); IOFree(cand, 256 * sizeof *cand);
+            }
+        }
+    }
     fW = fMode.timings.hVisible; fH = fMode.timings.vVisible;
     {
         const struct NvKmsKapiDisplayModeTimings &k5t = fMode.timings;
@@ -2110,6 +2154,7 @@ void NVRMNVDAFramebuffer::takeEdid(const NvU8 *src, NvU32 size)
     nvrmEdidPanelSizeMm(fEdid, fEdidSize, &fEdidMmW, &fEdidMmH);
     if (!nvrmEdidVerticalRange(fEdid, fEdidSize, &fVrrMinHz, &fVrrMaxHz)) fVrrMinHz = fVrrMaxHz = 0;
     fHdrCapable = nvrmEdidHdrPq(fEdid, fEdidSize, &fHdrMaxLumCode);
+    if (fTimingCapsPublished) publishTimingCaps();   // the HDR 10 bpc offer depends on this answer
     if (fEdidSize < 128) return;
     bool twin = false;
     for (int k = 0; k < gNDpy && !twin; k++) {
@@ -4333,7 +4378,7 @@ void NVRMNVDAFramebuffer::computeScanoutCaps(NvU32 pitchAlign)
     if (mh < fH) mh = fH;
     if (mw > 7680) mw = 7680;        // Blackwell/Ada scanout ceiling; above this NVKMS validates nothing anyway
     if (mh > 4320) mh = 4320;
-    fScalerMaxW = mw; fScalerMaxH = mh; fRasterMaxW = mw;
+    fScalerMaxW = mw; fScalerMaxH = mh; fRasterMaxW = mw; fPanelW = mw; fPanelH = mh;
     // nvfbhidpi=1 (opt-in, 2.0.5): HiDPI "looks like" modes are backed by a desktop up to twice the panel's raster
     // (2560x1600 panel, looks like 1440x900 -> 2880x1800 desktop) that NVKMS scales down to the raster, the way NVIDIA's
     // driver separates ViewportIn from ViewportOut. Capped at the largest raster, every such desktop was refused as
@@ -4624,7 +4669,8 @@ IOReturn NVRMNVDAFramebuffer::validateDetailedTiming(void *description, IOByteCo
         NvU32 rw = 0, rh = 0; dtRasterTurned(d, &rw, &rh);
         if (!d->horizontalScaled || !d->verticalScaled) why = "one scaled axis";
         else if ((d->scalerFlags & kIOScaleRotateFlags) && !nvrmRotatedDesktopOk(gRotScale, d->horizontalScaled, d->verticalScaled, rw, rh)) why = "scaled rotated desktop";
-        else if ((d->horizontalScaled > rw || d->verticalScaled > rh) && (d->horizontalActive != fBootW || d->verticalActive != fBootH))
+        else if ((d->horizontalScaled > rw || d->verticalScaled > rh) &&
+                 !nvrmfb_scaled_desktop_raster_ok(d->horizontalActive, d->verticalActive, fBootW, fBootH, fPanelW, fPanelH))
             why = "desktop larger than a raster smaller than the panel";
         else if (d->horizontalActive > fScalerMaxW || d->verticalActive > fScalerMaxH) why = "raster larger than the scanout allocation";
         else if (fScalerLimit) {   // the head already refused a scaled mode this heavy
@@ -4890,6 +4936,35 @@ unsigned NVRMNVDAFramebuffer::addRotatedDesktops(unsigned n)
 // rate the panel runs at its native raster, desktops of 1.20x to 4.00x the pixel count that the head scales down. Only sizes
 // that fit the scaler cap and the scanout memory, and only where macOS did not already list that desktop at that rate. IDs are
 // 0x20000 | factor << 12 | refresh rate, below Apple's reserved 0x80000000 range and stable across calls.
+// Derived refresh rates (boot-arg nvfbderived=1, opt-in): for each unscaled timing of 100 Hz or more, the same timing with the
+// pixel clock divided by 2 and by 4, unless the panel or macOS already lists that size at that rate. See nvrmfb_derived_rates.h.
+unsigned NVRMNVDAFramebuffer::addDerivedRateModes(unsigned n)
+{
+    const unsigned cap = sizeof fDT / sizeof fDT[0], base = n;
+    for (unsigned s = 0; s < base; s++) {
+        const IODetailedTimingInformationV2 src = fDT[s];
+        if (src.horizontalScaled || src.verticalScaled || !src.pixelClock) continue;
+        const UInt64 ht = (UInt64)src.horizontalActive + src.horizontalBlanking, vt = (UInt64)src.verticalActive + src.verticalBlanking;
+        for (unsigned div = 2; div <= 4 && n < cap; div += 2) {
+            const UInt64 pclk = nvrmDerivedPclk(src.pixelClock, ht, vt, div);
+            if (!pclk) continue;
+            const unsigned hz = nvrmRateHz(pclk, ht, vt);
+            bool listed = false;
+            for (unsigned j = 0; j < n && !listed; j++) {
+                const IODetailedTimingInformationV2 &d = fDT[j];
+                if (d.horizontalActive != src.horizontalActive || d.verticalActive != src.verticalActive || d.horizontalScaled || d.verticalScaled) continue;
+                const unsigned dhz = nvrmRateHz(d.pixelClock, (UInt64)d.horizontalActive + d.horizontalBlanking, (UInt64)d.verticalActive + d.verticalBlanking);
+                if (dhz + 1 >= hz && dhz <= hz + 1) listed = true;
+            }
+            if (listed) continue;
+            IODetailedTimingInformationV2 b = src;
+            b.pixelClock = pclk; b.detailedTimingModeID = nvrmDerivedModeId(div, hz);
+            fDT[n++] = b;
+        }
+    }
+    if (n != base) FBLOG("fb%u: %u derived refresh rate(s) added (nvfbderived=1)", fIndex, n - base);
+    return n;
+}
 unsigned NVRMNVDAFramebuffer::addDsrModes(unsigned n)
 {
     const unsigned cap = sizeof fDT / sizeof fDT[0], base = n;
@@ -4970,6 +5045,7 @@ IOReturn NVRMNVDAFramebuffer::setDetailedTimings(OSArray *array)
     fNewIdOnce = 0;
     n = addKmsRefreshModes(n);
     { UInt32 dsr = 0; if (PE_parse_boot_argn("nvfbdsr", &dsr, sizeof dsr) && dsr) n = addDsrModes(n); }
+    { UInt32 der = 0; if (PE_parse_boot_argn("nvfbderived", &der, sizeof der) && der) n = addDerivedRateModes(n); }   // opt-in, #478
     n = addRotatedDesktops(n);
     if (gSurroundMask && !fHidden) { const unsigned s = addSurroundMode(0); if (s) n = s; }   // a surround group offers its combined mode only
     fNDT = n;
@@ -5021,6 +5097,7 @@ IOReturn NVRMNVDAFramebuffer::setDetailedTimings(OSArray *array)
 }
 void NVRMNVDAFramebuffer::publishTimingCaps()
 {
+    fTimingCapsPublished = true;
     IODisplayScalerInformation si; nvu_zero(&si, sizeof si);
     si.scalerFeatures = kIOScaleCanUpSamplePixels | kIOScaleCanDownSamplePixels | kIOScaleCanRotate;
     const NvU32 maxPx = fScalerMaxW > fScalerMaxH ? fScalerMaxW : fScalerMaxH;
@@ -5046,7 +5123,7 @@ void NVRMNVDAFramebuffer::publishTimingCaps()
     r.minVerticalSyncOffsetClocks = 0;  r.maxVerticalSyncOffsetClocks = 8192;
     r.minVerticalPulseWidthClocks = 1;  r.maxVerticalPulseWidthClocks = 8192;
     r.maxNumLinks = 1; r.minLink0PixelClock = 25000; r.maxLink0PixelClock = 1200000;
-    r.supportedPixelEncoding = kIORangePixelEncodingRGB444; r.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8;
+    r.supportedPixelEncoding = kIORangePixelEncodingRGB444; r.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8 | (nvrmOffer10Bpc(gTenBit, gHdrOn, fHdrCapable) ? kIORangeBitsPerColorComponent10 : 0);
     r.supportedColorimetryModes = kIORangeColorimetryNativeRGB | kIORangeColorimetrysRGB; r.supportedDynamicRangeModes = kIORangeDynamicRangeSDR;
     if (gHdrOn && fHdrCapable) {   // a PQ-capable display: HDR10 timings in BT.2020/BT.2100 are offered next to the SDR ones
         r.supportedColorimetryModes |= kIORangeColorimetryBT2020 | kIORangeColorimetryBT2100;
@@ -5284,7 +5361,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vramtest_mode, CTLFLAG_RW | CTLFLAG_LOCKED, 
 static int gFlipInterval = 1;
 // gFlipLatch and the counters are defined above submitConfig, where the completion wait drives them.
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_latch, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlipLatch, 0, "1 = a committed flip waits for its completion before a surface retires (0 = debug bypass, 2 = deferred: the next submit verifies it)");
-SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_latch_auto, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlipLatchAuto, 0, "1 = at 357 Hz and above latch mode 1 runs as 2 (deferred); 0 = always wait");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_latch_auto, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlipLatchAuto, 0, "1 = at 143 Hz and above latch mode 1 runs as 2 (deferred); 0 = always wait");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_latch_deferred, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipLatchDeferred, 0, "flips verified by the next submit instead of waited for");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_latch_waits, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipLatchWaits, 0, "flips that waited for completion");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_guard_cleared, CTLFLAG_RD | CTLFLAG_LOCKED, &gGuardCleared, 0, "1 once the boot guard was cleared this boot");
@@ -6051,7 +6128,7 @@ bool NVRMNVDAFramebuffer::setHeadPower(bool awake)
         }
         const bool ok = reflip();
         // A rejected wake must remain retryable on the next power request.
-        if (ok) { fHeadSlept = false; publishDisplayAudioProperties(); }
+        if (ok) { fHeadSlept = false; fWakeRetries = 0; publishDisplayAudioProperties(); }
         FBLOG("display wake: head %u mode and surface committed again -> %s (rc %d)", fHead, ok ? "ok" : "FAILED", fReflipRc);
         return ok;
     }
@@ -6074,7 +6151,9 @@ IOReturn NVRMNVDAFramebuffer::setPowerState(unsigned long ordinal, IOService *de
         fPowerOn = true;
         // a failed wake stays retryable (fHeadSlept kept) but WindowServer is still told the display is on, as 1.14.7 did:
         // without the notification it never redraws, and the head can sit black with nothing left to retry it (review)
-        (void)setHeadPower(true);
+        // Field logs (7 machines, 171 refused wakes, always rc -1): NVKMS answered "ioctl 9 refused ... pm running" because it
+        // had not finished its own resume yet, and nothing tried again, so the head stayed dark until the next sleep.
+        if (!setHeadPower(true)) wakeRetry();
         // A system sleep cleared pagingState (IOGraphics' system work, with kIOFBNotifyWillSleep to every client).
         // This override replaces IOFramebuffer::setPowerState, so the family's wake work never runs, and
         // handleEvent() does nothing off the controller's power thread - so no client ever saw kIOFBNotifyDidWake,
@@ -6087,6 +6166,7 @@ IOReturn NVRMNVDAFramebuffer::setPowerState(unsigned long ordinal, IOService *de
     } else {
         handleEvent(kIOFBNotifyWillPowerOff);
         fPowerOn = false;
+        fWakeRetries = 0;   // each sleep gets its own wake retries
         (void)setHeadPower(false);
     }
     return kIOPMAckImplied;
@@ -6189,8 +6269,23 @@ void NVRMNVDAFramebuffer::gpuWakeFire(thread_call_param_t p0, thread_call_param_
         FBLOG("GPU back: head %u left as is (slept %u, power %u)", me->fHead, (unsigned)me->fHeadSlept, (unsigned)me->fPowerOn);
         return;
     }
-    const bool ok = me->setHeadPower(true);   // a rejected wake stays retryable on the next power request
+    const bool ok = me->setHeadPower(true);   // a rejected wake is retried by wakeRetry, then on the next power request
     FBLOG("GPU back: head %u re-lit -> %s", me->fHead, ok ? "ok" : "FAILED");
+    if (!ok) me->wakeRetry();
+}
+// A refused wake commit is tried again 250, 500, 1000, 2000, 2000 ... ms later, at most 8 times per sleep, through the same
+// path as the GPU-back callback (it only acts while the head is still marked asleep and the display is powered).
+void NVRMNVDAFramebuffer::wakeRetry()
+{
+    if (!fGpuWake || !fHeadSlept || OSAddAtomic(0, &fStopping) || fWakeRetries >= 8) {
+        if (fHeadSlept && fWakeRetries >= 8) FBLOG("display wake: head %u still refused after %u tries - left for the next power request", fHead, fWakeRetries);
+        return;
+    }
+    const unsigned ms = 250u << (fWakeRetries < 3 ? fWakeRetries : 3);
+    fWakeRetries++;
+    uint64_t deadline; clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+    FBLOG("display wake: head %u refused, try %u in %u ms", fHead, fWakeRetries, ms);
+    scheduleCall(fGpuWake, deadline);
 }
 IOReturn NVRMNVDAFramebuffer::setAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t value)
 {
