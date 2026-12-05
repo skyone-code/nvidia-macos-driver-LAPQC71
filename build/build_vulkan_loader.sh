@@ -28,4 +28,6 @@ cp "$L" "$OUT/libvulkan.1.dylib"
 cp "$W/Vulkan-Loader/LICENSE.txt" "$OUT/Vulkan-Loader-LICENSE.txt"
 lipo -archs "$OUT/libvulkan.1.dylib" | grep -qx x86_64 || { echo "STOP: not x86_64"; exit 3; }
 vtool -show-build "$OUT/libvulkan.1.dylib" | awk '/minos/{print "minos " $2; exit}'
+# WindowServer maps the loader in a code-signing-enforcing context; ship it signed like the upstream package does.
+codesign --force --sign - "$OUT/libvulkan.1.dylib"
 echo "Vulkan-Loader $TAG $LOADER_SHA sha256 $(shasum -a 256 "$OUT/libvulkan.1.dylib" | cut -c1-64)"

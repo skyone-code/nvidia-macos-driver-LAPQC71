@@ -22,3 +22,6 @@ xcrun clang++ -arch x86_64 -mmacosx-version-min=${MINVER:-15.0} -fapple-kext -no
 bash "$(dirname "$0")/warn_ceiling.sh" nvrmfb-link "$(grep -c 'warning' "$OUT/fbld.err")" "$OUT/fbld.err" || exit 4
 cp "$SRC/NVRMFB/fb/Info.plist" "$OUT/NVRMFB.kext/Contents/Info.plist"
 echo "NVRMFB $(md5 -q "$OUT/NVRMFB.kext/Contents/MacOS/NVRMFB") $(stat -f %z "$OUT/NVRMFB.kext/Contents/MacOS/NVRMFB") B, warnings $(grep -c ': warning:' "$OUT/fb.err")"
+
+# Sign the kext bundle for consistency with NVRM.kext (kernel load tolerates unsigned here, but ship signed).
+codesign --force --sign - "$OUT/NVRMFB.kext" && codesign --verify --strict "$OUT/NVRMFB.kext"

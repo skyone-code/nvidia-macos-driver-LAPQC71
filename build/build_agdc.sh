@@ -15,3 +15,6 @@ xcrun clang++ -arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -nostdlib -Xli
 bash "$(dirname "$0")/warn_ceiling.sh" nvrmagdc-link "$(grep -c 'warning' "$B/ld.err")" "$B/ld.err" || exit 4
 cp "$D/Info.plist" "$B/NVRMAGDC.kext/Contents/Info.plist"
 echo "NVRMAGDC $(md5 -q "$B/NVRMAGDC.kext/Contents/MacOS/NVRMAGDC") $(dwarfdump --uuid "$B/NVRMAGDC.kext/Contents/MacOS/NVRMAGDC" | awk '{print $2}')"
+
+# Sign the kext bundle for consistency with NVRM.kext (kernel load tolerates unsigned here, but ship signed).
+codesign --force --sign - "$B/NVRMAGDC.kext" && codesign --verify --strict "$B/NVRMAGDC.kext"

@@ -23,3 +23,6 @@ xcrun clang++ -arch x86_64 -fapple-kext -nostdlib -Xlinker -kext -lkmodc++ -lkmo
 bash "$(dirname "$0")/warn_ceiling.sh" nvaccel-link "$(grep -c 'warning' "$OUT/accelld.err")" "$OUT/accelld.err" || exit 4
 cp "$SRC/accel/Info.plist" "$OUT/NVAccel.kext/Contents/Info.plist"
 echo "NVAccel $(md5 -q "$OUT/NVAccel.kext/Contents/MacOS/NVAccel") $(stat -f %z "$OUT/NVAccel.kext/Contents/MacOS/NVAccel") B  ($(xcrun clang++ --version | head -1))"
+
+# Sign the kext bundle for consistency with NVRM.kext (kernel load tolerates unsigned here, but ship signed).
+codesign --force --sign - "$OUT/NVAccel.kext" && codesign --verify --strict "$OUT/NVAccel.kext"
