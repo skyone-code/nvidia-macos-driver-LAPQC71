@@ -26,7 +26,7 @@
 #   NVK_EXTRA_PATCHES  space-separated names of extra patches in nvk/ applied last (e.g. nvk-upstream-nak)
 #   NVK_REF_EXPORTS optional file with the exported symbols to compare against (one name per line, sorted)
 #
-# The Mesa git must contain the commit in nvk/MESA_BASE (2.9: 90a959eb, mesa-26.3.0-rc3) and, for 2.8, 17ca6174. The tree is exported with git archive, so no .git is
+# The Mesa git must contain the commit in nvk/MESA_BASE (fec8830e, mesa-26.3.1; the 2.9 branch used 90a959eb, mesa-26.3.0-rc3) and, for 2.8, 17ca6174. The tree is exported with git archive, so no .git is
 # present and the binary carries no git sha. Rebuilding is deterministic: the same inputs give the same LC_UUID.
 set -euo pipefail
 

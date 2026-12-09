@@ -2,13 +2,14 @@
 
 ## Mesa base
 
-`nvk/MESA_BASE` is Mesa commit 90a959eb, the mesa-26.3.0-rc3 tag (2.9). 2.8 and 2.8.1 were built on 17ca6174 (2026-10-05, 26.3.0-devel); 32 nouveau commits separate the two and the whole patch chain applies to both without fuzz. The NAK features that matter for compute speed
+`nvk/MESA_BASE` is Mesa commit fec8830e, the mesa-26.3.1 tag. It moved there from 90a959eb (mesa-26.3.0-rc3, the 2.9 base) with the patch chain applying unchanged (CHANGELOG 3.1). 2.8 and 2.8.1 were built on 17ca6174 (2026-10-05, 26.3.0-devel); 32 nouveau commits separate 17ca6174 from 90a959eb and the whole patch chain applies to both without fuzz. The NAK features that matter for compute speed
 are in that base, not behind a future update: the uniform base address on global loads (`uniform_addr`, `set_ureg_addr`,
 `nak_nir_opt_uniform_address`, `nir_opt_offsets` for SM73 and newer), LDSM, and the cooperative-matrix lowering.
-A rebase onto a newer Mesa therefore buys only the upstream commits made since. There are 62 of them touching
-`src/nouveau` (about 930 added and 650 removed lines), and the whole 2.9 patch chain applies to the newer tree without a
-reject. Moving the base would still re-base about 17,600 lines of patches that WindowServer composites through, with no
-card available to validate, so the base stays. The upstream fixes that matter for current cards are carried instead as
+A rebase onto a newer Mesa therefore buys only the upstream commits made since. There were 62 of them touching
+`src/nouveau` (about 930 added and 650 removed lines) when the base was 2.9, and the whole 2.9 patch chain applied to
+that newer tree without a reject. The 2.9 → 26.3.1 move (90a959eb → fec8830e) was taken on the same check: the chain
+applies unchanged. Moving the base further would still re-base about 17,600 lines of patches that WindowServer
+composites through, with no card available to validate, so the base stays at 26.3.1. The upstream fixes that matter for current cards are carried instead as
 `nvk/nvk-upstream-nak.patch` (eleven commits, MIT, listed in the patch header), applied only when
 `NVK_EXTRA_PATCHES=nvk-upstream-nak` is set for `build/build_nvk.sh`:
 
