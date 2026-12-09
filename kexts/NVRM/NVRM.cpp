@@ -8,8 +8,10 @@
 #include "nv-xnu.h"
 #include "nvrm_utilization.h"
 #include "nvrm_bar_limits.h"
+#include "nvrm_bar_move_policy.h"
 #include "nvrm_off_bar.h"
 #include "nvrm_startup_policy.h"
+#include "nvrm_rearm_policy.h"
 #include "nvrm_gpuva_abi.h"
 #include "nvrm_bar_recover.h"
 #include "nvrm_shutdown_plan.h"
@@ -191,6 +193,10 @@ public:
     uint32_t        fHoldCapMs = 120000;   // boot-arg nvrmholdcap (seconds)
     uint32_t        fHoldWaitedMs = 0;     // how long the cap has waited past its first deadline
     thread_call_t   fHoldCapCall = nullptr;
+    // The late-arm watcher (autoGo, #288) can live a day. NVRM::stop sets fStopWatch and waits, bounded, for fWatchRunning to
+    // fall to zero before it shuts the adapter down: the watcher writes nvaccel state, so it must not run under a dead adapter.
+    volatile UInt32 fStopWatch = 0;
+    volatile UInt32 fWatchRunning = 0;
     virtual IOReturn callPlatformFunction(const OSSymbol *fn, bool wait,
                                          void *p1, void *p2, void *p3, void *p4) override;
     virtual IOReturn setPowerState(unsigned long ordinal, IOService *device) override;
@@ -410,6 +416,7 @@ public:
     NvU64 *mapGen() { return &fMapGen; }
     nv_alloc_mapping_list_node_t **mapHeadAtAcquire() { return &fMapHeadAtAcquire; }
     bool isCtl() const { return fIsCtl; }
+    bool hasWork() const { return fHasWork; }
     nv_state_t *nvState();
 protected:
     NVRM *fOwner = NULL;
@@ -1188,6 +1195,28 @@ static bool nvrmDisplayCanAttach()
     return can;
 }
 
+// The display arming: the accelerator's level 1 (retried while it does not take), then level 4, the display controller and its
+// link, then the accelerator's iop. Returns whether level 1 took; ag, k5 and iop are the values read back (-99 when not read).
+// tries is the level-1 budget: the boot path caps it when no head published and nothing is attached (nvrmArmTriesFor), the
+// late arm (#288) writes the full ten.
+static int nvrmArmDisplayStack(int *ag, int *k5, int *iop, unsigned tries)
+{
+    int armed = 0, i;
+    *ag = *k5 = *iop = -99;
+    for (i = 0; i < (int)tries; i++) { nvrmSysW("debug.nvaccelfb", 1); nvrmSysR("debug.nvaccelfb", &armed); if (armed == 1) break; IOSleep(1000); }
+    if (armed == 1) nvrmSysW("debug.nvaccelfb", 4);
+    LOG("auto-go: accelerator level 1 %s after %d tr%s%s", armed == 1 ? "took" : "NEVER took", i + 1, i ? "ies" : "y",
+        armed == 1 ? ", level 4 written" : " — not arming further");
+    if (armed == 1) {
+        nvrmSysW("debug.nvrmfb_agdc_k5", 1);
+        nvrmSysW("debug.nvrmfb_agdc", 1);
+        for (i = 0; i < 25; i++) { nvrmSysR("debug.nvrmfb_agdc", ag); if (*ag == 1 || *ag < 0) break; IOSleep(200); }
+        nvrmSysW("debug.nvaccel_iop", 1);
+        nvrmSysR("debug.nvrmfb_agdc_k5", k5); nvrmSysR("debug.nvaccel_iop", iop);
+    }
+    return armed == 1;
+}
+
 void NVRM::autoGo(void *p0, wait_result_t)
 {
     NVRM *s = (NVRM *)p0;
@@ -1326,19 +1355,8 @@ void NVRM::autoGo(void *p0, wait_result_t)
         if (armBudget < armTries)
             LOG("auto-go: no head published and no display attached - capping the level-1 write at %u tr%s instead of %u",
                 armBudget, armBudget == 1 ? "y" : "ies", armTries);
-        int armed = 0;
-        for (i = 0; i < (int)armBudget; i++) { nvrmSysW("debug.nvaccelfb", 1); nvrmSysR("debug.nvaccelfb", &armed); if (armed == 1) break; IOSleep(1000); }
-        if (armed == 1) nvrmSysW("debug.nvaccelfb", 4);
-        LOG("auto-go: accelerator level 1 %s after %d tr%s%s", armed == 1 ? "took" : "NEVER took", i + 1, i ? "ies" : "y",
-            armed == 1 ? ", level 4 written" : " — not arming further");
         int k5 = -99, ag = -99, iop = -99;
-        if (armed == 1) {
-            nvrmSysW("debug.nvrmfb_agdc_k5", 1);
-            nvrmSysW("debug.nvrmfb_agdc", 1);
-            for (i = 0; i < 25; i++) { nvrmSysR("debug.nvrmfb_agdc", &ag); if (ag == 1 || ag < 0) break; IOSleep(200); }
-            nvrmSysW("debug.nvaccel_iop", 1);
-            nvrmSysR("debug.nvrmfb_agdc_k5", &k5); nvrmSysR("debug.nvaccel_iop", &iop);
-        }
+        const int armed = nvrmArmDisplayStack(&ag, &k5, &iop, armBudget) ? 1 : 0;
         char sum[160];
         snprintf(sum, sizeof sum, "heads 0x%x accel %d agdc %d k5 %d iop %d", mask, armed == 1 ? 4 : 0, ag, k5, iop);
         s->setProperty("nvrm-display", sum);
@@ -1371,6 +1389,49 @@ void NVRM::autoGo(void *p0, wait_result_t)
             int f = -99; nvrmSysW("debug.nvaccel_iop_flip", 1); nvrmSysR("debug.nvaccel_iop_flip", &f);
             LOG("auto-go: flip debug.nvaccel_iop_flip=%d (right after the release)", f);
             s->setProperty("nvrm-flip", f == 1 ? "on" : "FAILED");
+        }
+        // Boot found no head to arm against (a laptop with nothing on its NVIDIA connectors): watch for one and arm when it
+        // appears, the writes #288's reporters made by hand. Polled every 2 s for a day at most; it needs no WindowServer
+        // restart to take effect on a display that was already up, but a framebuffer WindowServer has not seen yet is only
+        // picked up by its next restart, which this does not do on its own (it would close the user's windows).
+        if (!armed) {
+            int polls = 43200, hm = 0, unreadable = 0;
+            NvrmRearm act = kRearmWait;
+            OSIncrementAtomic((volatile SInt32 *)&s->fWatchRunning);
+            while (!s->fStopWatch && (act = nvrmRearmNext(false, hm, polls)) == kRearmWait) {
+                // 20 x 100 ms = the old 2 s poll, but a stop() is answered within 100 ms
+                for (int k = 0; k < 20 && !s->fStopWatch; k++) IOSleep(100);
+                polls--;
+                hm = 0;
+                if (nvrmSysR("debug.nvaccel_heads_published", &hm) != 0) {
+                    hm = 0;
+                    // the accelerator never published its counter (nvaccel off by boot-arg): five minutes of misses is
+                    // an answer, not a reason to poll for a day
+                    if (++unreadable >= 150) { LOG("auto-go: late-arm watcher: debug.nvaccel_heads_published is unreadable; giving up"); act = kRearmDone; break; }
+                } else unreadable = 0;
+            }
+            if (s->fStopWatch) act = kRearmDone;
+            if (act == kRearmNow) {
+                // Late arm = WindowServer is up (the hold was released: early release, or display armed/PARTIAL), so the boot
+                // guard's compare-and-swap above cannot apply. nvrmLateArmAllowed is the guard here: only a stack the boot
+                // arming left untouched (level 1 never took), never a stopped adapter, never one already showing armed.
+                int lv = -99, agdc0 = -99; nvrmSysR("debug.nvaccelfb", &lv); nvrmSysR("debug.nvrmfb_agdc", &agdc0);
+                if (!nvrmLateArmAllowed(s->fStopWatch != 0, lv, agdc0)) {
+                    LOG("auto-go: late arm refused: stopping %u, accelerator level %d, agdc %d (already armed or adapter stopping)", s->fStopWatch, lv, agdc0);
+                    s->setProperty("nvrm-display", "late arm refused: already armed or stopping");
+                    act = kRearmDone;
+                }
+            }
+            if (act == kRearmNow) {
+                LOG("auto-go: a head published after the boot arming found none (mask 0x%x): arming the display stack now", hm);
+                int ag2 = -99, k52 = -99, iop2 = -99;
+                const bool took = nvrmArmDisplayStack(&ag2, &k52, &iop2, 10);
+                char sum2[160];
+                snprintf(sum2, sizeof sum2, "late arm heads 0x%x accel %d agdc %d k5 %d iop %d; restart WindowServer to use it", hm, took ? 4 : 0, ag2, k52, iop2);
+                s->setProperty("nvrm-display", sum2);
+                LOG("auto-go: display stack: %s", sum2);
+            }
+            OSDecrementAtomic((volatile SInt32 *)&s->fWatchRunning);
         }
     }
     s->release();
@@ -1532,6 +1593,12 @@ static bool nvrmBusRangeHasOtherDevices(UInt8 first, UInt8 last, IOPCIDevice *se
 }
 
 // -nvrmkeepbar1: leave a BAR1 the firmware sized above 8 GB at that size (the behaviour before the 8 GB cap)
+// nvrmbar1grow=1 (opt-in, #489): use the fallback BAR1 range when the card's BAR1 must grow, even below 4 GB.
+static bool nvrmBar1GrowArg()
+{
+    uint32_t v = 0;
+    return PE_parse_boot_argn("nvrmbar1grow", &v, sizeof v) && v;
+}
 static bool nvrmKeepBar1Size()
 {
     char nb[8] = { 0 };
@@ -1555,6 +1622,69 @@ static bool nvrmAbove4GRouted(UInt64 ownBar3)
     }
     return above;
 }
+
+// The guard for every place that rewrites the GPU's BARs or the root port window (nvrm_bar_move_policy.h says why): the verbose
+// console is switched off first when it sits in the window being changed, the slot's other functions are let finish matching
+// (a bounded poll of their busy count: IOService::waitQuiet takes the IOKit busy lock and could sit behind this very start) and
+// have memory decode switched off, and the destructor puts both back on every exit path.
+static UInt64 nvrmConsoleBase(void)
+{
+    PE_Video pv; bzero(&pv, sizeof pv);
+    IOPlatformExpert *pe = IOService::getPlatform();
+    return (pe && pe->getConsoleInfo(&pv) == kIOReturnSuccess) ? ((UInt64)pv.v_baseAddr & ~3ull) : 0;
+}
+static bool nvrmVerboseBoot(void) { char vb[8] = { 0 }; return PE_parse_boot_argn("-v", vb, sizeof vb); }
+struct NvrmMoveQuiet {
+    IOPCIDevice *sib[NVRM_MOVE_MAX_SIBLINGS]; UInt16 sibCmd[NVRM_MOVE_MAX_SIBLINGS]; unsigned n;
+    bool consoleOff;
+    NvrmMoveQuiet() : n(0), consoleOff(false) {}
+    void silence(bool inWindow, UInt64 con)
+    {
+        IOPlatformExpert *pe = IOService::getPlatform();
+        if (!inWindow || !pe || consoleOff) return;
+        pe->setConsoleInfo(0, kPEDisableScreen);   // takes the console lock: a draw in flight finishes first
+        consoleOff = true;
+        LOG("bar1: verbose console at 0x%llx is inside the window being changed - silenced for the change", con);
+    }
+    void siblings(IOPCIDevice *self)
+    {
+        IOService *pp = self->getProvider();
+        OSIterator *kids = pp ? pp->getChildIterator(gIOServicePlane) : NULL;
+        if (!kids) return;
+        const UInt8 sb = self->getBusNumber(), sd = self->getDeviceNumber(), sf = self->getFunctionNumber();
+        while (OSObject *e = kids->getNextObject()) {
+            IOPCIDevice *d = OSDynamicCast(IOPCIDevice, e);
+            if (!d || d == self || n >= NVRM_MOVE_MAX_SIBLINGS) continue;
+            if (!nvrmIsSiblingFunction(sb, sd, sf, d->getBusNumber(), d->getDeviceNumber(), d->getFunctionNumber())) continue;
+            d->retain();
+            // Up to 2 s for a function that is still being matched; after that the change goes ahead with its decode off.
+            for (UInt64 w = 0; d->getBusyState() != 0 && w < NVRM_MOVE_SIBLING_WAIT_NS / 10000000ULL; w++) IOSleep(10);
+            if (d->getBusyState() != 0)
+                LOG("bar1: function %u of the slot still matching after %llu ms - changing anyway", (unsigned)d->getFunctionNumber(), NVRM_MOVE_SIBLING_WAIT_NS / 1000000ULL);
+            const UInt16 c1 = d->configRead16(0x04);
+            d->configWrite16(0x04, nvrmSiblingCmdQuiet(c1));
+            sib[n] = d; sibCmd[n++] = c1;
+            LOG("bar1: function %u (%04x:%04x) memory decode off for the change (command 0x%04x)", (unsigned)d->getFunctionNumber(),
+                d->configRead16(0x00), d->configRead16(0x02), c1);
+        }
+        kids->release();
+    }
+    void restoreSiblings()
+    {
+        for (unsigned i = 0; i < n; i++) {
+            sib[i]->configWrite16(0x04, nvrmSiblingCmdRestore(sib[i]->configRead16(0x04), sibCmd[i]));
+            sib[i]->release();
+        }
+        n = 0;
+    }
+    void consoleBack()
+    {
+        IOPlatformExpert *pe = IOService::getPlatform();
+        if (consoleOff && pe) pe->setConsoleInfo(0, kPEEnableScreen);
+        consoleOff = false;
+    }
+    ~NvrmMoveQuiet() { restoreSiblings(); consoleBack(); }
+};
 
 bool NVRM::placeLargeBar1()
 {
@@ -1699,7 +1829,8 @@ bool NVRM::placeLargeBar1()
         // Do not invent an address outside that resource or touch live BARs.
         LOG("bar1: advertised host windows exceed CPU/IOKit physical range; keeping firmware BARs untouched");
         return false;
-    } else if (!nvrmFallbackWindowAllowed(fwBar1, newSize, newSize >= (4ULL << 30) && nvrmAbove4GRouted(bar3Old))) {
+    } else if (!nvrmFallbackWindowAllowed(fwBar1, newSize, newSize >= (4ULL << 30) && nvrmAbove4GRouted(bar3Old),
+                                          nvrmBar1GrowArg(), fwBar1Size)) {
         // Its BAR1 is fine where it is: with no 64-bit window in _CRS and BAR1 below 4 GB, nothing above 4 GB is routed,
         // unless the card must grow past 4 GB and other devices already sit above it (see nvrmFallbackWindowAllowed).
         LOG("bar1: no 64-bit window in the host bridge's _CRS and the firmware left BAR1 below 4 GB (0x%llx) - not placing", fwBar1);
@@ -1788,6 +1919,13 @@ bool NVRM::placeLargeBar1()
     LOG("bar1: placing BAR1 %llu MB @0x%llx, BAR3 %llu MB @0x%llx, root port window 0x%llx-0x%llx (was 0x%08x %08x/%08x)",
         bar1Size >> 20, bar1Base, bar3Size >> 20, bar3Base, bar1Base, winEnd, rp24, rp28, rp2c);
 
+    // The slot's other functions and the console are made safe BEFORE the first decode or window write, and put back by the
+    // guard on every exit (NvrmMoveQuiet above; nvrm_bar_move_policy.h says why).
+    NvrmMoveQuiet quiet;
+    const UInt64 con0 = nvrmConsoleBase();
+    const bool consoleInOld = nvrmConsoleInOldBar1(con0, fwBar1, fwBar1Size, nvrmVerboseBoot());
+    quiet.silence(consoleInOld, con0);
+    quiet.siblings(fPCI);
     UInt16 cmd = fPCI->configRead16(0x04);
     NvrmBarUndo undo = {};
     undo.cmd = cmd; undo.resized = newSize != 0; undo.rbCtlOff = rbCtlOff; undo.rbCtlOld = rbCtlOld;
@@ -1824,18 +1962,19 @@ bool NVRM::placeLargeBar1()
         return false;
     }
     fPCI->configWrite16(0x04, cmd | 0x2);
+    quiet.restoreSiblings();
 
     fPCI->setDeviceMemory(arr);
     undo.valid = true; fBarUndo = undo;
     fPCI->setProperty("nvrm-bar1-placed", bar1Base, 64);
     LOG("bar1: PLACED — BAR1 %llu MB live at 0x%llx", bar1Size >> 20, bar1Base);
-    {
+    // The console was silenced before the move. It stays silent only when the move left it undecoded (until the framebuffer
+    // takes over, which never turns it back on); where it still draws (the new BAR1 covers it) it is switched back on.
+    if (consoleInOld) {
         PE_Video pv; bzero(&pv, sizeof pv);
         const UInt64 con = (getPlatform() && getPlatform()->getConsoleInfo(&pv) == kIOReturnSuccess) ? ((UInt64)pv.v_baseAddr & ~3ull) : 0;
-        char vb[8] = { 0 };
-        const bool verbose = PE_parse_boot_argn("-v", vb, sizeof vb);
-        if (nvrmConsoleLostByMove(con, fwBar1, fwBar1Size, bar1Base, bar1Size, verbose)) {
-            getPlatform()->setConsoleInfo(0, kPEDisableScreen);
+        if (nvrmConsoleLostByMove(con, fwBar1, fwBar1Size, bar1Base, bar1Size, true)) {
+            quiet.consoleOff = false;   // stays off: the guard must not turn it back on
             LOG("bar1: verbose console at 0x%llx is no longer decoded after the move - silenced until the framebuffer takes over", con);
         }
     }
@@ -1961,6 +2100,10 @@ void NVRM::readBARs()
             if (!nvrmAssignedLookup(cells, nCells, off, &a, &sz) || a != live) {
                 // Size it the way firmware does: all ones with memory decode off, then put everything back.
                 src = "config space";
+                // BAR all-ones with decode off: a console inside this BAR is undecoded meanwhile (its size is what is being
+                // read, so anything within 16 GB above its address counts); the guard puts it back after the restore below.
+                NvrmMoveQuiet probeQuiet;
+                { const UInt64 con = nvrmConsoleBase(); probeQuiet.silence(nvrmConsoleInOldBar1(con, live, 1ULL << 34, nvrmVerboseBoot()), con); }
                 const UInt16 cmd = fPCI->configRead16(0x04);
                 const UInt32 hiOld = is64 ? fPCI->configRead32(off + 4) : 0;
                 fPCI->configWrite16(0x04, cmd & ~0x3);
@@ -2135,6 +2278,11 @@ void NVRM::interruptOccurred(IOInterruptEventSource *src, int count)
 
 void NVRM::stop(IOService *provider)
 {
+    // Stop the late-arm watcher (#288) before the adapter goes: it writes nvaccel state every 2 s and could outlive
+    // the adapter otherwise. It re-checks the flag every 100 ms and holds a retain, so this wait is bounded and short.
+    OSCompareAndSwap(0, 1, &fStopWatch);
+    for (int i = 0; i < 400 && fWatchRunning; i++) IOSleep(50);
+    if (fWatchRunning) LOG("stop: the late-arm watcher did not end within 20 s; continuing (it holds a retain and checks the flag)");
     nvrm_power_stop();
     // Keep the lock until free(): another service can retain this object and
     // call its platform interface after stop(), when it must answer NotReady.
@@ -2431,6 +2579,34 @@ static int rtd3Clients(void *ctx) {
     }
     return nv_rtd3_clients_total(rm, accel);
 }
+// The openers that count toward "not idle" while the GPU is on: NVRM user clients that have allocated a channel, plus any
+// user client of another kind (the accelerator family's own clients), which this cannot classify and so keeps counting. The
+// wake test still uses rtd3Clients, which counts every opener.
+static int rtd3ClientsActive(void *ctx) {
+    IOService *n = (IOService *)ctx; int withWork = 0, idleOpen = 0, other = 0;
+    auto count = [&](OSIterator *it) {
+        while (OSObject *o = it->getNextObject()) {
+            if (!OSDynamicCast(IOUserClient, o)) continue;
+            NVRMUserClient *uc = OSDynamicCast(NVRMUserClient, o);
+            if (!uc) other++; else if (uc->hasWork()) withWork++; else idleOpen++;
+        }
+    };
+    if (OSIterator *it = n->getClientIterator()) { count(it); it->release(); }
+    if (OSDictionary *m = IOService::serviceMatching("IOAccelerator")) {
+        if (OSIterator *it = IOService::getMatchingServices(m)) {
+            while (OSObject *o = it->getNextObject()) {
+                IOService *a = OSDynamicCast(IOService, o); const char *cn = a ? a->getMetaClass()->getClassName() : nullptr;
+                if (!cn || strncmp(cn, "NV", 2)) continue;
+                if (OSIterator *ci = a->getClientIterator()) { count(ci); ci->release(); }
+            }
+            it->release();
+        }
+        m->release();
+    }
+    static int lw = -1, li = -1, lo = -1;
+    if (withWork != lw || idleOpen != li || other != lo) { lw = withWork; li = idleOpen; lo = other; kprintf("NVRM-xnu: RTD3 clients: %d with a channel, %d open without work, %d of other kinds\n", withWork, idleOpen, other); }
+    return nv_rtd3_clients_active(withWork, other);
+}
 void NVRM::rtd3Arm()
 {
     const struct nv_rtd3_ops ops = {
@@ -2439,6 +2615,7 @@ void NVRM::rtd3Arm()
         [](void *c) { ((NVRM *)c)->gpuResume(); },
         [](void *c) { return nv_rtd3_power_off(rtd3Acpi((NVRM *)c)); },
         [](void *c) { return nv_rtd3_power_on(rtd3Acpi((NVRM *)c)); },
+        rtd3ClientsActive,
     };
     nv_rtd3_arm(&ops);
 }
@@ -2477,6 +2654,16 @@ bool NVRM::pciRestoreAfterWake()
     if (!s.valid) { LOG("wake: no saved config - leaving what IOPCIFamily restored"); return true; }
     if (fPCI->configRead16(0x00) != 0x10de) { LOG("wake: config space answers vendor 0x%04x - the GPU is not on the bus", fPCI->configRead16(0x00)); return false; }
     unsigned fixed = 0;
+    // Armed before the first write of either block below (and only then): console off when it sits in this card's BAR1, the
+    // audio function and the other siblings with memory decode off. Put back when the function returns.
+    NvrmMoveQuiet wakeQuiet; bool wakeArmed = false;
+    auto armWake = [&]() {
+        if (wakeArmed) return;
+        wakeArmed = true;
+        const UInt64 con = nvrmConsoleBase();
+        wakeQuiet.silence(nvrmConsoleInOldBar1(con, fNv.bars[NV_GPU_BAR_INDEX_FB].cpu_address, fNv.bars[NV_GPU_BAR_INDEX_FB].size, nvrmVerboseBoot()), con);
+        wakeQuiet.siblings(fPCI);
+    };
     if (s.rp) {
         bool winDiff = false;
         for (unsigned i = 0; i < 6; i++) {
@@ -2486,6 +2673,7 @@ bool NVRM::pciRestoreAfterWake()
             if ((cur ^ s.rpWin[i]) & mask) { LOG("wake: root port @0x%02x is 0x%08x, was 0x%08x", 0x18 + i * 4, cur, s.rpWin[i]); winDiff = true; }
         }
         if (winDiff) {   // same order as placeLargeBar1: close the prefetchable window, set the upper halves, reopen it
+            armWake();
             s.rp->configWrite32(0x18, s.rpWin[0]); s.rp->configWrite16(0x1c, (UInt16)s.rpWin[1]); s.rp->configWrite32(0x20, s.rpWin[2]);
             s.rp->configWrite32(0x24, 0x0000fff0);
             s.rp->configWrite32(0x28, s.rpWin[4]); s.rp->configWrite32(0x2c, s.rpWin[5]);
@@ -2505,6 +2693,7 @@ bool NVRM::pciRestoreAfterWake()
         if (cur != s.bar[i]) { LOG("wake: BAR register @0x%02x is 0x%08x, was 0x%08x", 0x10 + i * 4, cur, s.bar[i]); gpuDiff = true; }
     }
     if (gpuDiff) {   // PCIe 7.8.6: resize only while memory decode is off; the BARs follow the new sizes
+        armWake();
         UInt16 cmd = fPCI->configRead16(0x04);
         fPCI->configWrite16(0x04, cmd & ~0x2);
         for (unsigned i = 0; i < s.rbCount; i++) fPCI->extendedConfigWrite32(s.rbOff[i], s.rbCtl[i]);
