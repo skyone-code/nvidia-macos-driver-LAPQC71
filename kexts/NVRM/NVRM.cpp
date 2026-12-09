@@ -641,7 +641,7 @@ extern "C" nv_state_t *NV_API_CALL nv_get_state_ptr_from_nvfp(nv_file_private_t 
     return c ? c->nvState() : NULL;
 }
 extern "C" IOMemoryDescriptor *nv_xnu_alloc_md(void *priv, NvU64 *bytes, NvU32 *cache);
-extern "C" { IOMemoryDescriptor *nv_pm_ram_submd(NvU64, NvU64, int); bool nv_pm_is_gpu(NvU64, NvU64); bool nv_pm_is_gpu_fb(NvU64, NvU64); void nv_pm_dev_refused(NvU64, NvU64); bool nv_xnu_chat(void); }
+extern "C" { IOMemoryDescriptor *nv_pm_ram_submd(NvU64, NvU64, int); bool nv_pm_is_gpu(NvU64, NvU64); bool nv_pm_is_gpu_fb(NvU64, NvU64); bool nv_pm_bar_map_admit(NvU64, NvU64, int); void nv_pm_dev_refused(NvU64, NvU64); bool nv_xnu_chat(void); }
 
 #define super IOService
 OSDefineMetaClassAndStructors(NVRM, IOService)
@@ -1092,7 +1092,10 @@ void NVRM::releaseBootHold(const char *why)
     if (!OSCompareAndSwap(1, 0, &fBootHold) && !OSCompareAndSwap(2, 0, &fBootHold)) return;
     adjustBusy(-1);
     setProperty("nvrm-boot-hold", why);
-    LOG("boot hold RELEASED (%s) — WindowServer's IOKitWaitQuiet may return", why);
+    // Uptime and the time spent waiting in the cap timer go in the line so a field log shows whether the display nubs
+    // were published before or after the registry went quiet (the race reported in #25), without -v changing it.
+    LOG("boot hold RELEASED (%s) at uptime %llu ms after %u ms in the cap timer — WindowServer's IOKitWaitQuiet may return",
+        why, (unsigned long long)nv_pm_now_ms(), (unsigned)fHoldWaitedMs);
 }
 
 void NVRM::bootHoldCap(thread_call_param_t p0, thread_call_param_t)
@@ -1308,7 +1311,7 @@ void NVRM::autoGo(void *p0, wait_result_t)
                                   : "no display nub answers nvDisplayPointers, no framebuffer can attach"));
         }
         int mask = 0, last = -1, still = 0, noNub = 0, i;
-        for (i = 0; i < (int)headWait; i++) {
+        for (i = 0; i < 20; i++) {
             if (nvrmSysR("debug.nvaccel_heads_published", &mask) != 0) mask = 0;
             if (hyWait) {
                 if (mask & 0x10) { LOG("auto-go: hybrid: the other GPU's panel published as head 4 after %d s", i); break; }
@@ -1316,6 +1319,7 @@ void NVRM::autoGo(void *p0, wait_result_t)
                 IOSleep(1000);
                 continue;
             }
+            if (i >= (int)headWait) break;   // the policy's budget for these connectors (headWait <= 20)
             if ((int)nvrmPop((unsigned)mask) >= want) break;
             still = (mask && mask == last) ? still + 1 : 0; last = mask;
             if (still >= 3) break;
@@ -2278,12 +2282,12 @@ void NVRM::interruptOccurred(IOInterruptEventSource *src, int count)
 
 void NVRM::stop(IOService *provider)
 {
+    nvrm_power_stop();
     // Stop the late-arm watcher (#288) before the adapter goes: it writes nvaccel state every 2 s and could outlive
     // the adapter otherwise. It re-checks the flag every 100 ms and holds a retain, so this wait is bounded and short.
     OSCompareAndSwap(0, 1, &fStopWatch);
     for (int i = 0; i < 400 && fWatchRunning; i++) IOSleep(50);
     if (fWatchRunning) LOG("stop: the late-arm watcher did not end within 20 s; continuing (it holds a retain and checks the flag)");
-    nvrm_power_stop();
     // Keep the lock until free(): another service can retain this object and
     // call its platform interface after stop(), when it must answer NotReady.
     if (fUtilizationLock) {
@@ -2577,6 +2581,10 @@ static int rtd3Clients(void *ctx) {
         }
         m->release();
     }
+    // Split the count in the log when it changes: every process that opens the accelerator (Dock, loginwindow, ...)
+    // is one client, which is why the GPU may never look idle on a laptop whose other GPU draws the desktop (#672).
+    static int lastRm = -1, lastAccel = -1;
+    if (rm != lastRm || accel != lastAccel) { lastRm = rm; lastAccel = accel; LOG("rtd3: user clients now rm %d, accelerator %d", rm, accel); }
     return nv_rtd3_clients_total(rm, accel);
 }
 // The openers that count toward "not idle" while the GPU is on: NVRM user clients that have allocated a channel, plus any
@@ -3066,21 +3074,18 @@ IOReturn NVRMUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
         // A range that is not card memory goes down the system-RAM path below, which checks the owner.
         // A range that IS card memory must still land inside one of this card's bars, which is what stops
         // a caller handing us an arbitrary physical address and getting it mapped.
-        // This was narrowed to the framebuffer bar alone, on the reasoning that a user process has no
-        // business holding a writable mapping of the register file. The display stack disagrees: measured
-        // on the test Mac, CoreDisplay maps phys 0x80bb0000 +0x10000 and +0x1000, which live in bar0, and
-        // refusing them made WindowServer abort in CoreDisplay_CreateDisplayForCGXDisplayDevice and
-        // crash-loop every ten seconds from 21 s after boot (7 reports, 23 refusals). Keeping the bar bound
-        // and nothing tighter is therefore the shipping behaviour; narrowing it needs a way to tell the
-        // display path's own mapping from a caller's, which we do not have here.
+        // Root and the window server (CoreDisplay maps part of bar0 from there) may map anything inside a bar; every other
+        // caller gets the framebuffer aperture only (nv_pm_bar_map_admit). Boot-arg nvrmbarmap=0 logs instead of refusing.
         if (n == 1 && !nv_pm_is_gpu(c->memArea.pRanges[0].start, c->memArea.pRanges[0].size)) {
             md = nv_pm_ram_submd(c->memArea.pRanges[0].start, c->memArea.pRanges[0].size, fPid);
             if (!md) return kIOReturnNotPermitted;
         } else if (n == 1) {
+            if (!nv_pm_bar_map_admit(c->memArea.pRanges[0].start, c->memArea.pRanges[0].size, fPid)) return kIOReturnNotPermitted;
             md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)c->memArea.pRanges[0].start, (IOByteCount)c->memArea.pRanges[0].size, kIODirectionInOut);
         } else {
             for (NvU64 i = 0; i < n; i++) if (!nv_pm_is_gpu(c->memArea.pRanges[i].start, c->memArea.pRanges[i].size)) {
                 nv_pm_dev_refused(c->memArea.pRanges[i].start, c->memArea.pRanges[i].size); return kIOReturnNotPermitted; }
+            for (NvU64 i = 0; i < n; i++) if (!nv_pm_bar_map_admit(c->memArea.pRanges[i].start, c->memArea.pRanges[i].size, fPid)) return kIOReturnNotPermitted;
             IOAddressRange *r = (IOAddressRange *)kern_os_malloc((size_t)(sizeof(IOAddressRange) * n));
             if (!r) return kIOReturnNoMemory;
             for (NvU64 i = 0; i < n; i++) { r[i].address = c->memArea.pRanges[i].start; r[i].length = c->memArea.pRanges[i].size; }
@@ -3282,16 +3287,21 @@ IOReturn NVRMUserClient::sEsc(OSObject *target, void *reference, IOExternalMetho
     if (!args->structureInputDescriptor && args->structureInputSize != size) return kIOReturnBadArgument;
     void *buf = kern_os_malloc(size);
     if (!buf) return kIOReturnNoMemory;
+    nvu_memset(buf, 0, size);   // nothing of the heap block's old contents may reach the reply
     if (args->structureInputDescriptor) {
         if (args->structureInputDescriptor->prepare() != kIOReturnSuccess) { kern_os_free(buf); return kIOReturnVMError; }
-        args->structureInputDescriptor->readBytes(0, buf, size);
+        const IOByteCount got = args->structureInputDescriptor->readBytes(0, buf, size);
         args->structureInputDescriptor->complete();
+        if (got != size) { kern_os_free(buf); return kIOReturnUnderrun; }
     } else nvu_memcpy(buf, args->structureInput, size);
     IOReturn r = me->esc(cmd, buf, size);
     if (args->structureOutputDescriptor) {
         if (args->structureOutputDescriptor->prepare() == kIOReturnSuccess) {
-            args->structureOutputDescriptor->writeBytes(0, buf, size);
+            const IOByteCount outLen = args->structureOutputDescriptor->getLength();
+            const IOByteCount n = size < outLen ? size : outLen;
+            const IOByteCount put = args->structureOutputDescriptor->writeBytes(0, buf, n);
             args->structureOutputDescriptor->complete();
+            if (put != n && r == kIOReturnSuccess) r = kIOReturnUnderrun;
         }
     } else if (args->structureOutput && args->structureOutputSize >= size) {
         nvu_memcpy(args->structureOutput, buf, size);
@@ -3318,10 +3328,13 @@ IOReturn NVRMUserClient::esc(uint32_t cmd, void *data, uint32_t size)
         ci->pci_info           = ad->pci_info;
         ci->gpu_id             = ad->gpu_id;
         ci->interrupt_line     = (NvU16)ad->interrupt_line;
-        ci->reg_address        = ad->bars[NV_GPU_BAR_INDEX_REGS].cpu_address;
-        ci->reg_size           = ad->bars[NV_GPU_BAR_INDEX_REGS].size;
-        ci->fb_address         = ad->bars[NV_GPU_BAR_INDEX_FB].cpu_address;
-        ci->fb_size            = ad->bars[NV_GPU_BAR_INDEX_FB].size;
+        // Physical addresses of the card's apertures are for root and the window server; other callers get zeros.
+        if (nvrm_uid_privileged((uint32_t)kauth_getuid())) {
+            ci->reg_address    = ad->bars[NV_GPU_BAR_INDEX_REGS].cpu_address;
+            ci->reg_size       = ad->bars[NV_GPU_BAR_INDEX_REGS].size;
+            ci->fb_address     = ad->bars[NV_GPU_BAR_INDEX_FB].cpu_address;
+            ci->fb_size        = ad->bars[NV_GPU_BAR_INDEX_FB].size;
+        }
         ci->minor_number       = 0;
         return kIOReturnSuccess;
     }

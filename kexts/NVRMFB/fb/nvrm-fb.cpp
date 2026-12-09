@@ -839,7 +839,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     // Bring-up diagnostics: how many times the framework opened this framebuffer (the display stack opens, then closes,
     // a framebuffer it cannot use -- so a count that stays at one after a display appeared means nothing ever came back
     // to look), and how many connect interrupts we delivered.
-    static inline volatile SInt32 sOpenCount = 0, sConnFires = 0;
+    static inline volatile SInt32 sConnFires = 0;
     bool fRefired = false;
     bool flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h, unsigned pitch, int *rcOut, bool pure = false, UInt64 cookie = 0);
     bool fSubmissionSeen = false, fSubmissionFaulted = false;
@@ -921,16 +921,6 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool applyMode();
     void hudDraw();
 public:
-    // WindowServer opens every framebuffer once at startup; a framebuffer whose display cannot be brought online is
-    // closed and, from then on, only a connect change can bring it back. Counting opens says which of the two happened.
-    IOReturn open() override
-    {
-        const IOReturn err = IOFramebuffer::open();
-        const int n = (int)(OSAddAtomic(1, &sOpenCount) + 1);
-        setProperty("NVRMOpenCount", (unsigned long long)n, 32);
-        FBLOG("fb%u: open #%d -> 0x%x", fIndex, n, (unsigned)err);
-        return err;
-    }
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     using IOFramebuffer::setProperty;
@@ -1033,6 +1023,8 @@ public:
     IOReturn doI2CRequest(UInt32 bus, struct IOI2CBusTiming *timing, struct IOI2CRequest *request) override;
     bool fDdcOn = false;
     void publishDdcBus();
+    static void parseBootArgs();   // boot-args read once before kapiInit (a member: FBLOG calls trace())
+    bool startPlaceholder(IOService *provider);
     IOReturn ddcTransfer(unsigned op, unsigned addr7, unsigned char *data, unsigned len);
     IOReturn ddcPowerGated(void *on, void *, void *, void *);
     void ddcSetPowered(bool on);
@@ -1929,11 +1921,39 @@ bool NVRMNVDAFramebuffer::kapiInit()
 bool NVRMNVDAFramebuffer::selectInitialMode(NvKmsKapiDisplay display, NvU64 bytes, unsigned alignment,
                                            struct NvKmsKapiDisplayMode &mode)
 {
-    // Prefer the native timing, then the largest validated raster and rate.
+    if (bytes) {
+        // A display identified after boot: only modes whose largest desktop fits the memory this start really
+        // allocated are offered (nvrmfb_scanout_fits), then the same native-then-largest rule.
+        bool ok = false; NvU64 areaBest = 0; NvU32 clockBest = 0;
+        for (NvU32 i = 0; i < 256; i++) {
+            struct NvKmsKapiDisplayMode m = {}; NvBool valid = NV_FALSE, preferred = NV_FALSE;
+            int r = fKms->getDisplayMode(fDev, display, i, &m, &valid, &preferred);
+            if (r < 0) break;
+            if (r == 0 || !valid) continue;
+            if (!nvrmKmsRasterValid(m.timings.hVisible, m.timings.vVisible)) continue;
+            if (!nvrmfb_scanout_fits(m.timings.hVisible, m.timings.vVisible, alignment, bytes)) continue;
+            if (preferred) { mode = m; ok = true; break; }
+            const NvU64 area = (NvU64)m.timings.hVisible * m.timings.vVisible;
+            if (!ok || area > areaBest || (area == areaBest && m.timings.pixelClockHz > clockBest)) {
+                mode = m; areaBest = area; clockBest = m.timings.pixelClockHz; ok = true;
+            }
+        }
+        return ok;
+    }
+    // This mode becomes the head's boot raster (fBootW/fBootH below), which decides the scaler and
+    // raster ceilings and which refresh rates addKmsRefreshModes() can publish. A NVKMS-preferred mode
+    // is the EDID native timing and wins outright. When no mode is flagged preferred -- common on a
+    // second monitor, whose head never runs the firmware's console detection -- the largest validated
+    // raster is the panel's native resolution. Taking the first validated mode instead made the boot
+    // raster depend on NVKMS enumeration order: a small raster landing first capped fRasterMaxW below
+    // the native resolution (so its high-refresh modes were never offered) and let the intermediate
+    // rasters flood the mode table, which is why a second high-refresh display came up at 60/75 Hz or
+    // black on some boots and correctly on others. Ties keep the higher pixel clock so the boot mode is
+    // the native raster's top rate.
     bool have = false; NvU64 bestArea = 0; NvU32 bestClock = 0;
     for (NvU32 i = 0; i < 256; i++) {
         struct NvKmsKapiDisplayMode m = {}; NvBool valid = NV_FALSE, preferred = NV_FALSE;
-        int r = fKms->getDisplayMode(fDev, display, i, &m, &valid, &preferred);
+        int r = fKms->getDisplayMode(fDev, fDisplay, i, &m, &valid, &preferred);
         if (r < 0) break;
         if (r == 0 || !valid) continue;
         if (!nvrmKmsRasterValid(m.timings.hVisible, m.timings.vVisible)) {
@@ -1941,15 +1961,15 @@ bool NVRMNVDAFramebuffer::selectInitialMode(NvKmsKapiDisplay display, NvU64 byte
                   m.timings.hVisible, m.timings.vVisible);
             continue;
         }
-        if (bytes && !nvrmfb_scanout_fits(m.timings.hVisible, m.timings.vVisible, alignment, bytes))
-            continue;
-        if (preferred) { mode = m; have = true; break; }
+        if (preferred) { fMode = m; have = true; break; }
         const NvU64 area = (NvU64)m.timings.hVisible * m.timings.vVisible;
         if (!have || area > bestArea || (area == bestArea && m.timings.pixelClockHz > bestClock)) {
-            mode = m; bestArea = area; bestClock = m.timings.pixelClockHz; have = true;
+            fMode = m; bestArea = area; bestClock = m.timings.pixelClockHz; have = true;
         }
     }
-    return have;
+    if (!have) { FBLOG("no valid mode"); return false; }
+    mode = fMode;
+    return true;
 }
 
 static NVRMNVDAFramebuffer *gFB = nullptr;
@@ -2009,18 +2029,24 @@ void NVRMNVDAFramebuffer::connectNotifyFire(thread_call_param_t p0, thread_call_
     // it already took. New episodes (adopt, loss, return, swap) re-arm the flag at their own sites.
     if (me->fConnectFired) return;
     if (!me->fConnect.proc) {
-        // Nothing registered yet: the framework registers its connect handler when it takes the framebuffer
-        // over, which can land after this was scheduled. Retry instead of dropping the notification --
-        // a dropped one leaves the display unlisted for good (v12.6 v10).
+        // IOFramebuffer::open registers the connect handler after enableController, and on a display plugged in after
+        // boot the open can take longer than the 1.5 s delay. Dropping the notification here left such a display dark
+        // until a restart: nothing fired it again. Owe it instead; registerForInterruptType pays it.
+        OSCompareAndSwap(0, 1, &me->fConnectOwed);
+        // Second net, kept from the fork: a framebuffer whose handler the framework never registers at all (or
+        // registers through a path that does not reach registerForInterruptType) still gets re-asked every 2 s.
+        // The debt above is what makes the common case immediate; these retries only cover the silent one.
         me->fConnectTries++;
         me->setProperty("NVRMConnectNoProc", (unsigned long long)me->fConnectTries, 32);
-        FBLOG("fb%u connect notify: nothing registered yet (try %u)", me->fIndex, me->fConnectTries);
+        FBLOG("fb%u connect notify: nothing registered yet (try %u) -- owed, it fires when the framework registers its connect handler",
+              me->fIndex, me->fConnectTries);
         if (me->fConnectTries <= 15) {
             uint64_t d; clock_interval_to_deadline(2000, kMillisecondScale, &d);
             me->scheduleCall(me->fConnectNotify, d);
         }
         return;
     }
+    OSCompareAndSwap(1, 0, &me->fConnectOwed);
     me->fConnectFired = true;
     const int fired = (int)(OSAddAtomic(1, &sConnFires) + 1);
     me->setProperty("NVRMConnFires", (unsigned long long)fired, 32);
@@ -2574,17 +2600,17 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
         fb->release();
     }
     surroundCheck();
-    if (added && me->fPhantom && me->adoptFirstDisplay()) {
-        // Index 0 belongs to the boot placeholder, which just took the display: re-matching nub 0 would start a second
-        // framebuffer for the same display, and WindowServer knows only the placeholder.
-        FBLOG("hot-plug: %d display(s) added, adopted by the boot placeholder -- no idle nub to re-match", added);
-        return;
-    }
     if (!added) {   // still nothing: a boot that found no display keeps looking, 3 s apart, a few times
         if (gNDpy == 0 && gBootRetry < kNvrmBootRetries) {
             const unsigned ms = nvrmBootRetryDelayMs(gBootRetry++);
             if (ms && gHotplug) { uint64_t d; clock_interval_to_deadline(ms, kMillisecondScale, &d); thread_call_enter_delayed(gHotplug, d); }
         }
+        return;
+    }
+    if (me->fPhantom && me->adoptFirstDisplay()) {
+        // Index 0 belongs to the boot placeholder, which just took the display: re-matching nub 0 would start a second
+        // framebuffer for the same display, and WindowServer knows only the placeholder.
+        FBLOG("hot-plug: %d display(s) added, adopted by the boot placeholder -- no idle nub to re-match", added);
         return;
     }
     IOService *nub0 = me->getProvider(), *gpu = nvrmPickNubParent<IOService>(nub0 ? nub0->getProvider() : nullptr, gNubParent);
@@ -3661,6 +3687,10 @@ void NVRMNVDAFramebuffer::headProbeFire(thread_call_param_t p0, thread_call_para
 bool NVRMNVDAFramebuffer::applyMode()
 {
     if (fStandby) return false;
+    // The placeholder has no mode to set. applyMode answers true all the same: IOFramebuffer::open() marks a framebuffer
+    // whose enableController failed as dead for good and WindowServer's IOServiceOpen on it then fails.
+    if (fPhantom) { FBLOG("applyMode: placeholder, no display to enable"); return true; }
+    if (fDpyLost) return true;
     NVRMDisplayGate gate; if (!gate.valid()) return false;
     if (fConsoleAperture) {
         FBLOG("applyMode: skipped (console aperture mode -- the GOP drives this panel)");
@@ -3758,6 +3788,25 @@ static void nvrmDiscoverBar1(IOService *provider, NvU64 *length, NvU64 *base)
         return;
     }
 }
+// Output colour controls and the HDR / 30-bit switches from the boot line (see gColorBpc); invalid values are ignored.
+// Read once, and BEFORE kapiInit(): kapiInit publishes the timing range, which offers 10 bits per component only when
+// gTenBit / gHdrOn are already set. They used to be read after it, so the first framebuffer published 8 bpc whatever the
+// boot line said (#30).
+void NVRMNVDAFramebuffer::parseBootArgs()
+{
+    static bool done; if (done) return; done = true;
+    UInt32 v = 0;
+    if (PE_parse_boot_argn("nvfbbpc", &v, sizeof v) && nvrmColorBpcValid(v)) gColorBpc = (int)v;
+    if (PE_parse_boot_argn("nvfbformat", &v, sizeof v) && nvrmColorFormatValid(v)) gColorFormat = (int)v;
+    if (PE_parse_boot_argn("nvfbrange", &v, sizeof v) && nvrmColorRangeValid(v)) gColorRange = (int)v;
+    if (PE_parse_boot_argn("nvfbvib", &v, sizeof v) && v <= 200) gVibrance = (int)v - 100;
+    gHdrOn = PE_parse_boot_argn("nvfbhdr", &v, sizeof v) && v;
+    gRotScale = PE_parse_boot_argn("nvfbrotscale", &v, sizeof v) && v;
+    gTenBit = PE_parse_boot_argn("nvfb10bit", &v, sizeof v) && v;
+    if (gHdrOn || gTenBit) FBLOG("%s%s", gTenBit ? "10-bit scanout on mode changes (nvfb10bit=1) " : "", gHdrOn ? "HDR10 advertised for PQ displays (nvfbhdr=1)" : "");
+    if (gColorBpc || gColorFormat != 3 || gColorRange || gVibrance)
+        FBLOG("colour controls: bpc %d format %d range %d vibrance %d", gColorBpc, gColorFormat, gColorRange, gVibrance);
+}
 bool NVRMNVDAFramebuffer::start(IOService *provider)
 {
     { if (nvrm_driver_off()) return false; }
@@ -3828,8 +3877,9 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     setProperty("IOFBMemorySize", (unsigned long long)(8ull << 30), 64);
     IORecursiveLock *sl = startLock();
     if (!sl) { FBLOG("start lock alloc failed -- refusing to start"); return false; }
-    IORecursiveLockLock(sl);
-    const bool kapiOk = kapiInit() && configureControllerIdentity(provider);
+    parseBootArgs();
+    IORecursiveLockLock(sl); bool kapiOk = kapiInit();
+    if (kapiOk) kapiOk = configureControllerIdentity(provider);
     if (!kapiOk && fOwnsHead) { gHeadsTaken &= ~(1u << fHead); fOwnsHead = false; }
     IORecursiveLockUnlock(sl);
     if (!kapiOk) {
@@ -3849,18 +3899,7 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     fHotplugBorn = !fPhantom && (gNDpyBoot >= 0 && (int)fIndex >= gNDpyBoot);
     if (fHotplugBorn) FBLOG("fb%u: a display appeared after boot -- the connect interrupt will be fired once the head has a mode", fIndex);
     setName("NVRMFramebuffer");
-    if (fPhantom) {
-        // No display, no head, no scanout, no mode list: this instance exists only to be in the display list WindowServer
-        // builds at start-up. Everything a boot with a display present would have set up happens in adoptFirstDisplay().
-        { char loc[12]; if (nvrmFbLocation(fIndex, loc, sizeof loc)) setLocation(loc); }
-        if (!super::start(provider)) { FBLOG("phantom: super::start failed"); return false; }
-        fSleepTap = addFramebufferNotification(&NVRMNVDAFramebuffer::sleepTap, this, nullptr);
-        registerPowerDriver(this, kFBPowerStates, 2);
-        FBLOG("phantom: published on %s with no display attached (connection reports no display, no modes, no scanout); "
-              "the first display plugged in adopts it", provider->getName());
-        fbGuardCleared("the placeholder framebuffer published with no display attached");
-        return true;
-    }
+    if (fPhantom) return startPlaceholder(provider);
     if (fProxy) {
         if (!super::start(provider)) { FBLOG("proxy: super::start failed"); return false; }
         fVblTimer = nvrmfbCall(vblFire, this);
@@ -3873,19 +3912,6 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     }
     { char loc[12]; if (nvrmFbLocation(fIndex, loc, sizeof loc)) setLocation(loc); }   // distinct registry path per head
     if (fInternal) publishBacklight();   // before super::start(): IOFramebuffer::open looks for "backlight"
-    {   // output colour controls from the boot line (see gColorBpc); invalid values are ignored
-        static bool done; if (!done) { done = true;
-            UInt32 v = 0;
-            if (PE_parse_boot_argn("nvfbbpc", &v, sizeof v) && nvrmColorBpcValid(v)) gColorBpc = (int)v;
-            if (PE_parse_boot_argn("nvfbformat", &v, sizeof v) && nvrmColorFormatValid(v)) gColorFormat = (int)v;
-            if (PE_parse_boot_argn("nvfbrange", &v, sizeof v) && nvrmColorRangeValid(v)) gColorRange = (int)v;
-            if (PE_parse_boot_argn("nvfbvib", &v, sizeof v) && v <= 200) gVibrance = (int)v - 100;
-            gHdrOn = PE_parse_boot_argn("nvfbhdr", &v, sizeof v) && v;
-            gRotScale = PE_parse_boot_argn("nvfbrotscale", &v, sizeof v) && v;
-            gTenBit = PE_parse_boot_argn("nvfb10bit", &v, sizeof v) && v;
-            if (gHdrOn || gTenBit) FBLOG("%s%s", gTenBit ? "10-bit scanout on mode changes (nvfb10bit=1) " : "", gHdrOn ? "HDR10 advertised for PQ displays (nvfbhdr=1)" : "");
-            if (gColorBpc || gColorFormat != 3 || gColorRange || gVibrance)
-                FBLOG("colour controls: bpc %d format %d range %d vibrance %d", gColorBpc, gColorFormat, gColorRange, gVibrance); } }
     publishDdcBus();                     // before super::start() too: IOFramebuffer::open creates the I2C interface from it
     if (!super::start(provider)) {
         NVRMDisplayGate gate; if (gate.valid() && fOwnsHead) { gHeadsTaken &= ~(1u << fHead); fOwnsHead = false; }
@@ -3940,6 +3966,19 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
             notifyConnectionChanged(100);
         }
     }
+    return true;
+}
+// No display, no head, no scanout, no mode list: this instance exists only to be in the display list WindowServer builds
+// at start-up. Everything a boot with a display present would have set up happens in adoptFirstDisplay().
+bool NVRMNVDAFramebuffer::startPlaceholder(IOService *provider)
+{
+    { char loc[12]; if (nvrmFbLocation(fIndex, loc, sizeof loc)) setLocation(loc); }
+    if (!super::start(provider)) { FBLOG("placeholder: super::start failed"); return false; }
+    fSleepTap = addFramebufferNotification(&NVRMNVDAFramebuffer::sleepTap, this, nullptr);
+    registerPowerDriver(this, kFBPowerStates, 2);
+    FBLOG("placeholder: published on %s with no display attached (connection reports no display, no modes, no scanout); "
+          "the first display plugged in adopts it", provider->getName());
+    fbGuardCleared("the placeholder framebuffer published with no display attached");
     return true;
 }
 void NVRMNVDAFramebuffer::scheduleCall(thread_call_t call, uint64_t deadline)
@@ -4133,11 +4172,7 @@ IOReturn NVRMNVDAFramebuffer::enableController()
 {
     FBLOG("enableController");
     if (fProxy) return kIOReturnSuccess;
-    // The placeholder has no mode to set. It must answer success all the same: IOFramebuffer::open() marks a framebuffer
-    // whose enableController failed as dead for good and WindowServer's IOServiceOpen on it then fails.
-    if (fPhantom) { FBLOG("enableController: placeholder, no display to enable"); return kIOReturnSuccess; }
     fEnableAbs = mach_absolute_time();
-    if (fDpyLost) return kIOReturnSuccess;
     const bool ok = applyMode();
     // A failed boot mode set must not fail the open. IOFramebuffer::open() marks a framebuffer whose enableController
     // failed as dead for good, WindowServer's IOServiceOpen on it fails (xnu reports the masked error as
@@ -4264,7 +4299,7 @@ void NVRMNVDAFramebuffer::publishRotatedSizes(bool force)
         if (force) FBLOG("fb%u: the display nub has no attributes from WindowServer yet", fIndex);
         return;
     }
-    const bool want = (fTransform & kIOScaleSwapAxes) && fBootW && fBootH;
+    const bool want = (fTransform & kIOScaleRotateFlags) && fBootW && fBootH;
     const bool have = attrs->getObject("scale-resolutions") != nullptr;
     // Withdraw only what this driver offered. A display override can carry its own scale-resolutions (the usual way
     // to turn HiDPI on for a monitor); removing those on a display that is not rotated took its HiDPI sizes away.
@@ -4398,7 +4433,7 @@ void NVRMNVDAFramebuffer::computeScanoutCaps(NvU32 pitchAlign)
     // the reservation has a floor that does not depend on the first EDID (nvrmfb_scanout_reserve.h); the ceilings
     // above stay those of the mode list
     fModesAllocSize = fAllocSize > fSize ? fAllocSize : fSize;   // what the mode list alone asks for
-    fAllocSize = nvrmfb_scanout_reserve(fAllocSize, fSize, pitchAlign);
+    fAllocSize = nvrmfb_scanout_reserve_for(fAllocSize, fSize, pitchAlign, fBarLen, gNDpy > 0 ? (unsigned)gNDpy : 1u);
 }
 // Users on HDMI and DisplayPort (RTX 3050/3060/4060, 144-240 Hz panels) saw only 60 Hz: macOS's EDID parse handed
 // validateDetailedTiming nothing above 60 Hz for those panels, while NVKMS parses the same EDID (CTA-861 and DisplayID
@@ -5176,7 +5211,7 @@ IOReturn NVRMNVDAFramebuffer::getInformationForDisplayMode(IODisplayModeID mode,
 IOReturn NVRMNVDAFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info)
 {
     if (!info) return kIOReturnUnsupportedMode;
-    const bool swapped = (fTransform & kIOScaleSwapAxes) != 0;
+    const bool rotated = (fTransform & kIOScaleRotateFlags) != 0;
     if (mode != kModeId) {
         int i = dtIndex(mode); if (i < 0) return kIOReturnUnsupportedMode;
         nvu_zero(info, sizeof *info);
@@ -5189,7 +5224,7 @@ IOReturn NVRMNVDAFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID mode, 
             info->detailedInfo.v2.verticalBlankingExtension = nvrmVrrBlankExtension(t.verticalActive + t.verticalBlanking, hz, fVrrMinHz, fVrrMaxHz);
         }
         IODetailedTimingInformationV2 &d = info->detailedInfo.v2;
-        if (swapped && !(d.detailedTimingModeID & 0x80000000u) && !d.horizontalScaled && !d.verticalScaled) {
+        if (rotated && !(d.detailedTimingModeID & 0x80000000u) && !d.horizontalScaled && !d.verticalScaled) {
             d.horizontalScaled = d.horizontalActive; d.verticalScaled = d.verticalActive;
         }
         info->flags = kIODetailedTimingValid | ((d.horizontalScaled && d.verticalScaled) ? kIOScalingInfoValid : 0);
@@ -5210,7 +5245,7 @@ IOReturn NVRMNVDAFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID mode, 
             d.horizontalSyncConfig = t.flags.hSyncPos ? 1 : 0; d.verticalSyncConfig = t.flags.vSyncPos ? 1 : 0;
             d.detailedTimingModeID = (UInt32)kModeId;
             info->flags = kIODetailedTimingValid;
-            if (swapped) { d.horizontalScaled = d.horizontalActive; d.verticalScaled = d.verticalActive; info->flags |= kIOScalingInfoValid; }
+            if (rotated) { d.horizontalScaled = d.horizontalActive; d.verticalScaled = d.verticalActive; info->flags |= kIOScalingInfoValid; }
             FBLOGV("getTimingInfoForDisplayMode(%d) -> detailed %ux%u pclk %u Hz total %ux%u (%u mHz)", (int)mode,
                   t.hVisible, t.vVisible, t.pixelClockHz, t.hTotal, t.vTotal, t.refreshRate);
             return kIOReturnSuccess;
@@ -5310,6 +5345,9 @@ bool NVRMNVDAFramebuffer::verifyAperture(NvU64 phys, const char *label)
 
 static volatile SInt64 gVramMappedBytes = 0;
 #include "nvrm-vram-class.h"
+#include "nvrm-vram-holes.h"
+// Grants and releases run under NVRMDisplayGate, which serialises access to this table.
+static struct NvrmHoleTable gVramHoles;
 
 // Parked = allocations NVKMS placed over the scanout or the boot console. WAS 24 MB / 24 slots: a 2560x1440 console is
 // 25 MB, so the last MB could never be parked and every allocation landing there was refused, about once a second
@@ -5330,6 +5368,12 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_grants,        CTLFLAG_RD | CTLFLAG_LO
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_grant_bytes,   CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntGrantBytes,   "bytes granted");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_releases,      CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntRelease,      "vramRelease calls");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_release_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntReleaseBytes, "bytes released");
+// Refusals by kind (#399): the budget was spent; the kernel mapping failed with free bytes but no hole that fits
+// (fragmentation); the mapping failed although a recorded hole fits (RM's own mappings hold the rest).
+static volatile SInt64 gCntRefusedBudget, gCntRefusedFrag, gCntRefusedRm;
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_refused_budget, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntRefusedBudget, "grants refused: BAR1 budget spent");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_refused_frag, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntRefusedFrag, "grants refused: free bytes but no hole fits");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_refused_rm, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntRefusedRm, "grants refused: a hole fits, RM mapping failed");
 static volatile SInt64 gVramBudgetBytes = 0;
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_budget_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramBudgetBytes, "the BAR1 grant budget in force");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_mapped_bytes,  CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramMappedBytes,  "the BAR1 budget counter, live");
@@ -5409,6 +5453,8 @@ static void nvrmfbInstallSysctl(void)
     if (gFbSysctl) return; gFbSysctl = true;
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_grants);   sysctl_register_oid(&sysctl__debug_nvrmfb_vram_grant_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_releases); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_release_bytes);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_budget); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_frag);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_rm);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mapped_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_budget_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_aware);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest); sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest_mode);
@@ -5445,6 +5491,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         // tell a working set from a leak.
         static volatile SInt32 refused = 0;
         const SInt32 nRefused = OSIncrementAtomic(&refused) + 1;
+        OSAddAtomic64(1, &gCntRefusedBudget);
         if (nRefused <= 8 || (nRefused & 255) == 0)
             FBLOG("nvAllocVram(%llu): REFUSED (#%d) — BAR1 budget spent (%lld of %llu bytes). "
                   "This is the resizable-BAR ceiling, not a VRAM shortage.",
@@ -5476,9 +5523,15 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                         (unsigned long long)fBarLen); break; }
         void *k = nullptr;
         if (!fKms->mapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &k) || !k) {
-            FBLOG("nvAllocVram(%llu): mapMemory(KERNEL) failed (mapped %lld + parked %lld of %lld budget, BAR1 %llu)",
+            // Bytes under the budget but no hole big enough is fragmentation, not a full window: say which, with the
+            // largest hole of the ranges this driver was given (RM's own mappings are not in the table).
+            const unsigned long long hole = nvrmHolesLargest(&gVramHoles, fBarLen);
+            OSAddAtomic64(1, hole < want ? &gCntRefusedFrag : &gCntRefusedRm);
+            FBLOG("nvAllocVram(%llu): mapMemory(KERNEL) failed (mapped %lld + parked %lld of %lld budget, BAR1 %llu) - "
+                  "largest free hole %llu bytes over %d recorded ranges: %s",
                   (unsigned long long)want, (long long)gVramMappedBytes, (long long)gVramParkedBytes, (long long)budget,
-                  (unsigned long long)fBarLen);
+                  (unsigned long long)fBarLen, hole, gVramHoles.n,
+                  hole < want ? "FRAGMENTED (free bytes exist, no hole fits)" : "a hole fits, so RM's own mappings hold the rest");
             fKms->freeMemory(fDev, m); break;
         }
         NvU64 p = fPhysForVa ? fPhysForVa(k) : 0;
@@ -5547,6 +5600,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
             continue;
         }
         mem = m; kva = k; phys = p;
+        if (fBar1Base && p >= fBar1Base) nvrmHolesAdd(&gVramHoles, p - fBar1Base, want);
     }
     if (!mem) {
         OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
@@ -5605,6 +5659,7 @@ bool NVRMNVDAFramebuffer::vramRelease(struct NVRMVramRequest *r)
     advanceFlipEpoch();   // every cached surface made before this free stops matching (see gFlipEpoch)
     if (r->kva) fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, r->kva);
     fKms->freeMemory(fDev, mem);
+    if (fBar1Base && r->phys >= fBar1Base && r->actualSize) nvrmHolesRemove(&gVramHoles, r->phys - fBar1Base, r->actualSize);
     if (r->actualSize) OSAddAtomic64(-(SInt64)r->actualSize, &gVramMappedBytes);
     OSAddAtomic64(1, &gCntRelease); OSAddAtomic64((SInt64)r->actualSize, &gCntReleaseBytes);
     r->handle = nullptr; r->kva = nullptr; r->phys = 0; r->actualSize = 0; r->allocationCookie = 0;
@@ -6338,12 +6393,15 @@ void NVRMNVDAFramebuffer::publishDdcBus()
     fDdcOn = false;
     if (fInternal || !PE_parse_boot_argn("nvrmfbddc", &on, sizeof on) || !on) return;
     OSArray *buses = OSArray::withCapacity(1);
-    OSDictionary *bus = OSDictionary::withCapacity(3);
+    OSDictionary *bus = OSDictionary::withCapacity(4);
+    // IOGraphics requires a bus ID to start the interface. It scopes bus 0 to this framebuffer.
+    OSNumber *id = OSNumber::withNumber((UInt64)0, 32);
     OSNumber *type = OSNumber::withNumber((UInt64)kIOI2CBusTypeI2C, 32);
     OSNumber *tx = OSNumber::withNumber((UInt64)((1u << kIOI2CNoTransactionType) | (1u << kIOI2CSimpleTransactionType) |
                                                  (1u << kIOI2CDDCciReplyTransactionType)), 32);
     OSNumber *flags = OSNumber::withNumber((UInt64)0, 32);
-    if (buses && bus && type && tx && flags) {
+    if (buses && bus && id && type && tx && flags) {
+        bus->setObject(kIOI2CInterfaceIDKey, id);
         bus->setObject(kIOI2CBusTypeKey, type); bus->setObject(kIOI2CTransactionTypesKey, tx);
         bus->setObject(kIOI2CSupportedCommFlagsKey, flags);
         buses->setObject(bus);
@@ -6351,7 +6409,7 @@ void NVRMNVDAFramebuffer::publishDdcBus()
         fDdcOn = true;
         FBLOG("fb%u: DDC/CI bus published (nvrmfbddc=1)", fIndex);
     }
-    OSSafeReleaseNULL(flags); OSSafeReleaseNULL(tx); OSSafeReleaseNULL(type); OSSafeReleaseNULL(bus); OSSafeReleaseNULL(buses);
+    OSSafeReleaseNULL(flags); OSSafeReleaseNULL(id); OSSafeReleaseNULL(tx); OSSafeReleaseNULL(type); OSSafeReleaseNULL(bus); OSSafeReleaseNULL(buses);
 }
 // IOFramebufferI2CInterface::startIO refuses a request while !isPowered() (pendingPowerState == 0). This class replaces
 // setPowerState, which is what sets it in the family, so it stayed 0 and every request was answered "offline" before it

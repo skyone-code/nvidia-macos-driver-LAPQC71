@@ -54,16 +54,27 @@ arm("the hot-plugged framebuffer still schedules its interrupt only after a succ
 arm("the debt starts at zero on every framebuffer", "volatile SInt32 fConnectOwed = 0;" in src)
 
 
+def git_show(rev):
+    return subprocess.run(["git", "-C", str(ROOT), "show", f"{rev}:{REL}"], capture_output=True, text=True,
+                          check=True).stdout
+
+
+def before_the_fix():
+    log = subprocess.run(["git", "-C", str(ROOT), "log", "--format=%H", "-S", "fConnectOwed", "--", REL],
+                         capture_output=True, text=True, check=True).stdout.split()
+    return git_show(log[-1] + "~1")
+
+
 def old_source():
     dirty = subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", "HEAD", "--", REL]).returncode != 0
     if dirty:
-        rev = "HEAD"
-    else:
-        log = subprocess.run(["git", "-C", str(ROOT), "log", "--format=%H", "-S", "fConnectOwed", "--", REL],
-                             capture_output=True, text=True, check=True).stdout.split()
-        rev = log[-1] + "~1"
-    return subprocess.run(["git", "-C", str(ROOT), "show", f"{rev}:{REL}"], capture_output=True, text=True,
-                          check=True).stdout
+        # An uncommitted edit is normally the fix under test, so HEAD is the source without it. When the edit is
+        # unrelated and HEAD already carries the fix -- a fork whose fix is committed -- HEAD cannot serve as the
+        # pre-fix source; walk back past the commit that introduced it instead.
+        head = git_show("HEAD")
+        if not any(v for k, v in owed_arms(head).items() if "owed" in k or "pays" in k or "debt" in k):
+            return head
+    return before_the_fix()
 
 
 try:

@@ -46,7 +46,8 @@ check('early hand-over needs both conditions', 'const bool early = other && head
 check('without them it polls again until the deadline', 'if (!early && me->fHeadlessWaited < me->fHeadlessDeadlineSec)' in hc
       and 'thread_call_enter_delayed(me->fHeadlessCall' in hc)
 check('the re-poll path releases the registration lock', hc.count('IOLockUnlock(me->fRegLock)') >= 2)
-check('a published head still stops the check', 'me->fFB ? "a display head published"' in hc)
+check('a published head still stops the check', '"a display head published"' in hc and 'me->fFB' in hc)
+check('a placeholder head (nvfbphantom=1) does not stop the check', 'phantomHead' in hc and 'NVRMPhantom' in hc)
 check('the hand-over never arms WindowServer', 'NVAccelHeadless' in hc and 'nvaccelfb' not in hc.split('const bool early')[1])
 # 2.5.3 field logs: a desktop whose only GPU is this card had the name restored at the deadline, CoreDisplay asked the
 # plugin for WindowServer's device, the plugin refused a headless GPU, and WindowServer aborted every ten seconds.

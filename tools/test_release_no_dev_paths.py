@@ -48,7 +48,8 @@ r = cpp(macro_c, '-DNVMTL_RELEASE=0')
 check('negative control: the macro keeps it in a dev build', r.returncode == 0 and '"/tmp/nvmtl-dump-request"' in r.stdout, r.stderr[:200])
 
 # 3. no bare literal in the sources outside the macro (an edit that forgets the macro is caught before any build)
-ALLOWED_BARE = ('"/tmp/nvmtl-"', '"/private/tmp/nvmtl-"', '"/private/tmp/nvmtl-off.log"')   # the release redirect's prefixes and the off-process log
+ALLOWED_BARE = ('"/tmp/nvmtl-"', '"/private/tmp/nvmtl-"', '"/private/tmp/nvmtl-off.log"',
+                '"/private/tmp/nvmtl-caps-%d.bin"')   # the release redirect's prefixes, the off-process log, and the last-resort caps cache
 def bare_dev_paths(text):
     out = []
     for n, line in enumerate(text.split('\n'), 1):

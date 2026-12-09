@@ -59,6 +59,13 @@ static char g_app_edit_ps_key;
 #ifndef NVMTL_RELEASE
 #define NVMTL_RELEASE 0
 #endif
+// A string the package build and install.sh look for, so a plugin built without NVMTL_RELEASE (it reads request files in
+// /tmp and writes frame dumps there) is refused before it can ship or be installed.
+#if NVMTL_RELEASE
+__attribute__((used)) const char nvmtl_build_flavor[] = "NVMTL_FLAVOR=release";
+#else
+__attribute__((used)) const char nvmtl_build_flavor[] = "NVMTL_FLAVOR=dev";
+#endif
 #if NVMTL_RELEASE
 #include <fcntl.h>
 static inline int nvmtl_rel_devpath(const char *p) {
@@ -617,6 +624,8 @@ __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
         else g_video_blackwell = dev >= 0x2b00 && dev < 0x3000;   // no profile (older NVRM): the GB20x device-id block
         nvlog("nvdec: decode service, GPU 10de:%04x (%s): registering the decoders at load", dev,
               g_video_blackwell ? "Blackwell" : "before Blackwell");
+        nvmtl_nvdec_register();
+        nvmtl_nvdec_hevc_register();
         // Safari's GPU process, QuickTime and FaceTime decode here. Our own H.264 decoder hands out buffers with fixed
         // attributes, and in these clients the picture comes out green; libnvencvt reads the client's attributes. It is
         // rated above ours, so where it applies it is the one chosen.

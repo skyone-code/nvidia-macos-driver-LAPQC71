@@ -27,8 +27,17 @@ check("the library is looked for beside the plugin, then in the AMD/Intel packag
 check("it registers at rating 1100, above the system's own decoders", "r(1100)" in fn)
 check("it is called only for the AMD (0x1002) and Intel (0x8086) vendors, before the NVIDIA registrations",
       "if (nvmtl_vk_vendor() == 0x1002 || nvmtl_vk_vendor() == 0x8086) nvmtl_nmxvt_register();" in src)
+# The fork registers the NVIDIA codecs on the next main-queue turn instead of inside initWithAcceleratorPort: (the
+# QQLive crash: a VideoToolbox component registered mid-init hands the enumerator a half-built device). Same guard,
+# same five registrations, same order -- the assertions check those rather than the one-line spelling.
+i = src.find("if (nvmtl_vk_vendor() == 0x10de) {")
+blk = src[i:src.find("\n    }\n", i)] if i >= 0 else ""
 check("the NVIDIA codec registrations are unchanged and still NVIDIA-only",
-      "if (nvmtl_vk_vendor() == 0x10de) {   /* NVDEC/NVENC are NVIDIA engines reached through NVRM */\n        nvmtl_nvdec_register();" in src)
+      blk.count("nvmtl_nvdec_register()") == 1 and blk.count("nvmtl_nvenc_register()") == 1
+      and blk.count("nvmtl_nvdec_hevc_register()") == 1 and blk.count("nvmtl_nvenc_hevc_register()") == 1
+      and blk.count("nvmtl_nvencvt_register(false)") == 1
+      and blk.index("nvmtl_nvdec_register()") < blk.index("nvmtl_nvencvt_register(false)")
+      and "nvmtl_nmxvt_register" not in blk)
 if "--old" in sys.argv:
     print(f"old revision: {'FAILED' if bad else 'all passed'} ({bad} failing)")
 sys.exit(1 if bad else 0)

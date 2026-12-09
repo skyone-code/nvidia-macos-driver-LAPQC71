@@ -48,7 +48,11 @@ assert 'if (standby->activateStandby()) standby->notifyConnectionChanged(100);' 
 assert hotplug.index('if (sl) IORecursiveLockUnlock(sl);') < hotplug.index('standby->activateStandby()')
 for method in ('applyMode(', 'flipToMemory(', 'setDisplayMode('):
     assert 'if (fStandby) return' in extract(src, 'NVRMNVDAFramebuffer::' + method)
-assert 'if (fDpyLost) return kIOReturnSuccess;' in extract(src, 'IOReturn NVRMNVDAFramebuffer::enableController(')
+# A lost display must still open: the 3.4.1 shape drops enableController's own short-circuit and lets applyMode answer,
+# which returns true for a lost one (and for the phantom placeholder), so the open cannot mark the framebuffer dead.
+assert 'if (fDpyLost) return true;' in extract(src, 'bool NVRMNVDAFramebuffer::applyMode(')
+assert 'if (fPhantom) {' in extract(src, 'bool NVRMNVDAFramebuffer::applyMode(')
+assert 'if (fDpyLost) return' not in extract(src, 'IOReturn NVRMNVDAFramebuffer::enableController(')
 vbl = extract(src, 'void NVRMNVDAFramebuffer::vblFire(')
 assert '!me->fStandby && me->fOwnsHead && me->fModeSet && !me->fDpyLost &&' in vbl
 assert vbl.index('!me->fStandby && me->fOwnsHead') < vbl.index('registerVblankIntrCallback(')
