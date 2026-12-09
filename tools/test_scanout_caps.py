@@ -37,6 +37,7 @@ struct Kms {
         if(index>=modes.size())return -1;*mode=modes[index];*valid=true;*pref=index==0;return 1;
     }
 };
+static int gNDpy = -1;   // displays found at boot (the reservation shares the BAR between them)
 struct NVRMNVDAFramebuffer {
     Kms *fKms=nullptr;void *fDev=this;unsigned fDisplay=1,fIndex=0;
     NvU32 fW=0,fH=0,fScalerMaxW=0,fScalerMaxH=0,fRasterMaxW=0,fPanelW=0,fPanelH=0;

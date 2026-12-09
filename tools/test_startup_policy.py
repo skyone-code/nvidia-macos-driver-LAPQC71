@@ -49,6 +49,9 @@ int main() {
     CHECK("a BAR1 left below 4 GB on a host that routes nothing higher stays put", !nvrmFallbackWindowAllowed(512ULL << 20, 8ULL << 30, false));
     CHECK("a same-size move of a BAR1 below 4 GB with no window stays refused", !nvrmFallbackWindowAllowed(512ULL << 20, 0, true));
     CHECK("a resize that stays under 4 GB with no window stays refused", !nvrmFallbackWindowAllowed(64ULL << 20, 256ULL << 20, true));
+    CHECK("the grow opt-in lets a 64 -> 256 MB resize use the fallback range (#489)", nvrmFallbackWindowAllowed(64ULL << 20, 256ULL << 20, false, true, 64ULL << 20));
+    CHECK("the grow opt-in does nothing for a same-size move", !nvrmFallbackWindowAllowed(256ULL << 20, 256ULL << 20, false, true, 256ULL << 20));
+    CHECK("the grow opt-in is off unless asked for", !nvrmFallbackWindowAllowed(64ULL << 20, 256ULL << 20, false, false, 64ULL << 20));
     CHECK("a BAR1 the firmware put above 4 GB keeps the old behaviour", nvrmFallbackWindowAllowed(8ULL << 30, 0, false));
     CHECK("order A: a head published before arming keeps arm-then-release", !nvrmReleaseBeforeArming(1, false) && !nvrmReleaseBeforeArming(1, true));
     CHECK("order B: no head and no display anywhere releases first", nvrmReleaseBeforeArming(0, true));
