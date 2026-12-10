@@ -54,7 +54,7 @@ case $REL in
   2.8) FIXES=$NVK/release-2.8/nvk-fixes-after-def16.patch
        BASE=17ca6174   # the 2.8 / 2.8.1 package was built on this Mesa; 2.9 moved to nvk/MESA_BASE (26.3)
        CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef" ;;
-  *) echo "STOP: release must be 3.0, 2.9 or 2.8"; exit 2 ;;
+  *) echo "STOP: release must be 3.1, 3.0, 2.9 or 2.8"; exit 2 ;;
 esac
 
 # NVK_EXTRA_PATCHES="nvk-upstream-nak" appends patch files from nvk/ to the chain (upstream NAK/NVK fixes newer than
@@ -84,15 +84,15 @@ git -C "$MESA_GIT" archive "$BASE" | tar -x -C "$S"
 # skipped whenever the definitions are already present; older ogkm trees still need it.
 cp -R "$OGKM" "$OUT/ogkm"
 if ! grep -q NVOS02_FLAGS_NUMA_NODE_VALID "$OUT/ogkm/src/common/sdk/nvidia/inc/nvos.h"; then
-  patch -p1 -s --no-backup-if-mismatch -d "$OUT/ogkm" < "$NVK/ogkm-nvos-620.patch"
+  patch -t -p1 -s --no-backup-if-mismatch -d "$OUT/ogkm" < "$NVK/ogkm-nvos-620.patch"
 else
   echo "ogkm-nvos-620: already in nvos.h, skipped"
 fi
-[ "$REL" = 2.8 ] || patch -p1 -s --no-backup-if-mismatch -d "$OUT/ogkm" < "$NVK/ogkm-warnings.patch"   # DRF_MASK, also defined by Mesa's drf.h
+[ "$REL" = 2.8 ] || patch -t -p1 -s --no-backup-if-mismatch -d "$OUT/ogkm" < "$NVK/ogkm-warnings.patch"   # DRF_MASK, also defined by Mesa's drf.h
 
 for p in $CHAIN; do
   f=$NVK/$p.patch; [ "$p" = "@FIXES" ] && f=$FIXES
-  patch -p1 -s --no-backup-if-mismatch -d "$S" < "$f" || { echo "STOP: $f does not apply"; exit 3; }
+  patch -t -p1 -s --no-backup-if-mismatch -d "$S" < "$f" || { echo "STOP: $f does not apply"; exit 3; }
   echo "applied $(basename "$f")"
 done
 # the shared layout headers of the hardware ray-traversal part live in nvk/hwrt (the host tests include them too)
