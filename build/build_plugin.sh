@@ -18,7 +18,7 @@ miss=0
 while IFS='|' read -r feat pat; do
   [ -z "$feat" ] && continue
   n=$(strings -a $O/NVMTLDriver | grep -c -- "$pat")
-  case "$feat" in "fps file"|"passtime instrument"|"dump request"|"trace request"|"noseed request") if [ -n "${RELEASE:-}" ]; then [ "$n" -eq 0 ] || { echo "  LEAKED diagnostic $feat  ($pat)"; miss=$((miss+1)); }; continue; fi;; esac
+  case "$feat" in "passtime instrument"|"dump request"|"trace request"|"noseed request") if [ -n "${RELEASE:-}" ]; then [ "$n" -eq 0 ] || { echo "  LEAKED diagnostic $feat  ($pat)"; miss=$((miss+1)); }; continue; fi;; esac
   [ "$n" -ge 1 ] || { echo "  MISSING $feat  ($pat)"; miss=$((miss+1)); }
 done <<'M'
 vendor compiler lane (NVIDIAShared)|NVIDIAShared
@@ -28,7 +28,7 @@ bindless-all heap slots|bindless-all - textures reach shaders
 dirty-only bindings|NVMTL_NO_DIRTYONLY
 fullclear (Apple whole-attachment clear)|begin_render: fullclear
 per-stage binding mask (gfx-bmask)|gmask
-fps file|nvmtl-fps-
+fps readout behind NVMTL_NO_FPS|nvmtl-fps-
 passtime instrument|nvmtl-passtime-request
 dump request|nvmtl-dump-request
 trace request|nvmtl-trace-request
@@ -37,6 +37,15 @@ library key memo (xlate)|library key memo: hit
 res2-evict (Apple order: newest wins the card)|on the allocating thread
 DLSS behind the MetalFX temporal scaler|served by DLSS
 M
+# The fps readout keeps its string in a release build and turns itself off at run time instead: "off = (NVMTL_RELEASE &&
+# !nvmtl_process_env_on()) ? 1 : ...". Requiring the string to be absent (as the list did above) failed every release
+# build, so it is a present-in-text check now. What matters is that the release still asks the gate before opening the log.
+if [ -f NVMTLObjects.m ]; then
+  grep -q 'off = (NVMTL_RELEASE && !nvmtl_process_env_on()) ? 1' NVMTLObjects.m \
+    || { echo "  MISSING fps gate (NVMTL_RELEASE && !nvmtl_process_env_on()) in NVMTLObjects.m"; miss=$((miss+1)); }
+  [ "$(strings -a $O/NVMTLDriver | grep -c 'NVMTL_NO_FPS')" -ge 1 ] \
+    || { echo "  MISSING fps gate name NVMTL_NO_FPS in the built bundle"; miss=$((miss+1)); }
+fi
 echo "plugin-$C  sha $(shasum -a256 $O/NVMTLDriver | cut -c1-8)  uuid $(otool -l $O/NVMTLDriver | awk '/uuid/{print $2; exit}')  warnings $(grep -c ': warning:' $O/NVMTLDriver.err)  markers-missing $miss"
 [ $miss = 0 ] || { echo "STOP: a live feature is missing from this build — do NOT stage it"; exit 6; }
 echo "$O/NVMTLDriver"

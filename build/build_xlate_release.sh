@@ -44,6 +44,9 @@ mkdir -p "$OUT"
 scp -q "$H:$R/out/libnvmtl_translate.dylib" "$H:$R/out/cargo.log" "$OUT/"
 D="$OUT/libnvmtl_translate.dylib"
 bash "$HERE/build/warn_ceiling.sh" translator "$(grep -c '^warning' "$OUT/cargo.log" || true)" "$OUT/cargo.log" || exit 4
-left=$(strings -a "$D" | grep -cE '/Users/|/Volumes/' || true)
-[ "$left" = 0 ] || { echo "STOP: $left build machine path(s) left in the dylib"; strings -a "$D" | grep -E '/Users/|/Volumes/' | sort -u | head -5; exit 5; }
+# The remap above names the build root, but rustc records the realpath: on macOS /tmp is a symlink to /private/tmp, so
+# a tree staged under either spelling leaks the other. The 3.1.x translators shipped with 193 "/private/tmp/xlate-build"
+# strings because this check looked only for /Users and /Volumes. Every absolute build-side prefix counts now.
+left=$(strings -a "$D" | grep -cE '/Users/|/Volumes/|/private/tmp/|/private/var/|/nvk-toolchain' || true)
+[ "$left" = 0 ] || { echo "STOP: $left build machine path(s) left in the dylib"; strings -a "$D" | grep -E '/Users/|/Volumes/|/private/tmp/|/private/var/|/nvk-toolchain' | sort -u | head -5; exit 5; }
 echo "libnvmtl_translate $(git -C "$HERE" rev-parse --short "$REV") sha $(shasum -a 256 "$D" | cut -c1-8) arch $(lipo -archs "$D") rustc $RV"
