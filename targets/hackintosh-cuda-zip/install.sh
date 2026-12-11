@@ -1,9 +1,9 @@
 #!/bin/bash
-# Hackintosh-cuda installer template (v3.4.3+): verify integrity, then install to
+# Hackintosh-cuda installer template: verify integrity, then install to
 # /Library/SkyOneCode/hackintosh-cuda-sm75 (root:wheel; sudo required).
 # Requires the LAPQC71 NVIDIA driver (or a compatible NVRM) already installed.
-# 3.4.3+: root-owned location under the fork's own /Library/SkyOneCode root — the
-# pre-3.4.3 home-dir install (~/nvk-cuda/hackintosh-cuda-sm75) is retired on the way.
+# Root-owned location under the fork's own /Library/SkyOneCode root — the
+# original 3.4.2 home-dir install (~/nvk-cuda/hackintosh-cuda-sm75) is retired on the way.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd -P)
@@ -28,7 +28,7 @@ rm -rf "$dest"
 ditto "$here" "$dest"
 rm -f "$dest/install.sh" "$dest/SHA256SUMS"
 chown -R root:wheel "$dest"
-# retire the pre-3.4.3 home-dir install
+# retire the original 3.4.2 home-dir install
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
   rm -rf "$(eval echo "~$SUDO_USER")/nvk-cuda/hackintosh-cuda-sm75" 2>/dev/null || true
 fi

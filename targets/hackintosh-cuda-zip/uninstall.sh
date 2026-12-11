@@ -1,7 +1,7 @@
 #!/bin/bash
 # Hackintosh-cuda uninstaller (ships inside the installed tree at
 # /Library/SkyOneCode/hackintosh-cuda-sm75/uninstall.sh): removes that tree and the
-# retired pre-3.4.3 home-dir install. The driver-owned /Library/SkyOneCode/cuda-sm75
+# retired original-3.4.2 home-dir install. The driver-owned /Library/SkyOneCode/cuda-sm75
 # and the kext/driver itself are not touched — use the driver package's uninstall.sh.
 set -euo pipefail
 

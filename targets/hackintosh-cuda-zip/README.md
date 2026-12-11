@@ -10,7 +10,7 @@
 | `uninstall.sh` | 随包进安装树，卸载时移除安装点并清 `~/nvk-cuda` 旧位置残留 |
 | `env.sh` | 自定位版环境模板（`NVK_CUDA_ROOT` 按脚本位置解析），nvJitLink 指向 `/Library/SkyOneCode/NVK-CUDA/` |
 
-3.4.3 起安装目的地为 `/Library/SkyOneCode/hackintosh-cuda-sm75`（此前是
-`~/nvk-cuda/hackintosh-cuda-sm75`，3.4.2 及更早的 zip 仍是家目录——升级用户由
-install.sh 迁移）。驱动一键装的 CUDA 用户态在 `/Library/SkyOneCode/cuda-sm75`，
+安装目的地为 `/Library/SkyOneCode/hackintosh-cuda-sm75`（首发的 3.4.2 zip 装在
+`~/nvk-cuda/hackintosh-cuda-sm75`——重打包后的 3.4.2 由 install.sh 迁移）。
+驱动一键装的 CUDA 用户态在 `/Library/SkyOneCode/cuda-sm75`，
 由驱动包 uninstall.sh 管理，两边互不覆盖。
