@@ -13,7 +13,14 @@ x86-64 macOS. The inference release includes llama.cpp, the CUDA compatibility
 libraries it uses, and the NVK renderer. Development is focused on local GGUF
 inference, GPU compatibility, and performance.
 
-> **LAPQC71 sm_75 fork（skyone-code）** — 本树是 [GeekAudio/Hackintosh-cuda](https://github.com/GeekAudio/Hackintosh-cuda) 的 LAPQC71 定制快照：13 个 CUDA 库全部按 **sm_75** 重编，94 个设备内核全量补齐，在 RTX 2070 Super Max-Q（LAPQC71D，`10de:1e91`）上整机验证。该 profile 已并入 [LAPQC71 NVIDIA 驱动](https://github.com/skyone-code/nvidia-macos-driver-LAPQC71)的一键安装（装到 `~/nvk-cuda/sm75`），AI 加装包为 `Hackintosh-cuda-v3.4.2-sm75.zip`。本树源码以该仓库的 `cuda-userland` 分支发布。
+> **LAPQC71 sm_75 fork（skyone-code）** — 本树是 [GeekAudio/Hackintosh-cuda](https://github.com/GeekAudio/Hackintosh-cuda) 的 LAPQC71 定制快照，相对上游的核心工作：
+> - 构建全链按 `KERNEL_SM` 参数化，13 个 CUDA 库全部按 **sm_75** 重编，94 个设备内核全量补齐（cudnn 44 / cusolver 17 / cusparse 13 / cublas 13 / cublaslt 2 / macuda 2 / cufft / curand / general）
+> - 修复 cublasLt tiled ptrarray 与 cufft permute3d 的 `.local` 溢出挂死（内核改用 shared 内存 staging）；NVVM/NVRTC 兼容层获得 clang codegen 兜底（llvm19 `llc` 输出损坏时自动切换）
+> - cusolver / cusparse 源码补 `share/` 内核路径 roots；打包 ELF 检查加 NVPTX cubin 白名单（`e_machine=190`）
+> - llama.cpp Vulkan 构建链：glslc → glslangValidator shim（`tools-sm75/glslc-shim/`）+ Vulkan-Hpp 合并头快照（`sdk-sm75/vulkan-merged-include/`）
+> - 真机验证（RTX 2070 Super Max-Q，LAPQC71D，`10de:1e91`）：llama.cpp b12921，Qwen3-8B Q4_K_M `-ngl 99` → pp512 **810** tokens/s、tg128 **33** tokens/s；同机 Vulkan 后端 509/26，CUDA 为推荐后端
+>
+> 该 profile 已并入 [LAPQC71 NVIDIA 驱动](https://github.com/skyone-code/nvidia-macos-driver-LAPQC71)的一键安装（装到 `~/nvk-cuda/sm75`），AI 加装包为 `Hackintosh-cuda-v3.4.2-sm75.zip`（llama.cpp 四件工具 + libggml-cuda，装到 `~/nvk-cuda/hackintosh-cuda-sm75`）。本树源码以该仓库的 `cuda-userland` 分支发布。
 
 ## GPU support
 
