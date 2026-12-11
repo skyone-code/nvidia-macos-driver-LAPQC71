@@ -2,14 +2,27 @@
 
 > **LAPQC71 fork（skyone-code）— 当前版本 3.4.2（标签 `v3.4.2`）**
 >
-> 本仓库是 [nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver) v3.4.1 全量移植的 LAPQC71 定制版，目标机型 LAPQC71D（RTX 2070 Super Max-Q，Turing `10de:1e91`，sm_75）。与上游 v3.4.1 的差异：
-> - NVK 按完整 `REL=3.1` 补丁链在 Mesa 26.3.1 上重编（含 #685 `NVRM_610_BOOST=apps` 功耗修复）
-> - 一键安装（`install.command` + `nullmoth-nvidia-3.4.2.tar.gz`）自带 **Turing sm_75 全量 CUDA 用户态**：13 个 CUDA 兼容库 + 94 个设备内核，装到 `~/nvk-cuda/sm75`，附 `rmmsgctl` 故障诊断开关
-> - 附带 AI 加装包 `Hackintosh-cuda-v3.4.2-sm75.zip`（llama.cpp b12921 + sm_75 CUDA 后端，装到 `~/nvk-cuda/hackintosh-cuda-sm75`）
-> - 实测 Qwen3-8B Q4_K_M `-ngl 99`：提示处理 810 tokens/s、生成 33 tokens/s（llama-bench pp512/tg128）
-> - CUDA 用户态完整源码在本仓库 `cuda-userland` 分支；Releases 的发布说明 GitHub 与 Gitee 保持一字不差
+> 本仓库是 [nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver) v3.4.1 全量移植的 LAPQC71 定制版，目标机型 LAPQC71D（RTX 2070 Super Max-Q，Turing `10de:1e91`，sm_75）。相对上游 v3.4.1（1503 个 fork 提交，78 文件 +4891/-374）：
 >
-> 下方为上游原文，安装步骤、OpenCore 配置与构建说明通用，链接指向上游项目。
+> **显示与合成**
+> - 上游 3.3/3.4 显示栈修复逐块移植进本 fork 的六个核心文件：DDC/I2C `kIOI2CInterfaceIDKey`、连接通知欠账（`fConnectOwed` 记账-偿付）、VRAM 洞记账与三个 sysctl、180° 旋转走 `kIOScaleRotateFlags`、`enableController`/`applyMode` 重排、热插拔 surround 顺序
+> - 补丁家族：`610-display-completion`、`610-setmode-reason`、`615-viewport-scaling`、`620-yuv420-hw`（上游 #459 通用移植）、`620-color-range`、`630-head-hwstate-debug`
+>
+> **性能移植**（同芯片 TU104 fork 线，详见 [docs/FORK-PERF-MERGE.md](docs/FORK-PERF-MERGE.md)）
+> - AIR 哈希复用：重复 dispatch 不再重哈希数 MB 文本，Geekbench Metal **59616 → 73075（+22.6%）**
+> - WindowServer 图像池复用 + 并发竞态修复；MPS 卷积诊断在 release 构建下跳过
+> - small-BAR 编码器余量（256 MiB 孔径预留 64 MiB，修 OBS 录制报 RM 0x51）；Metal 元数据/绑定开销削减（稀疏 descriptor 遍历、texture-address 增量刷新）
+>
+> **内核可观测性与电源**
+> - NVRM telemetry 层（`nvrm_telemetry_rusd`）、单写者日志块、#288 晚 arm 重排（`nvrmArmDisplayStack` 拆分）、`NvrmMoveQuiet` 包住三处 BAR1 写入点、`nvrm_fbinfo` 诊断、rtd3 客户端计数拆分（#672）、`nvrmBar1GrowArg`（#489，默认关）
+> - NVK 按完整 `REL=3.1` 补丁链在 Mesa 26.3.1 上重编：`NVRM_610_BOOST=apps` 真正落入 #685 修复分支——GPU 不再常驻 P3、面板常亮、空闲约 12 W
+>
+> **CUDA 用户态与 AI**
+> - 一键安装自带 **Turing sm_75 全量 CUDA 用户态**：13 库 + 94 内核（构建按 `KERNEL_SM` 参数化），装到 `~/nvk-cuda/sm75`，附 `rmmsgctl` fault 诊断开关（RM 标准控制命令，运行时生效不重启）
+> - AI 加装包 `Hackintosh-cuda-v3.4.2-sm75.zip`：llama.cpp b12921 + sm_75 CUDA 后端；实测 Qwen3-8B Q4_K_M `-ngl 99`：提示处理 810 tokens/s、生成 33 tokens/s（同机 Vulkan 后端 509/26，CUDA 为推荐后端）
+> - CUDA 用户态完整源码在本仓库 `cuda-userland` 分支
+>
+> Releases 的发布说明 GitHub 与 Gitee 一字不差；工程级细节见发行包内 `TECHNOTES-v3.4.2.md`。下方为上游原文，安装步骤、OpenCore 配置与构建说明通用，链接指向上游项目。
 
 A Metal driver for NVIDIA GeForce cards on macOS 15 Sequoia (Intel Macs and OpenCore PCs). It is open source; the
 kernel extensions, the Metal plugin and the shader translator are in this repository. The 1401 app that installs it

@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.4.2 (LAPQC71 fork)
+
+### New
+- Full Turing (sm_75) CUDA userland: 13 CUDA libraries and all 94 device kernels rebuilt with `KERNEL_SM` parameterization. Ships inside the one-click installer (installed to `~/nvk-cuda/sm75`) and as the `Hackintosh-cuda-v3.4.2-sm75.zip` add-on (llama.cpp b12921 + sm_75 backend). Qwen3-8B Q4_K_M `-ngl 99` on the LAPQC71D: 810 tokens/s prompt processing, 33 tokens/s generation.
+- `rmmsgctl`: runtime RM debug-print filter over the standard control command `NV0000_CTRL_CMD_SYSTEM_DEBUG_RMMSG_CTRL (0x121)`. Takes effect immediately, no restart, no kext change; installed to /Library/NullMoth, silent by default.
+
+### Fixed
+- NVK is rebuilt with the complete `REL=3.1` patch chain on Mesa 26.3.1, so `NVRM_610_BOOST=apps` now really reaches the #685 fix branch: the GPU no longer sits at P3 with the panel always on at roughly 12 W idle.
+- Ports of the upstream 3.3/3.4 display-stack fixes into the fork's six core files: DDC/I2C interface ID, owed connect notifications, VRAM hole accounting, 180° rotation via `kIOScaleRotateFlags`, `enableController`/`applyMode` reordering, hotplug surround order.
+- cublasLt tiled ptrarray and cufft permute3d kernels no longer spill `.local` and hang (shared-memory staging); NVVM/NVRTC falls back to clang codegen when the llvm19 `llc` output is broken.
+
+### Changed
+- Performance ports from the same-TU104 fork line (see `docs/FORK-PERF-MERGE.md`): AIR hash reuse (+22.6% Geekbench Metal), WindowServer image pool with its concurrency fix, convolution diagnostics skip, small-BAR encoder headroom (fixes OBS recording failing with RM 0x51), Metal metadata/binding overhead reduction.
+- NVRM telemetry layer (`nvrm_telemetry_rusd`), single-writer log blocks, late-arm reordering (`nvrmArmDisplayStack` split), `NvrmMoveQuiet`, rtd3 client accounting.
+- Components are versioned uniformly as 3.4.2 (four kexts, both NVAccel builds, plugin, VERSION) and re-signed; `tools/run_all_tests.py` 299 passed / 0 failed.
+
 ## 3.4.1
 
 ### Fixed
