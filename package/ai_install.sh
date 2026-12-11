@@ -13,7 +13,7 @@
 set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 HERE=$(cd "$(dirname "$0")" && pwd)
-NAME=Hackintosh-cuda-v3.3.0
+NAME=Hackintosh-cuda-v3.4.2-sm75
 ZIP_SHA=@AI_ZIP_SHA256@
 DEST=/Library/NullMoth/ai
 

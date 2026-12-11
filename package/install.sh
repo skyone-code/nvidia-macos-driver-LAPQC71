@@ -947,7 +947,7 @@ fi
 # kexts under the new NVK and plugin. A hang or fault there would block the root install with no time limit, and an app
 # capturing this run would never reach its own post-install steps. The user runs it after the restart, on the new
 # driver. A failure here never undoes the driver install. NULLMOTH_AI=0 skips it.
-if [ -f "$HERE/ai_install.sh" ] && [ -f "$HERE/ai/Hackintosh-cuda-v3.3.0.zip" ]; then
+if [ -f "$HERE/ai_install.sh" ] && [ -f "$HERE/ai/Hackintosh-cuda-v3.4.2-sm75.zip" ]; then
   if [ "${NULLMOTH_AI:-1}" = 0 ]; then
     echo "   Local AI skipped (NULLMOTH_AI=0)."
   else

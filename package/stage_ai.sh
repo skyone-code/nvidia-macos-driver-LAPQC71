@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT=${1:?pkgroot}; ZIP=${2:?Hackintosh-cuda zip}
 HERE=$(cd "$(dirname "$0")" && pwd)
 NAME=$(basename "$ZIP" .zip)
-[ "$NAME" = Hackintosh-cuda-v3.3.0 ] || { echo "STOP: ai_install.sh expects Hackintosh-cuda-v3.3.0.zip, got $NAME.zip"; exit 1; }
+[ "$NAME" = Hackintosh-cuda-v3.4.2-sm75 ] || { echo "STOP: ai_install.sh expects Hackintosh-cuda-v3.4.2-sm75.zip, got $NAME.zip"; exit 1; }
 /usr/bin/unzip -tq "$ZIP" >/dev/null || { echo "STOP: $ZIP is not a readable zip"; exit 1; }
 LISTING=$(/usr/bin/unzip -l "$ZIP")
 grep -q "$NAME/LICENSE\$" <<<"$LISTING" || { echo "STOP: $ZIP has no LICENSE (credit and licence must ship with it)"; exit 1; }
