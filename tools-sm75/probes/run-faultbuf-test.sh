@@ -10,7 +10,7 @@
 set -u
 
 TOOLS=/Users/skyone/nvidia-macos/driver-repo/tools-sm75
-CUDA_ROOT=/Users/skyone/nvk-cuda/sm75
+CUDA_ROOT=/Library/SkyOneCode/cuda-sm75
 OUT=/tmp/faultbuf-test.log
 
 echo "== driver =="

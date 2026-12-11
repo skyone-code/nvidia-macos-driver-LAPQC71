@@ -3,7 +3,7 @@
 # per-process). Reports ISR deltas and any RM fault-side lines in that window.
 set +u
 P=/Users/skyone/nvidia-macos/driver-repo/tools-sm75/probes
-export DYLD_LIBRARY_PATH="/Users/skyone/nvk-cuda/sm75/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+export DYLD_LIBRARY_PATH="/Library/SkyOneCode/cuda-sm75/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 
 for spec in "$@"; do
     a=$(sysctl -n debug.nvrm_isr_count); h=$(sysctl -n debug.nvrm_isr_handled)

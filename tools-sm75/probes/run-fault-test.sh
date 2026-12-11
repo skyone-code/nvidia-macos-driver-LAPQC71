@@ -22,7 +22,7 @@ echo
 echo "== 3. run fault probe =="
 # faultprobe needs the sm_75 CUDA userland (no embedded rpath)
 CUDA_ROOT=/Users/skyone/nvkcuda/sm75
-[ -d "$CUDA_ROOT" ] || CUDA_ROOT="$HOME/nvk-cuda/sm75"
+[ -d "$CUDA_ROOT" ] || CUDA_ROOT="/Library/SkyOneCode/cuda-sm75"
 . "$CUDA_ROOT/env.sh" 2>/dev/null || true
 export DYLD_LIBRARY_PATH="$CUDA_ROOT/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 "$PROBE" 2>&1 | tee -a "$OUT"

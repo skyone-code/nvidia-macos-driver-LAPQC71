@@ -21,20 +21,22 @@
 
 ## 安装（两条路径，装一即可）
 
-**路径 A —— 随驱动一键安装**（推荐，装纯 CUDA 用户态）：装 LAPQC71 NVIDIA 3.4.2 驱动时自动装到 `~/nvk-cuda/sm75`。验证：
+**路径 A —— 随驱动一键安装**（推荐，装纯 CUDA 用户态）：装 LAPQC71 NVIDIA 3.4.3+ 驱动时自动装到 `/Library/SkyOneCode/cuda-sm75`（3.4.2 及更早为 `~/nvk-cuda/sm75`，装新版驱动会自动迁移）。验证：
 
 ```bash
-source ~/nvk-cuda/sm75/env.sh
-~/nvk-cuda/sm75/verify.sh
+source /Library/SkyOneCode/cuda-sm75/env.sh
+/Library/SkyOneCode/cuda-sm75/verify.sh
 ```
 
-**路径 B —— AI 加装包**（含 llama.cpp）：解压 `Hackintosh-cuda-v3.4.2-sm75.zip`，`sudo bash install.sh`（先 SHA256SUMS 自校验，再 GPU 冒烟），装到 `~/nvk-cuda/hackintosh-cuda-sm75`：
+**路径 B —— AI 加装包**（含 llama.cpp）：解压 `Hackintosh-cuda-v3.4.3-sm75.zip`，`sudo bash install.sh`（先 SHA256SUMS 自校验，再 GPU 冒烟），装到 `/Library/SkyOneCode/hackintosh-cuda-sm75`：
 
 ```bash
-source ~/nvk-cuda/hackintosh-cuda-sm75/env.sh
+source /Library/SkyOneCode/hackintosh-cuda-sm75/env.sh
 llama-infer -m /path/to/model.gguf          # 一键推理
 llama-server -m /path/to/model.gguf --port 8080   # 本地 API
 ```
+
+卸载：`sudo bash /Library/SkyOneCode/hackintosh-cuda-sm75/uninstall.sh`（不动驱动装的用户态）。
 
 环境预设已写进 `env.sh`：`GGML_CUDA_PDL=0`（sm_75 上 PDL 探测必报错）、`LLAMA_ARG_DEVICE=CUDA0`（多后端注册时防止权重留在 CPU）。
 
