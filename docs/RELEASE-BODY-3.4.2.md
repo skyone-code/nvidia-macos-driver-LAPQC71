@@ -4,7 +4,7 @@ LAPQC71 NVIDIA Driver
 新增
 - Turing（RTX 20 系）VP9 硬解补齐，浏览器看 VP9 视频走 GPU
 - 一键安装自带 CUDA 用户态，装完即可用，无需单独下载
-- 可选 AI 加装包：llama.cpp 四件工具加 CUDA 后端一键安装
+- 可选 AI 加装包（Hackintosh-cuda-v3.4.2-sm75.zip，release 页单独下载）：llama.cpp 四件工具加 CUDA 后端
 - rmmsgctl 故障诊断开关：运行时开或关 GPU fault 日志，立即生效不用重启
 
 修复
