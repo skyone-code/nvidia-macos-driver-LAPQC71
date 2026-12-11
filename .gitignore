@@ -7,3 +7,8 @@ __pycache__/
 # Cargo build output: never committed.
 translator/translator/target/
 .DS_Store
+
+# Release assist (per-version engineering notes, release body copies): the
+# authoritative copy lives in the local release staging folder, never here.
+docs/TECHNOTES-*.md
+docs/RELEASE-BODY-*.md

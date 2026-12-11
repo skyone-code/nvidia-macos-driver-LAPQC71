@@ -19,7 +19,7 @@
 - **可观测性** —— NVRM telemetry 层、单写者日志块、晚 arm 重排、`NvrmMoveQuiet`、`nvrm_fbinfo`、`rmmsgctl`（运行时 fault 诊断，不重启）
 - **CUDA / AI** —— 构建链按 `KERNEL_SM` 参数化；cuBLASLt/cuFFT `.local` 溢出修复；NVVM/NVRTC clang 兜底；llama.cpp Vulkan 构建链（glslc shim + Vulkan-Hpp 快照，见 `cuda-userland` 分支）
 
-工程级细节见 [docs/TECHNOTES-3.4.2.md](docs/TECHNOTES-3.4.2.md)；逐版变更见 [CHANGELOG.md](CHANGELOG.md) 的 3.4.2 节。
+逐版变更见 [CHANGELOG.md](CHANGELOG.md) 的 3.4.2 节。
 
 ## 安装
 
@@ -58,14 +58,13 @@ llama-infer -m /path/to/model.gguf
 | `main` | 驱动源码（kexts / plugin / translator / nvk / build / package） |
 | `cuda-userland` | CUDA 用户态源码：13 库 C 源码、94 内核 targets、sdk / tools / glslc shim |
 
-Releases 发布说明 GitHub 与 Gitee 一字不差；App 更新说明正文见 [docs/RELEASE-BODY-3.4.2.md](docs/RELEASE-BODY-3.4.2.md)。
+Releases 发布说明 GitHub 与 Gitee 一字不差。
 
 ## 文档
 
 | 文档 | 内容 |
 |---|---|
 | [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md) | 上游原版 README：OpenCore 手动配置、1401 安装器、构建步骤、双系统 |
-| [docs/TECHNOTES-3.4.2.md](docs/TECHNOTES-3.4.2.md) | 3.4.2 工程记录：NVK 重编考证、CUDA 修复、基准数据 |
 | [docs/FORK-PERF-MERGE.md](docs/FORK-PERF-MERGE.md) | TU104 性能移植的评估与移植清单 |
 | 上游项目 | [nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver) · [1401 安装器](https://github.com/nullmoth/1401) · [troubleshooting](docs/TROUBLESHOOTING.md) |
 
