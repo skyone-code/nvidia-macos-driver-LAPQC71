@@ -527,11 +527,11 @@ for c in aircache spvcache; do
 done
 # A user's own settings survive updates: the lines between these two markers in nvrm610.conf are put back after the
 # copy below. An RTX 3050 (GA106, GH #130) ran only with NVMTL_NO_SURFACE_PAGEOFF=1 and uncached command pools, and every
-# update wrote the file fresh and dropped them. Only driver knobs (NVMTL_/NVK_/NVRM_ with plain values) are kept; a value may carry , = * so that
+# update wrote the file fresh and dropped them. Only driver knobs (NVMTL_/NVK_/NVRM_ with plain values, and the bare NVK recipe switch BOOST=[01]) are kept; a value may carry , = * so that
 # the per-application frame-rate list (NVMTL_FPS_LIMIT=Game=60,*=0) survives, and no shell metacharacter.
 MYCONF_START='# --- my settings, kept on update ---'; MYCONF_END='# --- end my settings ---'
 [ ! -f "$GB/nvmtl/nvrm610.conf" ] || sed -n "/^$MYCONF_START\$/,/^$MYCONF_END\$/p" "$GB/nvmtl/nvrm610.conf" \
-  | grep -E "^($MYCONF_START|$MYCONF_END|(NVMTL|NVK|NVRM)_[A-Z0-9_]+=[A-Za-z0-9._,=*-]{0,160})\$" > "$T/my-conf" || : > "$T/my-conf"
+  | grep -E "^($MYCONF_START|$MYCONF_END|(NVMTL|NVK|NVRM)_[A-Z0-9_]+=[A-Za-z0-9._,=*-]{0,160}|BOOST=[01])\$" > "$T/my-conf" || : > "$T/my-conf"
 for b in NVMTLDriver.bundle nvmtl; do rm -rf "$GB/$b" && ditto "$HERE/Library/GPUBundles/$b" "$GB/$b" || die "copy $b (restore from $BK)"; done
 # Packages up to 2.8.1 installed NVIDIAShared.bundle, which held two of NVIDIA's closed compiler libraries. This package
 # does not carry it (the plugin only ever used it when a developer switch was set), and an update takes the old copy away.
@@ -892,37 +892,142 @@ EOF
 chmod 644 "$BLP" && chown root:wheel "$BLP" || die "backlight job permissions"
 ok "panel brightness is kept on disk too, for firmware that drops NVRAM writes"
 
-ba=$(nvram boot-args 2>/dev/null | cut -f2-)
-for a in nvfb=1 nvaccel=1; do case " $ba " in *" $a "*) ;; *) echo "   NOTE: boot-args lack '$a' — add it in your OpenCore config.plist (README: Install — by hand), or let the 1401 Mac app set OpenCore up";; esac; done
+# Fork (LAPQC71) 3.1: a fresh machine must carry the whole argument set or the desktop comes up with no NVIDIA
+# display at all. Missing arguments are appended; a wrong value for the strictly parsed ones (nvfbheads,
+# nvrmsettle) is corrected to the canonical value. Arguments already carrying their canonical value are never
+# touched, so a machine with its own tuned boot-args keeps them. When NMTrust is routed the two AMFI
+# relaxations are taken OUT instead (they fight it).
+# The transformation is applied in TWO places, because on OpenCore machines the config.plist boot-args are
+# re-injected at every boot and a bare NVRAM write does not survive the reboot:
+#   1. the running NVRAM (best-effort, helps OpenCore-less setups), and
+#   2. the OpenCore config.plist NVRAM:Add entry itself, edited through PlistBuddy with a backup kept
+#      beside it and plutil -lint run on the result (a broken config means an unbootable machine, so any
+#      failure restores the backup and falls back to a printed note).
+# Everything added or corrected is recorded in /Library/NullMoth/added-boot-args and everything taken out in
+# /Library/NullMoth/removed-boot-args, so uninstall.sh takes only those back out / puts them back.
 # WindowServer is a platform binary: with AMFI enforcing it refuses the Metal plugin ("mapping process is a platform
 # binary, but mapped file is not"), reaches the desktop with no Metal device and asserts "Failed to create MetalDevice".
-# Two reports had boot-args with nvfb/nvaccel but neither AMFI argument.
-amfi_note() {
-  # with NMTrust in place in the running kernel the arguments are not needed (code signing is on by the user's choice)
-  [ "$(sysctl -n debug.nmtrust_routed 2>/dev/null)" != 2 ] || return 0
-  case " $1 " in *" amfi_get_out_of_my_way="*|*" amfi="*) ;;
-    *) echo "   NOTE: boot-args lack 'amfi_get_out_of_my_way=0x1 amfi=0x80' — without them WindowServer refuses the NVIDIA Metal plugin and the desktop has no Metal device; add them in your OpenCore config.plist, or let the 1401 Mac app set OpenCore up";;
-  esac
-}
-amfi_note "$ba"
-# WhateverGreen's boot screen copy (on unless gfxrst=4) reads a console mapping macOS may already have freed when this
-# driver's display first opens, and the Mac panics in IOFramebuffer::postOpen.
-# A note alone left machines unprotected, so the installer also adds gfxrst=4 to the NVRAM boot-args when no gfxrst is
-# set (a gfxrst the user chose stays). OpenCore configs that write their own boot-args at every start replace the NVRAM
-# value, so the note about config.plist stays; uninstall.sh removes only a gfxrst=4 recorded here as added.
-weg_gfxrst() {   # $1 = current boot-args; prints the boot-args to write, or nothing when no change is due
-  case " $1 " in *" gfxrst="*) return 0;; esac
-  if [ -n "$1" ]; then echo "$1 gfxrst=4"; else echo "gfxrst=4"; fi
-}
-if kmutil showloaded --list-only --bundle-identifier as.vit9696.WhateverGreen 2>/dev/null | grep -q WhateverGreen; then
-  nb=$(weg_gfxrst "$ba")
-  if [ -n "$nb" ]; then
-    if nvram boot-args="$nb" 2>/dev/null; then
-      mkdir -p /Library/NullMoth && echo "gfxrst=4" > /Library/NullMoth/added-boot-args
-      echo "   WhateverGreen is loaded: added gfxrst=4 to the NVRAM boot-args (its boot screen copy can panic the Mac when the NVIDIA display first opens)"
-    fi
-    echo "   NOTE: also add 'gfxrst=4' to boot-args in your OpenCore config.plist — a config that sets boot-args at every start replaces the NVRAM value"
+# gfxrst=4: WhateverGreen's boot screen copy reads a console mapping macOS may already have freed when this driver's
+# display first opens, and the Mac panics in IOFramebuffer::postOpen.
+transform_args() {   # $1 = current boot-args string; sets TR_ADD / TR_FIX / TR_RM / TR_OUT (NOT in a subshell — the results are read through the TR_ variables)
+  local cur="$1" out="" t a pair key val had args
+  TR_ADD=""; TR_FIX=""; TR_RM=""
+  # strictly parsed arguments: exactly one token carrying exactly the canonical value (a wrong value is corrected)
+  for pair in nvfbheads=1 nvrmsettle=3000; do
+    key=${pair%%=*}; val=${pair#*=}; had=0; out=""
+    for t in $cur; do
+      case "$t" in
+        "$key="*) if [ "$t" = "$pair" ]; then had=1; out="$out $t"; fi;;
+        *) out="$out $t";;
+      esac
+    done
+    cur="${out# }"
+    [ $had = 1 ] || { TR_FIX="$TR_FIX $pair"; cur="$cur $pair"; }
+  done
+  # plain missing arguments: append, never touch what is already there
+  out="$cur"
+  args="ipc_control_port_options=0 nvfb=1 nvaccel=1 gfxrst=4 igfxfw=2 -nvkmsnosmooth"
+  # NMTrust routed means code signing stays on by the user's choice; the two AMFI relaxations fight
+  # it, so they are added only when NMTrust is not active — and actively taken out when it is
+  # (leaving them in would undo what NMTrust is there for).
+  if [ "$(sysctl -n debug.nmtrust_routed 2>/dev/null)" != 2 ]; then args="$args amfi_get_out_of_my_way=0x1 amfi=0x80"; fi
+  for a in $args; do
+    case " $cur " in *" $a "*) ;; *) TR_ADD="$TR_ADD $a"; out="$out $a";; esac
+  done
+  cur="${out# }"
+  if [ "$(sysctl -n debug.nmtrust_routed 2>/dev/null)" = 2 ]; then
+    out=""
+    for t in $cur; do
+      case "$t" in
+        amfi_get_out_of_my_way=*|amfi=*) TR_RM="$TR_RM $t";;
+        *) out="$out $t";;
+      esac
+    done
+    cur="${out# }"
   fi
+  TR_OUT="$cur"
+}
+
+record_args() {   # the tokens this run added / corrected / removed, for uninstall.sh to reverse
+  mkdir -p /Library/NullMoth
+  for a in $TR_ADD $TR_FIX; do echo "$a" >> /Library/NullMoth/added-boot-args; done
+  printf '%s\n' $TR_RM >> /Library/NullMoth/removed-boot-args 2>/dev/null || :
+}
+
+ba=$(nvram boot-args 2>/dev/null | cut -f2-)
+transform_args "$ba"; nvr=$TR_OUT
+TR_ADD_SAVED=$TR_ADD; TR_FIX_SAVED=$TR_FIX; TR_RM_SAVED=$TR_RM
+
+# --- 1. the running NVRAM (best-effort; on OpenCore machines config.plist wins at the next boot) ---
+if [ "$nvr" = "$ba" ]; then
+  ok "boot-args already carry every required argument"
+else
+  if nvram boot-args="$nvr" 2>/dev/null; then
+    record_args
+    [ -n "$TR_FIX_SAVED" ] && ok "boot-args value set:$TR_FIX_SAVED"
+    [ -n "$TR_ADD_SAVED" ] && ok "boot-args completed, added:$TR_ADD_SAVED"
+    [ -n "$TR_RM_SAVED" ] && ok "boot-args AMFI relaxations removed (NMTrust is routed, they would fight it):$TR_RM_SAVED"
+  else
+    echo "   NOTE: boot-args could not be written to NVRAM (nvram failed)."
+    [ -n "$TR_RM_SAVED" ] && echo "   NOTE: remove these by hand, NMTrust is routed and they fight it:$TR_RM_SAVED"
+    echo "   NOTE: set these in your OpenCore config.plist:$TR_ADD_SAVED$TR_FIX_SAVED"
+  fi
+fi
+
+# --- 2. the OpenCore config.plist (the place these arguments actually survive a reboot) ---
+OC_CFG=""
+for v in /Volumes/EFI /Volumes/ESP; do
+  [ -f "$v/EFI/OC/config.plist" ] && { OC_CFG="$v/EFI/OC/config.plist"; break; }
+done
+if [ -z "$OC_CFG" ]; then
+  for d in $(diskutil list 2>/dev/null | awk '/EFI/ {n++; for (i = 1; i <= NF; i++) if ($i ~ /^disk[0-9]+s[0-9]+$/) print $i}' | sort -u); do
+    mp=$(diskutil mount "$d" 2>/dev/null) || continue
+    v=${mp##* }
+    if [ -f "$v/EFI/OC/config.plist" ]; then OC_CFG="$v/EFI/OC/config.plist"; break; else diskutil unmount "$v" >/dev/null 2>&1 || true; fi
+  done
+fi
+if [ -n "$OC_CFG" ] && [ -x /usr/libexec/PlistBuddy ]; then
+  PB=/usr/libexec/PlistBuddy
+  BK=":NVRAM:Add:7C436110-AB2A-4BBB-A880-FE41995C9F82:boot-args"
+  cab=$("$PB" -c "Print $BK" "$OC_CFG" 2>/dev/null)
+  transform_args "$cab"; ncb=$TR_OUT
+  if [ "$ncb" != "$cab" ]; then
+    cp -p "$OC_CFG" "$OC_CFG.nullmoth-bak" 2>/dev/null || :
+    if "$PB" -c "Set $BK $ncb" "$OC_CFG" 2>/dev/null && plutil -lint "$OC_CFG" >/dev/null 2>&1; then
+      record_args
+      ok "OpenCore config boot-args updated: $OC_CFG (backup: config.plist.nullmoth-bak)"
+      [ -n "$TR_RM_SAVED" ] && ok "config AMFI relaxations removed (NMTrust is routed):$TR_RM_SAVED"
+    else
+      [ -f "$OC_CFG.nullmoth-bak" ] && mv -f "$OC_CFG.nullmoth-bak" "$OC_CFG"
+      echo "   NOTE: the OpenCore config was left untouched (the edit did not pass lint). Set these in config.plist by hand:$TR_ADD_SAVED$TR_FIX_SAVED"
+      [ -n "$TR_RM_SAVED" ] && echo "   NOTE: also remove these from config.plist, NMTrust is routed and they fight it:$TR_RM_SAVED"
+    fi
+  fi
+else
+  echo "   NOTE: no OpenCore config.plist was found on any ESP — if this machine boots through OpenCore, set these in its config.plist by hand:$TR_ADD_SAVED$TR_FIX_SAVED"
+fi
+
+# RmMsg fault-visibility tool (upstream NV0000_CTRL_CMD_SYSTEM_DEBUG_RMMSG_CTRL 0x121):
+# runtime control, no boot-arg, no reboot. GET works for any user; SET needs root. Nothing
+# here enables it — run `sudo /Library/NullMoth/rmmsgctl SET kgmmu@1,kernelgmmu@1,faultbuf@1,intr@1`
+# to make RM-side fault handling visible in the log, and `SET ""` to silence it again.
+mkdir -p /Library/NullMoth
+for t in rmmsgctl rmmsgctl.c; do
+  [ -f "$HERE/$t" ] || continue
+  cp -p "$HERE/$t" "/Library/NullMoth/$t" && chmod 0755 "/Library/NullMoth/$t" || true
+done
+
+# NVK CUDA sm_75 userland: installed into the invoking user's home (install runs as root, so
+# resolve the real user through SUDO_USER). Location-independent (@rpath dylibs, self-locating
+# env.sh and verify.sh). Merges over an existing install; uninstall.sh does not remove it.
+if [ "$AUDIO_ONLY" = 0 ] && [ -d "$HERE/nvk-cuda-sm75" ]; then
+  REAL_HOME=$(eval echo "~${SUDO_USER:-$USER}")
+  [ -d "$REAL_HOME" ] || REAL_HOME="$HOME"
+  mkdir -p "$REAL_HOME/nvk-cuda"
+  rm -rf "$REAL_HOME/nvk-cuda/sm75"
+  ditto "$HERE/nvk-cuda-sm75" "$REAL_HOME/nvk-cuda/sm75" || die "install the NVK CUDA sm_75 userland to $REAL_HOME/nvk-cuda/sm75"
+  chown -R "${SUDO_USER:-$USER}" "$REAL_HOME/nvk-cuda" 2>/dev/null || true
+  ok "NVK CUDA sm_75 userland installed to $REAL_HOME/nvk-cuda/sm75 (source ~/nvk-cuda/sm75/env.sh)"
 fi
 
 # Optional DLSS 4 / 4.5 files: downloaded from NVIDIA on this Mac and checked against pinned hashes. A failure here
