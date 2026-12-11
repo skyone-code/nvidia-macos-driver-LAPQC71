@@ -1,0 +1,53 @@
+#!/bin/bash
+# glslc shim backed by glslangValidator 16.6.0 (same Vulkan SDK generation).
+# Covers llama.cpp vulkan-shaders-gen invocation forms:
+#   glslc [-O] -fshader-stage=compute --target-env=vulkanX.Y [-DVAR=VAL...] IN -o OUT [-MD -MF FILE]
+#   glslc -o - -fshader-stage=compute --target-env=vulkan1.3 IN   (CMake extension probes)
+GLV="$HOME/nvidia-macos/workspace/01-NV工作区/nvk-toolchain/glslang/bin/glslangValidator"
+out=""; stage=""; tenv=""; src=""; depfile=""
+args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -MF) depfile="$2"; shift 2 ;;
+    -MD) shift ;;
+    -fshader-stage=*) stage="${1#-fshader-stage=}"; shift ;;
+    --target-env=*) tenv="${1#--target-env=}"; shift ;;
+    -O) shift ;;  # this glslangValidator links no optimizer; skip
+    -D*) args+=("$1"); shift ;;
+    -*) shift ;;
+    *) src="$1"; shift ;;
+  esac
+done
+[ -z "$src" ] && { echo "glslc-shim: no input" >&2; exit 2; }
+case "$stage" in
+  compute|"") stage=comp ;;
+  vertex) stage=vert ;;
+  fragment) stage=frag ;;
+  geometry) stage=geom ;;
+  tessellation_control) stage=tesc ;;
+  tessellation_evaluation) stage=tese ;;
+esac
+# glslang needs GL_GOOGLE_include_directive requested for #include; glslc doesn't.
+# Inject it into a temp copy, and give -I the shader's own directory.
+tmp=""
+compile_src="$src"
+if grep -q '#include' "$src" 2>/dev/null; then
+  tmp="/tmp/glslc-shim-$$-$RANDOM.comp"
+  awk 'BEGIN{d=0} {print} !d && /^#version/ {print "#extension GL_GOOGLE_include_directive : require"; d=1}' "$src" > "$tmp"
+  compile_src="$tmp"
+fi
+cmd=("$GLV" -V -S "$stage" -w --quiet -I"$(cd "$(dirname "$src")" && pwd)")
+[ -n "$tenv" ] && cmd+=(--target-env "$tenv")
+[ ${#args[@]} -gt 0 ] && cmd+=("${args[@]}")
+if [ "$out" = "-" ]; then cmd+=("$compile_src" -o /dev/stdout); else cmd+=("$compile_src" -o "$out"); fi
+[ -n "$depfile" ] && cmd+=(--depfile "$depfile")
+err=$("${cmd[@]}" 2>&1 >/dev/null); rc=$?
+[ -n "$tmp" ] && rm -f "$tmp"
+[ -n "$NVK_GLSLC_DEBUG" ] && printf '[glslc-shim] rc=%s src=%s\n%s\n' "$rc" "$src" "$err" >> /tmp/glslc-shim-debug.log
+if [ $rc -ne 0 ]; then
+  printf '%s\n' "$err" >&2
+  ext=$(printf '%s' "$err" | grep -o "GL_[A-Za-z0-9_]*" | head -1)
+  [ -n "$ext" ] && printf 'extension not supported: %s\n' "$ext" >&2
+fi
+exit $rc

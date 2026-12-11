@@ -85,3 +85,8 @@ RTX 3080 上验证部分 PyTorch 和 cuDNN 算子，整模型端到端训练及�
 - [显卡移植指南](cuda/GPU-PORTING.md)与[适配资料提取](cuda/GPU-EVIDENCE.md)
 - [提交显卡适配、推理故障或性能结果](https://github.com/GeekAudio/Hackintosh-cuda/issues/new/choose)
 - [SDK 源码与构建指南](cuda/README.zh-CN.md)、[API 测试覆盖](cuda/COMPATIBILITY.zh-CN.md)、[项目许可](LICENSE)和[第三方声明](NOTICE)
+
+## Vulkan 构建补充（2026-12-11）
+
+- `tools-sm75/glslc-shim/`：llama.cpp Vulkan 构建所需的 glslc → glslangValidator shim，规范安装位 `~/bin-glslc-shim/`
+- `sdk-sm75/vulkan-merged-include/`：Vulkan-Hpp（VK_HEADER_VERSION 370）与 Vulkan-Headers 的合并头快照。llama.cpp Vulkan 构建缺 `vulkan/vulkan.hpp` 时，用 `CMAKE_CXX_FLAGS="-I <本目录>/sdk-sm75/vulkan-merged-include"` 前置注入（-I 优先于 -isystem，保证整套头版本一致）
