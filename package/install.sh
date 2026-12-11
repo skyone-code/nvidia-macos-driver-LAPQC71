@@ -1017,17 +1017,28 @@ for t in rmmsgctl rmmsgctl.c; do
   cp -p "$HERE/$t" "/Library/NullMoth/$t" && chmod 0755 "/Library/NullMoth/$t" || true
 done
 
-# NVK CUDA sm_75 userland: installed into the invoking user's home (install runs as root, so
-# resolve the real user through SUDO_USER). Location-independent (@rpath dylibs, self-locating
-# env.sh and verify.sh). Merges over an existing install; uninstall.sh does not remove it.
+# NVK CUDA sm_75 userland: installed under /Library/SkyOneCode (root:wheel), the fork's own
+# compute-runtime root. The pre-3.4.3 location was ~/nvk-cuda/sm75, which housekeeping tools
+# like to sweep away. Location-independent (@rpath dylibs, self-locating env.sh and verify.sh).
+# Installs that predate 3.4.3 are migrated: the old home-dir tree and the GeekAudio-cache
+# ptxjit ELF blob move to the new root, then the leftovers are retired.
 if [ "$AUDIO_ONLY" = 0 ] && [ -d "$HERE/nvk-cuda-sm75" ]; then
   REAL_HOME=$(eval echo "~${SUDO_USER:-$USER}")
   [ -d "$REAL_HOME" ] || REAL_HOME="$HOME"
-  mkdir -p "$REAL_HOME/nvk-cuda"
-  rm -rf "$REAL_HOME/nvk-cuda/sm75"
-  ditto "$HERE/nvk-cuda-sm75" "$REAL_HOME/nvk-cuda/sm75" || die "install the NVK CUDA sm_75 userland to $REAL_HOME/nvk-cuda/sm75"
-  chown -R "${SUDO_USER:-$USER}" "$REAL_HOME/nvk-cuda" 2>/dev/null || true
-  ok "NVK CUDA sm_75 userland installed to $REAL_HOME/nvk-cuda/sm75 (source ~/nvk-cuda/sm75/env.sh)"
+  mkdir -p /Library/SkyOneCode
+  rm -rf /Library/SkyOneCode/cuda-sm75
+  ditto "$HERE/nvk-cuda-sm75" /Library/SkyOneCode/cuda-sm75 || die "install the NVK CUDA sm_75 userland to /Library/SkyOneCode/cuda-sm75"
+  chown -R root:wheel /Library/SkyOneCode/cuda-sm75
+  # migrate the ptxjit nvJitLink ELF blob (3.4.2 and earlier kept it in the user cache)
+  if [ -d "$REAL_HOME/Library/Caches/GeekAudio/NVK-CUDA" ]; then
+    rm -rf /Library/SkyOneCode/NVK-CUDA
+    ditto "$REAL_HOME/Library/Caches/GeekAudio/NVK-CUDA" /Library/SkyOneCode/NVK-CUDA
+    chown -R root:wheel /Library/SkyOneCode/NVK-CUDA
+    rm -rf "$REAL_HOME/Library/Caches/GeekAudio/NVK-CUDA"
+  fi
+  # retire the pre-3.4.3 home-dir install (sm75 userland and the old AI-pack location alike)
+  rm -rf "$REAL_HOME/nvk-cuda"
+  ok "NVK CUDA sm_75 userland installed to /Library/SkyOneCode/cuda-sm75 (source /Library/SkyOneCode/cuda-sm75/env.sh)"
 fi
 
 # Optional DLSS 4 / 4.5 files: downloaded from NVIDIA on this Mac and checked against pinned hashes. A failure here

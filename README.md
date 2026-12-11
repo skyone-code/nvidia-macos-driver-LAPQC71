@@ -5,8 +5,8 @@
 | | |
 |---|---|
 | 驱动 | 四 kext + Metal 插件 + NVK（完整 `REL=3.1` 补丁链，Mesa 26.3.1），版本统一 3.4.2 |
-| CUDA 用户态 | 13 库 + 94 设备内核全量 sm_75，随一键安装装到 `~/nvk-cuda/sm75` |
-| AI 加装包 | llama.cpp b12921 + sm_75 CUDA 后端，装到 `~/nvk-cuda/hackintosh-cuda-sm75` |
+| CUDA 用户态 | 13 库 + 94 设备内核全量 sm_75，随一键安装装到 `/Library/SkyOneCode/cuda-sm75`（3.4.3 起，旧版装在 `~/nvk-cuda/sm75` 会自动迁移） |
+| AI 加装包 | llama.cpp b12921 + sm_75 CUDA 后端，装到 `/Library/SkyOneCode/hackintosh-cuda-sm75`（自带 uninstall.sh） |
 | 自检 | `tools/run_all_tests.py` 299 passed / 0 failed；GPU 冒烟 4/12/62/6 全过 |
 
 ## 与上游的差异
@@ -36,8 +36,8 @@ SHA256.txt
 装完验证 CUDA 用户态：
 
 ```bash
-source ~/nvk-cuda/sm75/env.sh
-~/nvk-cuda/sm75/verify.sh
+source /Library/SkyOneCode/cuda-sm75/env.sh
+/Library/SkyOneCode/cuda-sm75/verify.sh
 ```
 
 ## 本地大模型
@@ -45,7 +45,7 @@ source ~/nvk-cuda/sm75/env.sh
 加装 AI 包：解压 `Hackintosh-cuda-v3.4.2-sm75.zip`，`sudo bash install.sh`（自校验 + GPU 冒烟），然后：
 
 ```bash
-source ~/nvk-cuda/hackintosh-cuda-sm75/env.sh
+source /Library/SkyOneCode/hackintosh-cuda-sm75/env.sh
 llama-infer -m /path/to/model.gguf
 ```
 

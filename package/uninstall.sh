@@ -92,6 +92,16 @@ for b in NVMTLDriver.bundle NVIDIAShared.bundle nvmtl nvmtl-allow.txt; do rm -rf
 rm -rf /Library/NullMoth/kexts /Library/NullMoth/nvfw /Library/NullMoth/licenses /Library/NullMoth/dlss /Library/NullMoth/driver-version /Library/NullMoth/update-pending /Library/LaunchDaemons/com.nullmoth.osupdate.plist || die "cannot remove the cached driver or update switcher"
 # the firmware used to live here; an install no longer writes it, so take the leftover with us
 rm -rf /Users/Shared/nvfw 2>/dev/null || true
+# the CUDA sm_75 userland the install laid down (3.4.3+: /Library/SkyOneCode). Only cuda-sm75 is
+# the driver's; the AI pack keeps its own uninstall, so the SkyOneCode root survives while
+# hackintosh-cuda-sm75 is still there.
+rm -rf /Library/SkyOneCode/cuda-sm75 2>/dev/null || true
+rmdir /Library/SkyOneCode 2>/dev/null || true
+# retire pre-3.4.3 home-dir installs and the GeekAudio-cache ptxjit blob (3.4.2 and earlier)
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+  uhome=$(eval echo "~$SUDO_USER")
+  rm -rf "$uhome/nvk-cuda" "$uhome/Library/Caches/GeekAudio/NVK-CUDA" 2>/dev/null || true
+fi
 # the install's fallback job and the boot guard's counters (a removed driver has nothing to fall back to)
 # the optional GPU boost daemon (package/boost_daemon.sh), if one was installed
 [ ! -f "$(dirname "$0")/boost_daemon.sh" ] || /bin/bash "$(dirname "$0")/boost_daemon.sh" remove || true
