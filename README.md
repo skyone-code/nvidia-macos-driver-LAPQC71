@@ -1,103 +1,67 @@
-<p align="center">
-  <img src="cuda/inference/assets/hackintosh-cuda-mark.png" width="112" alt="Hackintosh-cuda logo">
-</p>
+# Hackintosh-cuda · LAPQC71 sm_75
 
-<h1 align="center">Hackintosh-cuda</h1>
+[GeekAudio/Hackintosh-cuda](https://github.com/GeekAudio/Hackintosh-cuda) 的 **LAPQC71 sm_75 定制树**：在 Intel x86-64 macOS 上通过 NVIDIA 显卡运行本地大模型。目标机型 LAPQC71D：RTX 2070 Super Max-Q（Turing，`10de:1e91`，sm_75），驱动为 [LAPQC71 NVIDIA 3.4.2](https://github.com/skyone-code/nvidia-macos-driver-LAPQC71)。
 
-<p align="center">
-  <a href="#install-and-run">Install</a> · <a href="#gpu-support">GPU support</a> · <a href="#training-and-fine-tuning">Training</a> · <a href="#简体中文">简体中文</a>
-</p>
+| | |
+|---|---|
+| CUDA 用户态 | 13 个 CUDA 兼容库 + 94 个 sm_75 设备内核（cudnn 44 / cusolver 17 / cusparse 13 / cublas 13 / cublaslt 2 / macuda 2 / cufft / curand / general） |
+| 推理 | llama.cpp b12921 + sm_75 CUDA 后端（`libggml-cuda`），四件工具：llama-infer / llama-server / llama-cli / llama-bench |
+| 实测 | Qwen3-8B Q4_K_M `-ngl 99`：提示处理 **810** tokens/s、生成 **33** tokens/s（llama-bench pp512 / tg128） |
+| 自检 | GPU 冒烟 vector_add / cublaslt / gemm_ex / batched 全过（4/12/62/6） |
 
-Hackintosh-cuda runs local large language models on NVIDIA GPUs under Intel
-x86-64 macOS. The inference release includes llama.cpp, the CUDA compatibility
-libraries it uses, and the NVK renderer. Development is focused on local GGUF
-inference, GPU compatibility, and performance.
+## 与上游（GeekAudio）的差异
 
-> **LAPQC71 sm_75 fork（skyone-code）** — 本树是 [GeekAudio/Hackintosh-cuda](https://github.com/GeekAudio/Hackintosh-cuda) 的 LAPQC71 定制快照，相对上游的核心工作：
-> - 构建全链按 `KERNEL_SM` 参数化，13 个 CUDA 库全部按 **sm_75** 重编，94 个设备内核全量补齐（cudnn 44 / cusolver 17 / cusparse 13 / cublas 13 / cublaslt 2 / macuda 2 / cufft / curand / general）
-> - 修复 cublasLt tiled ptrarray 与 cufft permute3d 的 `.local` 溢出挂死（内核改用 shared 内存 staging）；NVVM/NVRTC 兼容层获得 clang codegen 兜底（llvm19 `llc` 输出损坏时自动切换）
-> - cusolver / cusparse 源码补 `share/` 内核路径 roots；打包 ELF 检查加 NVPTX cubin 白名单（`e_machine=190`）
-> - llama.cpp Vulkan 构建链：glslc → glslangValidator shim（`tools-sm75/glslc-shim/`）+ Vulkan-Hpp 合并头快照（`sdk-sm75/vulkan-merged-include/`）
-> - 真机验证（RTX 2070 Super Max-Q，LAPQC71D，`10de:1e91`）：llama.cpp b12921，Qwen3-8B Q4_K_M `-ngl 99` → pp512 **810** tokens/s、tg128 **33** tokens/s；同机 Vulkan 后端 509/26，CUDA 为推荐后端
->
-> 该 profile 已并入 [LAPQC71 NVIDIA 驱动](https://github.com/skyone-code/nvidia-macos-driver-LAPQC71)的一键安装（装到 `~/nvk-cuda/sm75`），AI 加装包为 `Hackintosh-cuda-v3.4.2-sm75.zip`（llama.cpp 四件工具 + libggml-cuda，装到 `~/nvk-cuda/hackintosh-cuda-sm75`）。本树源码以该仓库的 `cuda-userland` 分支发布。
+- **全链 sm_75 化**：构建脚本 / Makefile / 测试按 `KERNEL_SM` 参数化，全库内核补齐 sm_75（上游只到 sm_86/89/120 profile）
+- **挂死修复**：cublasLt tiled ptrarray 与 cufft permute3d 的 `.local` 溢出改用 shared 内存 staging；GGUF 大文件 mmap 指针误分类修复（约 5 GB 以上模型上传失败）
+- **兜底**：NVVM / NVRTC 兼容层获得 clang codegen 兜底（llvm19 `llc` 输出损坏时自动切换）
+- **路径与打包**：cusolver / cusparse 源码补 `share/` 内核路径 roots；打包 ELF 检查加 NVPTX cubin 白名单（`e_machine=190`）
+- **Vulkan 构建链**：glslc → glslangValidator shim（`tools-sm75/glslc-shim/`）+ Vulkan-Hpp 合并头快照（`sdk-sm75/vulkan-merged-include/`）
 
-## GPU support
+工程级细节见 LAPQC71 驱动仓库的 [docs/TECHNOTES-3.4.2.md](https://github.com/skyone-code/nvidia-macos-driver-LAPQC71/blob/main/docs/TECHNOTES-3.4.2.md)。
 
-| GPU | PCI ID | CUDA target | Inference support |
-| --- | --- | --- | --- |
-| GeForce RTX 2070 Super Max-Q | `10de:1e91` | `sm_75` | **This fork's target.** 13 libraries rebuilt for sm_75, all 94 device kernels verified on-device (smoke 4/12/62/6 PASS). llama.cpp b12921, Qwen3-8B Q4_K_M `-ngl 99`: pp512 810 tokens/s, tg128 33 tokens/s. |
-| GeForce RTX 3080 10 GB | `10de:2206` | `sm_86` | Supported in the release. On x86-64 macOS 26.7.4, llama.cpp b12921 ran Qwen3-8B Q4_K_M with all 37 layers on the GPU. [NullMoth v3.2 NVK comparison](cuda/INFERENCE-COMPATIBILITY.md#nullmoth-v32-renderer) |
-| GeForce RTX 4060 Ti 8 GB | `10de:2803` | `sm_89` | Supported with bundled NVK. Community testing passed 97 diagnostics and Qwen3-8B Q4_K_M at `-ub 1/2/8/64`. All 37 layers ran on the GPU. [Hardware results](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7429598307) · [Address-space validation](https://github.com/GeekAudio/Hackintosh-cuda/issues/3#issuecomment-7430003506) |
-| GeForce RTX 5080 16 GB | `10de:2c02` | `sm_120` | Preview with the NullMoth v3.2 renderer bundled in v0.2.4. The community reported vector, matrix and model inference passes on earlier builds. [Compatibility details](cuda/INFERENCE-COMPATIBILITY.md) |
-| GeForce RTX 5060 8 GB | `10de:2d05`, `10de:2f06` | `sm_120` | Blackwell preview. Native vector tests passed on `2f06`. NullMoth reported Qwen3-8B inference on `2d05` with a patched build. [Evidence](cuda/GPU-EVIDENCE.md#rtx-5060-blackwell-kernel-results) |
+## 安装（两条路径，装一即可）
 
-The verified application is llama.cpp. Other GGUF models, quantizations, and
-context sizes require testing on the intended configuration. Ollama requires
-separate CUDA backend validation. See the [compatibility details](cuda/INFERENCE-COMPATIBILITY.md).
+**路径 A —— 随驱动一键安装**（推荐，装纯 CUDA 用户态）：装 LAPQC71 NVIDIA 3.4.2 驱动时自动装到 `~/nvk-cuda/sm75`。验证：
 
-## Install and run
+```bash
+source ~/nvk-cuda/sm75/env.sh
+~/nvk-cuda/sm75/verify.sh
+```
 
-With the [NVIDIA macOS driver](https://github.com/GeekAudio/nvidia-macos-driver)
-working, download the [combined inference release](https://github.com/GeekAudio/Hackintosh-cuda/releases/latest).
-Verify the ZIP's SHA-256, extract it, and run `bash ./install.sh`. The installer
-selects the CUDA profile for the detected GPU. Bring your own GGUF model. The
-[installation guide](cuda/inference/README.md) includes the full commands,
-device check and rollback.
+**路径 B —— AI 加装包**（含 llama.cpp）：解压 `Hackintosh-cuda-v3.4.2-sm75.zip`，`sudo bash install.sh`（先 SHA256SUMS 自校验，再 GPU 冒烟），装到 `~/nvk-cuda/hackintosh-cuda-sm75`：
 
-## Training and fine-tuning
+```bash
+source ~/nvk-cuda/hackintosh-cuda-sm75/env.sh
+llama-infer -m /path/to/model.gguf          # 一键推理
+llama-server -m /path/to/model.gguf --port 8080   # 本地 API
+```
 
-**Can I train or fine-tune a model with Hackintosh-cuda?** The release ZIP
-supports local GGUF inference with llama.cpp only. Full-model training, LoRA,
-and QLoRA are experimental. On RTX 3080, the experimental SDK has verified
-selected PyTorch and cuDNN operators. End-to-end model training and fine-tuning
-still need validation. The
-[training guide](cuda/experiments/TRAINING.md) explains how to reproduce an
-operator test and how to deploy a model trained on a supported CUDA system.
+环境预设已写进 `env.sh`：`GGML_CUDA_PDL=0`（sm_75 上 PDL 探测必报错）、`LLAMA_ARG_DEVICE=CUDA0`（多后端注册时防止权重留在 CPU）。
 
-- [GPU porting guide](cuda/GPU-PORTING.md) and [hardware evidence collection](cuda/GPU-EVIDENCE.md)
-- [Report a GPU port, inference failure, or performance result](https://github.com/GeekAudio/Hackintosh-cuda/issues/new/choose)
-- [SDK source and build guide](cuda/README.md), [API test coverage](cuda/COMPATIBILITY.md), [license](LICENSE), and [third-party notices](NOTICE)
+## 显卡支持
 
-## 简体中文
+| 显卡 | CUDA 目标 | 支持状态 |
+| --- | --- | --- |
+| RTX 20 系（Turing，sm_75） | `sm_75` | **本树目标**：13 库 + 94 内核真机全量验证 |
+| RTX 3080 / 4060 Ti / 50 系 等 | `sm_86` / `sm_89` / `sm_120` | 上游 profile，见 [原版 README](docs/UPSTREAM-README.md) 的支持表 |
 
-Hackintosh-cuda 用于在 Intel x86-64 macOS 上通过 NVIDIA 显卡部署本地大模型。
-推理发布包包含 llama.cpp、它调用的 CUDA 兼容库和 NVK 渲染器。开发仅推进本地
-GGUF 模型推理、显卡兼容和推理性能。
+已验证应用为 llama.cpp。其他 GGUF 模型、量化格式与上下文长度需按配置验证，Ollama 需单独验证 CUDA 后端。
 
-### 显卡支持
+## 获取源码
 
-| 显卡 | PCI ID | CUDA 目标 | 推理支持 |
-| --- | --- | --- | --- |
-| GeForce RTX 2070 Super Max-Q | `10de:1e91` | `sm_75` | **本 fork 的目标机型。** 13 库全部按 sm_75 重编，94 个设备内核真机全量验证（冒烟 4/12/62/6 全过）。llama.cpp b12921 运行 Qwen3-8B Q4_K_M `-ngl 99`：pp512 810 tokens/s、tg128 33 tokens/s。 |
-| GeForce RTX 3080 10 GB | `10de:2206` | `sm_86` | 正式支持。x86-64 macOS 26.7.4 上，llama.cpp b12921 运行 Qwen3-8B Q4_K_M，37 层全部卸载到 GPU。[NullMoth v3.2 原版 NVK 对照](cuda/INFERENCE-COMPATIBILITY.md#nullmoth-v32-原版渲染库) |
-| GeForce RTX 4060 Ti 8 GB | `10de:2803` | `sm_89` | 使用随包 NVK。社区真机通过 97 项检查，Qwen3-8B Q4_K_M 在 `-ub 1/2/8/64` 下均完成推理，37 层全部卸载到 GPU。[真机结果](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7429598307) · [地址空间实测](https://github.com/GeekAudio/Hackintosh-cuda/issues/3#issuecomment-7430003506) |
-| GeForce RTX 5080 16 GB | `10de:2c02` | `sm_120` | 预览支持。v0.2.4 随包提供 NullMoth v3.2 原版 NVK。社区报告早期构建通过向量、矩阵和模型推理测试。[兼容详情](cuda/INFERENCE-COMPATIBILITY.md#简体中文) |
-| GeForce RTX 5060 8 GB | `10de:2d05`、`10de:2f06` | `sm_120` | Blackwell 预览支持。`2f06` 已通过原生向量测试。NullMoth 报告补丁构建在 `2d05` 上完成 Qwen3-8B 推理。[测试记录](cuda/GPU-EVIDENCE.md#rtx-5060-blackwell-内核实测) |
+本树以 LAPQC71 驱动仓库的 [`cuda-userland` 分支](https://github.com/skyone-code/nvidia-macos-driver-LAPQC71/tree/cuda-userland)发布。llama.cpp 侧的 sm_75 补丁在 [skyone-code/llama.cpp](https://github.com/skyone-code/llama.cpp) 的 `sm75-fa-inline` 分支（上游 b12921 + FA 内联修复）。
 
-已验证的应用为 llama.cpp。其他 GGUF 模型、量化格式和上下文长度需按配置验证，
-Ollama 需要单独验证 CUDA 后端。详见[兼容性说明](cuda/INFERENCE-COMPATIBILITY.md)。
+## 文档
 
-### 安装与运行
+| 文档 | 内容 |
+|---|---|
+| [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md) | GeekAudio 原版 README：显卡支持表、统一安装包、训练/微调说明 |
+| `cuda/GPU-PORTING.md`、`cuda/GPU-EVIDENCE.md` | 上游显卡移植指南与硬件证据 |
+| `cuda/COMPATIBILITY.md` | API 测试覆盖 |
+| [LAPQC71 驱动仓库](https://github.com/skyone-code/nvidia-macos-driver-LAPQC71) | 驱动本体、一键安装、TECHNOTES 工程记录 |
 
-确认已有工作的 [NVIDIA macOS 驱动](https://github.com/GeekAudio/nvidia-macos-driver)，
-并按[显卡支持表](#显卡支持)核对显卡。下载[统一推理安装包](https://github.com/GeekAudio/Hackintosh-cuda/releases/latest)，
-核对发布说明中的 SHA-256，解压后运行 `bash ./install.sh`。安装器会自动选择显卡对应的 CUDA 配置。准备自己的
-GGUF 模型。[安装指南](cuda/inference/README.md)提供完整命令、显卡检查和回滚方法。
+## 许可与来源
 
-### 训练与微调
-
-**Hackintosh-cuda 能训练或微调模型吗？** 发布的 ZIP 仅支持通过 llama.cpp
-运行本地 GGUF 模型。全量训练、LoRA 和 QLoRA 属于实验范围。实验 SDK 已在
-RTX 3080 上验证部分 PyTorch 和 cuDNN 算子，整模型端到端训练及微调仍待验证。
-[训练支持说明](cuda/experiments/TRAINING.md#简体中文)提供算子复测方法，以及
-在受支持的 CUDA 环境训练后如何部署模型。
-
-- [显卡移植指南](cuda/GPU-PORTING.md)与[适配资料提取](cuda/GPU-EVIDENCE.md)
-- [提交显卡适配、推理故障或性能结果](https://github.com/GeekAudio/Hackintosh-cuda/issues/new/choose)
-- [SDK 源码与构建指南](cuda/README.zh-CN.md)、[API 测试覆盖](cuda/COMPATIBILITY.zh-CN.md)、[项目许可](LICENSE)和[第三方声明](NOTICE)
-
-## Vulkan 构建补充（2026-12-11）
-
-- `tools-sm75/glslc-shim/`：llama.cpp Vulkan 构建所需的 glslc → glslangValidator shim，规范安装位 `~/bin-glslc-shim/`
-- `sdk-sm75/vulkan-merged-include/`：Vulkan-Hpp（VK_HEADER_VERSION 370）与 Vulkan-Headers 的合并头快照。llama.cpp Vulkan 构建缺 `vulkan/vulkan.hpp` 时，用 `CMAKE_CXX_FLAGS="-I <本目录>/sdk-sm75/vulkan-merged-include"` 前置注入（-I 优先于 -isystem，保证整套头版本一致）
+- 本树基于 [GeekAudio/Hackintosh-cuda](https://github.com/GeekAudio/Hackintosh-cuda)，PolyForm Noncommercial 1.0.0（见 `LICENSE` / `NOTICE`）
+- llama.cpp 为 MIT（[ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)）
+- Vulkan 头文件快照：Vulkan-Hpp / Vulkan-Headers（Apache-2.0 / MIT）
