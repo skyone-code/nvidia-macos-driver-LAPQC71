@@ -13,10 +13,13 @@ x86-64 macOS. The inference release includes llama.cpp, the CUDA compatibility
 libraries it uses, and the NVK renderer. Development is focused on local GGUF
 inference, GPU compatibility, and performance.
 
+> **LAPQC71 sm_75 fork（skyone-code）** — 本树是 [GeekAudio/Hackintosh-cuda](https://github.com/GeekAudio/Hackintosh-cuda) 的 LAPQC71 定制快照：13 个 CUDA 库全部按 **sm_75** 重编，94 个设备内核全量补齐，在 RTX 2070 Super Max-Q（LAPQC71D，`10de:1e91`）上整机验证。该 profile 已并入 [LAPQC71 NVIDIA 驱动](https://github.com/skyone-code/nvidia-macos-driver-LAPQC71)的一键安装（装到 `~/nvk-cuda/sm75`），AI 加装包为 `Hackintosh-cuda-v3.4.2-sm75.zip`。本树源码以该仓库的 `cuda-userland` 分支发布。
+
 ## GPU support
 
 | GPU | PCI ID | CUDA target | Inference support |
 | --- | --- | --- | --- |
+| GeForce RTX 2070 Super Max-Q | `10de:1e91` | `sm_75` | **This fork's target.** 13 libraries rebuilt for sm_75, all 94 device kernels verified on-device (smoke 4/12/62/6 PASS). llama.cpp b12921, Qwen3-8B Q4_K_M `-ngl 99`: pp512 810 tokens/s, tg128 33 tokens/s. |
 | GeForce RTX 3080 10 GB | `10de:2206` | `sm_86` | Supported in the release. On x86-64 macOS 26.7.4, llama.cpp b12921 ran Qwen3-8B Q4_K_M with all 37 layers on the GPU. [NullMoth v3.2 NVK comparison](cuda/INFERENCE-COMPATIBILITY.md#nullmoth-v32-renderer) |
 | GeForce RTX 4060 Ti 8 GB | `10de:2803` | `sm_89` | Supported with bundled NVK. Community testing passed 97 diagnostics and Qwen3-8B Q4_K_M at `-ub 1/2/8/64`. All 37 layers ran on the GPU. [Hardware results](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7429598307) · [Address-space validation](https://github.com/GeekAudio/Hackintosh-cuda/issues/3#issuecomment-7430003506) |
 | GeForce RTX 5080 16 GB | `10de:2c02` | `sm_120` | Preview with the NullMoth v3.2 renderer bundled in v0.2.4. The community reported vector, matrix and model inference passes on earlier builds. [Compatibility details](cuda/INFERENCE-COMPATIBILITY.md) |
@@ -59,6 +62,7 @@ GGUF 模型推理、显卡兼容和推理性能。
 
 | 显卡 | PCI ID | CUDA 目标 | 推理支持 |
 | --- | --- | --- | --- |
+| GeForce RTX 2070 Super Max-Q | `10de:1e91` | `sm_75` | **本 fork 的目标机型。** 13 库全部按 sm_75 重编，94 个设备内核真机全量验证（冒烟 4/12/62/6 全过）。llama.cpp b12921 运行 Qwen3-8B Q4_K_M `-ngl 99`：pp512 810 tokens/s、tg128 33 tokens/s。 |
 | GeForce RTX 3080 10 GB | `10de:2206` | `sm_86` | 正式支持。x86-64 macOS 26.7.4 上，llama.cpp b12921 运行 Qwen3-8B Q4_K_M，37 层全部卸载到 GPU。[NullMoth v3.2 原版 NVK 对照](cuda/INFERENCE-COMPATIBILITY.md#nullmoth-v32-原版渲染库) |
 | GeForce RTX 4060 Ti 8 GB | `10de:2803` | `sm_89` | 使用随包 NVK。社区真机通过 97 项检查，Qwen3-8B Q4_K_M 在 `-ub 1/2/8/64` 下均完成推理，37 层全部卸载到 GPU。[真机结果](https://github.com/GeekAudio/Hackintosh-cuda/issues/1#issuecomment-7429598307) · [地址空间实测](https://github.com/GeekAudio/Hackintosh-cuda/issues/3#issuecomment-7430003506) |
 | GeForce RTX 5080 16 GB | `10de:2c02` | `sm_120` | 预览支持。v0.2.4 随包提供 NullMoth v3.2 原版 NVK。社区报告早期构建通过向量、矩阵和模型推理测试。[兼容详情](cuda/INFERENCE-COMPATIBILITY.md#简体中文) |
