@@ -1018,9 +1018,9 @@ for t in rmmsgctl rmmsgctl.c; do
 done
 
 # NVK CUDA sm_75 userland: installed under /Library/SkyOneCode (root:wheel), the fork's own
-# compute-runtime root. The pre-3.4.3 location was ~/nvk-cuda/sm75, which housekeeping tools
+# compute-runtime root. The original 3.4.2 location was ~/nvk-cuda/sm75, which housekeeping tools
 # like to sweep away. Location-independent (@rpath dylibs, self-locating env.sh and verify.sh).
-# Installs that predate 3.4.3 are migrated: the old home-dir tree and the GeekAudio-cache
+# Installs from the original 3.4.2 release are migrated: the old home-dir tree and the GeekAudio-cache
 # ptxjit ELF blob move to the new root, then the leftovers are retired.
 if [ "$AUDIO_ONLY" = 0 ] && [ -d "$HERE/nvk-cuda-sm75" ]; then
   REAL_HOME=$(eval echo "~${SUDO_USER:-$USER}")
@@ -1036,7 +1036,7 @@ if [ "$AUDIO_ONLY" = 0 ] && [ -d "$HERE/nvk-cuda-sm75" ]; then
     chown -R root:wheel /Library/SkyOneCode/NVK-CUDA
     rm -rf "$REAL_HOME/Library/Caches/GeekAudio/NVK-CUDA"
   fi
-  # retire the pre-3.4.3 home-dir install (sm75 userland and the old AI-pack location alike)
+  # retire the original 3.4.2 home-dir install (sm75 userland and the old AI-pack location alike)
   rm -rf "$REAL_HOME/nvk-cuda"
   ok "NVK CUDA sm_75 userland installed to /Library/SkyOneCode/cuda-sm75 (source /Library/SkyOneCode/cuda-sm75/env.sh)"
 fi
