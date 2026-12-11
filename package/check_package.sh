@@ -61,7 +61,13 @@ if [ -f "$ROOT/$PB/Contents/MacOS/NVMTLDriver" ]; then
 fi
 while IFS= read -r -d '' f; do
   magic=$(head -c 4 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')
-  [ "$magic" != 7f454c46 ] || { echo "STOP: ${f#"$ROOT/"} is a Linux ELF binary; nothing built here is, so it cannot ship"; fail=1; continue; }
+  if [ "$magic" = 7f454c46 ]; then
+    # CUDA cubins are ELF too, but they are NVPTX device images (e_machine 190),
+    # not Linux x86 binaries; the sm_75 nvk-cuda tree ships them on purpose.
+    mach=$(dd if="$f" bs=1 skip=18 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')
+    [ "$mach" = be00 ] || { echo "STOP: ${f#"$ROOT/"} is a Linux ELF binary; nothing built here is, so it cannot ship"; fail=1; }
+    continue
+  fi
   printf '%s' "$magic" | grep -qE '^(cffaedfe|cefaedfe|cafebabe|feedfacf)$' || continue
   sig=$(codesign -dv "$f" 2>&1)
   # every program and library outside the kexts is signed (ad hoc): four went out unsigned, which an Intel Mac runs, but
