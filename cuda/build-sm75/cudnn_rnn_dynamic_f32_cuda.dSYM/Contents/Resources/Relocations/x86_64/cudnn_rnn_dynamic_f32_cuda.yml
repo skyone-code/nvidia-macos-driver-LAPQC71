@@ -1,0 +1,5 @@
+---
+triple:          'x86_64-apple-darwin'
+binary-path:     'build-sm75/cudnn_rnn_dynamic_f32_cuda'
+relocations:     []
+...

@@ -1,0 +1,5 @@
+---
+triple:          'x86_64-apple-darwin'
+binary-path:     'build-sm75/cudnn_gnn_mha_gat_v2_cuda'
+relocations:     []
+...

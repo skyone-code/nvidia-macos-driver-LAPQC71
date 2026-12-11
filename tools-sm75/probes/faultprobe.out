@@ -1,0 +1,21 @@
+nvrm_xnu: CPU mappings share hub connections (NVRM_ONE_CONN_PER_MAP=unset, kext token maps yes)
+nvrm: upload queue async copy engine: found (engine type 0xb, 3D class 0xc597)
+nvk: command-pool chunks carved from shared slabs (NVK_CMDMEM_SLAB_KB=1024, 16 chunks per slab, spare 4, keep 1, idle 5000 ms)
+nvk: command-pool chunk recycler off (NVK_CMDMEM_RECYCLE=0, NVK_CMDMEM_LIVE_MAX=512)
+[16TB] launching (bad=0x100000000000) at 1796907965
+cuda_subset: GPU completion wait failed: GPU submission completion wait failed: VK_TIMEOUT (2)
+cuda_subset: device allocation failed: Vulkan context is quarantined after a failed GPU wait (a GPU fault is the usual cause: the kernel crashed and never signaled completion; the NVRM kext does not report faults yet, so check your kernel for an illegal address access)
+[16TB] sync at 1796907975: 999 (the NVK backend reported an unknown error)
+[16TB] out[0]=0.000000 out[1]=0.000000
+[4KB] launching (bad=0x1000) at 1796907975
+cuda_subset: kernel launch failed: Vulkan context is quarantined after a failed GPU wait (a GPU fault is the usual cause: the kernel crashed and never signaled completion; the NVRM kext does not report faults yet, so check your kernel for an illegal address access)
+cuda_subset: GPU completion wait failed: Vulkan context is quarantined after a failed GPU wait (a GPU fault is the usual cause: the kernel crashed and never signaled completion; the NVRM kext does not report faults yet, so check your kernel for an illegal address access)
+cuda_subset: device allocation failed: Vulkan context is quarantined after a failed GPU wait (a GPU fault is the usual cause: the kernel crashed and never signaled completion; the NVRM kext does not report faults yet, so check your kernel for an illegal address access)
+[4KB] sync at 1796907975: 999 (the NVK backend reported an unknown error)
+[4KB] out[0]=0.000000 out[1]=0.000000
+[NULL] launching (bad=0x0) at 1796907975
+cuda_subset: kernel launch failed: Vulkan context is quarantined after a failed GPU wait (a GPU fault is the usual cause: the kernel crashed and never signaled completion; the NVRM kext does not report faults yet, so check your kernel for an illegal address access)
+cuda_subset: GPU completion wait failed: Vulkan context is quarantined after a failed GPU wait (a GPU fault is the usual cause: the kernel crashed and never signaled completion; the NVRM kext does not report faults yet, so check your kernel for an illegal address access)
+[NULL] sync at 1796907975: 999 (the NVK backend reported an unknown error)
+[NULL] out[0]=0.000000 out[1]=0.000000
+cuda_subset: module unload could not synchronize the GPU: Vulkan context is quarantined after a failed GPU wait (a GPU fault is the usual cause: the kernel crashed and never signaled completion; the NVRM kext does not report faults yet, so check your kernel for an illegal address access)

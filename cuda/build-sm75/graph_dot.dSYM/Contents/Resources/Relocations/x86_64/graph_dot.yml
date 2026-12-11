@@ -1,0 +1,5 @@
+---
+triple:          'x86_64-apple-darwin'
+binary-path:     'build-sm75/graph_dot'
+relocations:     []
+...

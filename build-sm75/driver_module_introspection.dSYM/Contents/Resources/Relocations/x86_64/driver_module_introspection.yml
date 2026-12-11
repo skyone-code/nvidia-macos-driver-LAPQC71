@@ -1,0 +1,5 @@
+---
+triple:          'x86_64-apple-darwin'
+binary-path:     '/Users/skyone/WorkBuddy/2026-11-24-13-27-12/hackintosh-cuda/build-sm75/driver_module_introspection'
+relocations:     []
+...

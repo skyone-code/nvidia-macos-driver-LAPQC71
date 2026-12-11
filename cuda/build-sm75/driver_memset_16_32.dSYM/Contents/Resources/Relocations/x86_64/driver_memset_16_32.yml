@@ -1,0 +1,5 @@
+---
+triple:          'x86_64-apple-darwin'
+binary-path:     'build-sm75/driver_memset_16_32'
+relocations:     []
+...

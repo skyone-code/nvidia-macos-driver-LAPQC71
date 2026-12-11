@@ -1,0 +1,5 @@
+---
+triple:          'x86_64-apple-darwin'
+binary-path:     'build-sm75/cusolver_complex_unmqr_gpu'
+relocations:     []
+...

@@ -1,0 +1,5 @@
+---
+triple:          'x86_64-apple-darwin'
+binary-path:     'build-sm75/cudnn_folded_conv_backward_data_probe'
+relocations:     []
+...
