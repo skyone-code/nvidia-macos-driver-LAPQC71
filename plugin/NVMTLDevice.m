@@ -480,11 +480,15 @@ static bool nvmtl_loadable_root_only(const char *path)
     return ds.st_uid == 0 && !(ds.st_mode & (S_IWGRP | S_IWOTH));
 }
 // Whether libnvencvt registers in the process `me` on a card of generation `gen` (the profile's string, NULL when the
-// driver publishes none) under the selector `sel`. Automatic is limited to the generations the library was measured on.
-static bool nvmtl_nvencvt_selected(const char *sel, const char *me, const char *gen)
+// driver publishes none) under the selector `sel`. Automatic is limited to the generations the library was measured on:
+// Ada and Ampere for the full codec set, plus Turing on the decode-service path only — TU104's NVDEC (class 0xc4b0)
+// decoded VP9 1080p in an on-machine probe, and the library's vp9dec.c carries the Turing adaptations, but its Turing
+// encoder paths are unmeasured, so the full-codec (encode) registration stays off there.
+static bool nvmtl_nvencvt_selected(const char *sel, const char *me, const char *gen, bool decodersOnly)
 {
     if (sel && !strcmp(sel, "0")) return false;
-    if (!sel || !*sel) return gen && (nvmtl_gen_is(gen, "Ada") || nvmtl_gen_is(gen, "Ampere"));
+    if (!sel || !*sel) return gen && (nvmtl_gen_is(gen, "Ada") || nvmtl_gen_is(gen, "Ampere") ||
+                                      (decodersOnly && nvmtl_gen_is(gen, "Turing")));
     if (!strcmp(sel, "1")) return true;
     char list[512]; strlcpy(list, sel, sizeof list);   // a process list, so one app can be moved over at a time
     for (char *t = strtok(list, ", :"); t; t = strtok(NULL, ", :")) if (!strcmp(t, me)) return true;
@@ -531,7 +535,7 @@ static void nvmtl_nvencvt_register(bool decodersOnly)
         const char *me = getprogname();
         char gen[32] = "";
         bool haveGen = nvmtl_gpu_profile_string(CFSTR("generation"), gen, sizeof gen);
-        if (!nvmtl_nvencvt_selected(getenv("NVMTL_NVENCVT"), me, haveGen ? gen : NULL)) return;
+        if (!nvmtl_nvencvt_selected(getenv("NVMTL_NVENCVT"), me, haveGen ? gen : NULL, decodersOnly)) return;
         if (!strcmp(me, "WindowServer")) return;     // the codec registrars all stay out of it
         Dl_info di;
         if (!dladdr((const void *)nvmtl_nvencvt_register, &di) || !di.dli_fname) { nvlog("nvencvt: dladdr failed - not registering"); return; }
