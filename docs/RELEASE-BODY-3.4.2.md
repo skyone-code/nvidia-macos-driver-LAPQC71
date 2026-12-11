@@ -1,8 +1,10 @@
 v3.4.2 · 2026-12-11
 
-基础驱动
+LAPQC71 NVIDIA Driver
 新增
 - Turing（RTX 20 系）VP9 硬解补齐，浏览器看 VP9 视频走 GPU
+- 一键安装自带 CUDA 用户态，装完即可用，无需单独下载
+- 可选 AI 加装包：llama.cpp 四件工具加 CUDA 后端一键安装
 - rmmsgctl 故障诊断开关：运行时开或关 GPU fault 日志，立即生效不用重启
 
 修复
@@ -11,11 +13,9 @@ v3.4.2 · 2026-12-11
 更新
 - NVK 按完整 3.1 补丁链重编，Mesa 升至 26.3.1
 
-CUDA 计算
+Hackintosh-cuda
 新增
 - Turing 全量 CUDA 用户态：cuSOLVER / cuDNN / cuSPARSE / cuFFT / cuRAND 等全部库内核补齐，本机 GPU 实跑测试全过
-- AI 加装包：llama.cpp 四件工具加 CUDA 后端一键安装，Qwen3-8B 全部层上 GPU，提示处理 810 t/s、生成 33 t/s
-- 一键安装自带 CUDA 用户态，装完即可用，无需单独下载
 
 修复
 - 加载约 5 GB 以上大模型时文件映射数值误判导致上传失败
