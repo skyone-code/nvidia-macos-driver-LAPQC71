@@ -675,6 +675,21 @@ edit("src/nouveau/vulkan/nvk_cubin.c",
 """,
      """      w[0x37c / 4] = align(function_info->slm_size, 16);   /* stack top: see edit 9 */
    } else if (root_size >= 0x2c) {
+      /* Pre-Blackwell CUDA (sm_75..sm_89) reads the generic shared/local window
+       * bases from bank 0, c[0x0][0x18] and c[0x0][0x20], and turns a generic
+       * pointer into a shared/local offset by subtracting them. The compute
+       * queue programs 0xfe<<24 / 0xff<<24 into the hardware
+       * (nvk_cmd_dispatch.c). Left at 0 the bases read 0 and a generic access
+       * to __shared__ or .local lands nowhere: measured on the sm_75 package,
+       * generic_address_spaces never completed (VK_TIMEOUT) in local, shared
+       * and both modes while vector_add passed. Hopper (sm_90) is left alone:
+       * its shared window is the 4 GiB-aligned one. */
+      if (function->module->info->sm >= 75 && function->module->info->sm <= 89) {
+         const uint64_t smem_window = 0xfeull << 24;
+         const uint64_t lmem_window = 0xffull << 24;
+         memcpy((uint8_t *)root + 0x18, &smem_window, sizeof(smem_window));
+         memcpy((uint8_t *)root + 0x20, &lmem_window, sizeof(lmem_window));
+      }
       ((uint32_t *)root)[0x28 / 4] = align(function_info->slm_size, 16);
    }
 """)
