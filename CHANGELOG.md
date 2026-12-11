@@ -5,7 +5,7 @@
 ### New
 - Full Turing (sm_75) CUDA userland: 13 CUDA libraries and all 94 device kernels rebuilt with `KERNEL_SM` parameterization. Ships inside the one-click installer (installed to `~/nvk-cuda/sm75`) and as the `Hackintosh-cuda-v3.4.2-sm75.zip` add-on (llama.cpp b12921 + sm_75 backend). Qwen3-8B Q4_K_M `-ngl 99` on the LAPQC71D: 810 tokens/s prompt processing, 33 tokens/s generation.
 - `rmmsgctl`: runtime RM debug-print filter over the standard control command `NV0000_CTRL_CMD_SYSTEM_DEBUG_RMMSG_CTRL (0x121)`. Takes effect immediately, no restart, no kext change; installed to /Library/NullMoth, silent by default.
-- VP9 hardware decoding on Turing: `libnvencvt` now registers automatically in the decode service (VTDecoderXPCService) on Turing cards, not just Ada/Ampere. TU104's NVDEC (class 0xc4b0) decoded VP9 1080p in an on-machine probe; the Turing encoder paths stay unmeasured, so the automatic gate admits Turing only where decoders-only is set (`NVMTL_NVENCVT=1` still forces the full codec set, `0` or `nvrm610.conf` disables).
+- VP9 hardware decoding and H.264/HEVC encoding on Turing: `libnvencvt` now registers automatically on Turing cards, not just Ada/Ampere. On-machine measured on TU104 (LAPQC71D): VP9 1080p decode (NVDEC class 0xc4b0) and H.264/HEVC 1080p encode (NVENC class 0xc4b7, 30 noise frames at incompressible bitrates, no RM fault). AV1 encode stays Ada-only (Turing's NVENC has none); `NVMTL_NVENCVT=1` still forces, `0` or `nvrm610.conf` disables.
 
 ### Fixed
 - NVK is rebuilt with the complete `REL=3.1` patch chain on Mesa 26.3.1, so `NVRM_610_BOOST=apps` now really reaches the #685 fix branch: the GPU no longer sits at P3 with the panel always on at roughly 12 W idle.

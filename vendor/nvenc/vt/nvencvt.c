@@ -1159,9 +1159,11 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
     // GA10x (RTX 30): the NVENC there is not Ada's, and our encoder setups are written for NVENC 8.2 (Ada) and 6.6
     // (TU117). Registering them anyway would make VideoToolbox pick an encoder that cannot start (NullMoth's own
     // encoders stay for these cards), so only the decoders register on GA10x. NVENCVT_AMPERE_ENC=1 tries them anyway.
-    const bool encoders = gpu == GPU_ADA || gpu == GPU_TU117 || (gpu == GPU_AMPERE && getenv("NVENCVT_AMPERE_ENC"));
+    // Turing (TU10x/TU116, NVENC class 0xc4b7): on-machine measured on a TU104 — H.264 and HEVC encode 1080p noise
+    // frames at incompressible bitrates (13.5/17.4 MB per 30 frames) with no RM fault; encoders register like Ada's.
+    const bool encoders = gpu == GPU_ADA || gpu == GPU_TU117 || gpu == GPU_TURING || (gpu == GPU_AMPERE && getenv("NVENCVT_AMPERE_ENC"));
     if (gpu == GPU_AMPERE && !encoders) LOG("GA10x (RTX 30): the decoders only (NVENCVT_AMPERE_ENC=1 registers the encoders too)");
-    if (gpu == GPU_BLACKWELL || gpu == GPU_TURING) LOG("%s: the decoders only (no encoder setup for this NVENC class)", gpu == GPU_BLACKWELL ? "Blackwell" : "Turing");
+    if (gpu == GPU_BLACKWELL) LOG("Blackwell: the decoders only (no encoder setup for this NVENC class)");
     OSStatus st = encoders ? register_one(kCMVideoCodecType_H264, CFSTR(ENCODER_ID), na, rating) : kVTCouldNotFindVideoEncoderErr;
     OSStatus sh = !NV_HEVC_HDR || !encoders || getenv("NVENCVT_NO_HEVC") ? kVTCouldNotFindVideoEncoderErr
                 : register_one(kCMVideoCodecType_HEVC, CFSTR(ENCODER_ID_HEVC), nh, rating);
