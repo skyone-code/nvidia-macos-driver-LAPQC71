@@ -1,5 +1,16 @@
 # NullMoth NVIDIA Driver for macOS
 
+> **LAPQC71 fork（skyone-code）— 当前版本 3.4.2（标签 `v3.4.2`）**
+>
+> 本仓库是 [nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver) v3.4.1 全量移植的 LAPQC71 定制版，目标机型 LAPQC71D（RTX 2070 Super Max-Q，Turing `10de:1e91`，sm_75）。与上游 v3.4.1 的差异：
+> - NVK 按完整 `REL=3.1` 补丁链在 Mesa 26.3.1 上重编（含 #685 `NVRM_610_BOOST=apps` 功耗修复）
+> - 一键安装（`install.command` + `nullmoth-nvidia-3.4.2.tar.gz`）自带 **Turing sm_75 全量 CUDA 用户态**：13 个 CUDA 兼容库 + 94 个设备内核，装到 `~/nvk-cuda/sm75`，附 `rmmsgctl` 故障诊断开关
+> - 附带 AI 加装包 `Hackintosh-cuda-v3.4.2-sm75.zip`（llama.cpp b12921 + sm_75 CUDA 后端，装到 `~/nvk-cuda/hackintosh-cuda-sm75`）
+> - 实测 Qwen3-8B Q4_K_M `-ngl 99`：提示处理 810 tokens/s、生成 33 tokens/s（llama-bench pp512/tg128）
+> - CUDA 用户态完整源码在本仓库 `cuda-userland` 分支；Releases 的发布说明 GitHub 与 Gitee 保持一字不差
+>
+> 下方为上游原文，安装步骤、OpenCore 配置与构建说明通用，链接指向上游项目。
+
 A Metal driver for NVIDIA GeForce cards on macOS 15 Sequoia (Intel Macs and OpenCore PCs). It is open source; the
 kernel extensions, the Metal plugin and the shader translator are in this repository. The 1401 app that installs it
 (Mac and Windows) is its own project: [1401](https://github.com/nullmoth/1401).
@@ -146,15 +157,20 @@ Nothing in the driver touches other disks. OpenCore's picker boots Windows (`Sca
 
 ## Local AI (llama.cpp on the GPU)
 
-The driver bundles **[Hackintosh-cuda](https://github.com/GeekAudio/Hackintosh-cuda) by [GeekAudio](https://github.com/GeekAudio)**, which runs
-llama.cpp's CUDA backend on NVIDIA GPUs under macOS through NVK. The installer stages it in `/Library/NullMoth/ai`
-(`NULLMOTH_AI=0` skips it). After the restart that loads the driver, run `/Library/NullMoth/ai/ai_install.sh` as
-yourself; it installs for your account and runs a short GPU test.
+The one-click installer in this fork bundles the **full Turing (sm_75) CUDA userland** — 13 CUDA compatibility
+libraries plus all 94 device kernels — into `~/nvk-cuda/sm75`. After the restart that loads the driver, run
+`source ~/nvk-cuda/sm75/env.sh && ~/nvk-cuda/sm75/verify.sh` for the GPU smoke test. Programs that call CUDA
+directly (and PyTorch at the compile layer) can run against it.
 
-On an RTX 5060 with Qwen3-8B (Q4_K_M), generation runs at about 75 tokens/s, about 140 tokens/s with a speculative
-drafter (`llama-infer-fast`), and over 400 tokens/s when editing code. `get-models.sh` downloads Qwen3-8B and its
-drafter with checksums, or any GGUF from Hugging Face with `--hf <repo> <file>`. Hackintosh-cuda is GeekAudio's work
-under the PolyForm Noncommercial License 1.0.0; NullMoth contributed the RTX 5060 speed work in this version.
+For local LLMs, install the add-on package: extract `Hackintosh-cuda-v3.4.2-sm75.zip` and run `sudo bash install.sh`
+(self-verifies SHA256SUMS, then runs the GPU smoke test). It installs llama.cpp (b12921) with the sm_75 CUDA backend
+into `~/nvk-cuda/hackintosh-cuda-sm75`; `llama-infer` is the one-command entry. On the LAPQC71D (RTX 2070 Super
+Max-Q), Qwen3-8B Q4_K_M with `-ngl 99` measures **810 tokens/s prompt processing and 33 tokens/s generation**
+(llama-bench). The same build on the Vulkan backend measures 509 / 26 — CUDA is the recommended backend.
+
+Known limits and the `rmmsgctl` fault-diagnosis switch are documented in the package README. The full userland
+source lives on the [`cuda-userland` branch](../../tree/cuda-userland) of this repository, based on
+[Hackintosh-cuda](https://github.com/GeekAudio/Hackintosh-cuda) by GeekAudio (PolyForm Noncommercial License 1.0.0).
 
 ## Uninstall
 
