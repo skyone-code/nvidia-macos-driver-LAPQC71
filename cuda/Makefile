@@ -4,7 +4,7 @@ CFLAGS ?= -O2 -g
 VULKAN_HEADERS ?= $(HOME)/Vulkan-Headers/include
 OUT ?= build
 # Use a separate output directory for architecture-specific builds.
-KERNEL_SM ?= 86
+KERNEL_SM ?= 75
 ifneq ($(words $(KERNEL_SM)),1)
 $(error KERNEL_SM must be 75, 86, 89 or 120)
 endif
@@ -203,6 +203,9 @@ ALIASES += $(OUT)/libcupti.dylib
 .PHONY: test-cufft-thread-safety-host
 .PHONY: test-graph-kernel-extra-official-abi test-graph-kernel-node-params-official-abi
 .PHONY: test-graph-host-nodes-gpu test-graph-host-nodes-official-abi
+.PHONY: test-cufft-plan-ready-gpu test-cufft-plan-ready-abi
+test-cufft-plan-ready-abi: $(OUT)/cufft_plan3d_abi
+	"$(OUT)/cufft_plan3d_abi"
 .PHONY: test-cufft-rank3-cpu test-cufft-rank3-real-cpu test-cufft-rank3-real-gpu
 .PHONY: test-cufft-rank3-real64-cpu test-cufft-rank3-real64-abi test-cufft-rank3-real64-gpu
 .PHONY: test-cufft-estimate-cpu
@@ -320,12 +323,13 @@ $(RUNTIME): Makefile $(RUNTIME_SOURCES) runtime_internal.h fatbin_image.h includ
 $(BLAS): Makefile cublas_api.c include/cublas_v2.h include/library_types.h include/cuda_runtime_api.h cuda_subset.h kernels/cublas/reductions_abi.h $(BLAS_REDUCTIONS_KERNEL) kernels/cublas/reductions_double_abi.h $(BLAS_REDUCTIONS_DOUBLE_KERNEL) kernels/cublas/vectors_abi.h $(BLAS_VECTORS_KERNEL) kernels/cublas/vectors_double_abi.h $(BLAS_VECTORS_DOUBLE_KERNEL) kernels/cublas/strsm_batched_abi.h kernels/cublas/geqrf_batched_abi.h $(BLAS_GEQRF_BATCHED_KERNEL) kernels/cublas/gels_batched_abi.h $(BLAS_GELS_BATCHED_KERNEL) kernels/cublaslt/gemm_batched_ptrarray_abi.h kernels/cublaslt/gemm_type_codes.h $(BLAS_BATCHED_KERNEL) $(BLAS_STRSM_BATCHED_KERNEL) $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
 	    -Wl,-install_name,@rpath/libcublas_nvk.dylib '-Wl,-exported_symbol,_cublas*' \
+	    '-Wl,-exported_symbol,_nvk_cublas_context_of_handle' \
 	    cublas_api.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
 
 $(BLASLT): Makefile cublaslt_desc.c cublaslt_matmul.c cublaslt_internal.h cublaslt_overlap.h kernels/cublaslt/gemm_abi.h include/cublasLt.h include/cublas_v2.h include/library_types.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
 	    -Wl,-install_name,@rpath/libcublasLt_nvk.dylib '-Wl,-exported_symbol,_cublasLt*' \
-	    cublaslt_desc.c cublaslt_matmul.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk $(LDFLAGS) -o "$@"
+	    cublaslt_desc.c cublaslt_matmul.c $(LOCAL_LINK) -lcudart_nvk -lcuda_nvk -lcublas_nvk $(LDFLAGS) -o "$@"
 
 $(OUT)/libcublasLt.dylib: $(BLASLT)
 	ln -sfn libcublasLt_nvk.dylib "$@"
@@ -363,6 +367,14 @@ $(OUT)/libcurand.dylib: $(CURAND)
 $(OUT)/curand_philox: tests/curand_philox.c include/curand.h $(OUT)/libcurand.dylib $(OUT)/libcudart.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
 	    $(LOCAL_LINK) -lcurand -lcudart $(LDFLAGS) -o "$@"
+
+$(OUT)/curand_host: tests/curand_host.c include/curand.h $(OUT)/libcurand.dylib $(OUT)/libcudart.dylib
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) "$<" \
+	    $(LOCAL_LINK) -lcurand -lcudart $(LDFLAGS) -o "$@"
+
+.PHONY: test-curand-host
+test-curand-host: $(OUT)/curand_host
+	NVK_CURAND_CUBIN="$(abspath $(CURAND_KERNEL))" "$<"
 
 $(SPARSE): Makefile cusparse_api.c cusparse_threading.c cusparse_legacy.c cusparse_sddmm.c cusparse_internal.h kernels/cusparse/spmv_abi.h kernels/cusparse/spmm_abi.h kernels/cusparse/coo_abi.h kernels/cusparse/spsv_abi.h $(SPSV_KERNEL) kernels/cusparse/spgemm_abi.h $(SPGEMM_KERNEL) kernels/cusparse/legacy_abi.h $(SPARSE_LEGACY_KERNEL) kernels/cusparse/sddmm_abi.h $(SPARSE_SDDMM_KERNEL) include/cusparse.h include/library_types.h include/cuda_runtime_api.h cuda_subset.h $(RUNTIME) $(LIB) cusparse_bsrsv2.c kernels/cusparse/bsrsv2_abi.h $(SPARSE_BSRSV2_KERNEL) kernels/cusparse/bsrsv2_complex.cu kernels/cusparse/bsrsv2_complex_abi.h kernels/cusparse/rebuild-bsrsv2-complex.sh $(SPARSE_BSRSV2_COMPLEX_KERNEL) cusparse_bsrsm2.c kernels/cusparse/bsrsm2_abi.h kernels/cusparse/rebuild-bsrsm2.sh $(SPARSE_BSRSM2_KERNEL)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -dynamiclib \
@@ -684,7 +696,8 @@ $(NVRTC_WORKER): Makefile kernels/nvrtc_compile.c kernels/nvrtc_vendor.c kernels
 	    kernels/nvrtc_compile.c kernels/nvrtc_vendor.c kernels/nvvm_locale.c $(ELF_HOST) -liconv -pthread $(LDFLAGS) -o "$@"
 
 $(OUT)/nvrtc_compile_run: tests/nvrtc_compile_run.c include/nvrtc.h include/cuda_runtime_api.h include/cuda.h cuda_subset.h $(NVRTC) $(RUNTIME) $(LIB) $(OUT)/libnvrtc.dylib $(OUT)/libcudart.dylib $(OUT)/libcuda.dylib $(NVRTC_WORKER)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -pthread "$<" \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Iinclude -std=c11 $(WARNINGS) -pthread \
+	    -DNVRTC_TEST_SM=$(KERNEL_SM) "$<" \
 	    $(LOCAL_LINK) -lnvrtc -lcudart -lcuda $(LDFLAGS) -o "$@"
 
 test-nvrtc-compile-run: $(OUT)/nvrtc_compile_run $(NVRTC_WORKER) $(OUT)/ptxjit
@@ -962,7 +975,10 @@ test-cufft-rank3-real64-gpu: $(OUT)/cufft_plan3d_real64_gpu
 test-cufft-estimate-cpu: $(OUT)/cufft_estimate_cpu
 	"$(OUT)/cufft_estimate_cpu"
 
-$(OUT)/fft_plan_many $(OUT)/fft_xt_workarea $(OUT)/cufft_plan_many64_gpu $(OUT)/cufft_plan3d_c2c_gpu $(OUT)/cufft_plan3d_z2z_gpu $(OUT)/cufft_plan3d_real_gpu $(OUT)/cufft_plan3d_real64_gpu $(OUT)/cufft_plan3d_padded_gpu $(OUT)/cufft_embedded_complex_gpu: $(OUT)/%: tests/%.c include/cufft.h include/cufftXt.h include/cuda_runtime_api.h include/cuda.h cuda_subset.h $(OUT)/libcufft.dylib $(OUT)/libcudart.dylib $(OUT)/libcuda.dylib
+test-cufft-plan-ready-gpu: $(OUT)/cufft_plan_ready_gpu
+	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_$(KERNEL_SM).cubin)" "$<"
+
+$(OUT)/fft_plan_many $(OUT)/fft_xt_workarea $(OUT)/cufft_plan_many64_gpu $(OUT)/cufft_plan3d_c2c_gpu $(OUT)/cufft_plan3d_z2z_gpu $(OUT)/cufft_plan3d_real_gpu $(OUT)/cufft_plan3d_real64_gpu $(OUT)/cufft_plan3d_padded_gpu $(OUT)/cufft_embedded_complex_gpu $(OUT)/cufft_plan_ready_gpu: $(OUT)/%: tests/%.c include/cufft.h include/cufftXt.h include/cuda_runtime_api.h include/cuda.h cuda_subset.h $(OUT)/libcufft.dylib $(OUT)/libcudart.dylib $(OUT)/libcuda.dylib
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Iinclude "$<" \
 	    $(LOCAL_LINK) -lcudart -lcufft -lcuda $(LDFLAGS) -o "$@"
 
@@ -1596,7 +1612,7 @@ test-backend-fence-wait-host:
 
 test: all $(OUT)/cubin_elf_test $(OUT)/cublaslt_overlap test-init-coordinator-host test-context-thread-state-host test-backend-fence-wait-host test-cufft-thread-safety-host
 test: test-cusolver-host-registry-threads test-cusparse-host-threads test-cublaslt-registry-host test-cublas-threading-host
-test: test-stream-metadata-host test-stream-capture-dependencies-host test-cufft-rank3-cpu test-cufft-rank3-real-cpu test-cufft-rank3-real64-cpu test-cufft-rank3-real64-abi
+test: test-stream-metadata-host test-stream-capture-dependencies-host test-cufft-rank3-cpu test-cufft-rank3-real-cpu test-cufft-rank3-real64-cpu test-cufft-rank3-real64-abi test-cufft-plan-ready-gpu test-cufft-plan-ready-abi test-curand-host
 test: test-graph-user-object-host test-graph-add-kernel-runtime-host test-graph-runtime-kernel-node-params-host
 test: test-calibrated-clock-cpu test-kernel-trace-queue-cpu test-trace-correlation-public-launch-cpu
 	"$(OUT)/device_reset" "$(KERNEL)"
@@ -1784,6 +1800,7 @@ test: test-calibrated-clock-cpu test-kernel-trace-queue-cpu test-trace-correlati
 	"$(OUT)/nvrtc_flow_callback"
 	"$(OUT)/nvrtc_type_name"
 	NVK_CURAND_CUBIN="$(abspath $(CURAND_KERNEL))" "$(OUT)/curand_philox"
+	NVK_CURAND_CUBIN="$(abspath $(CURAND_KERNEL))" "$(OUT)/curand_host"
 	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_$(KERNEL_SM).cubin)" "$(OUT)/fft"
 	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_$(KERNEL_SM).cubin)" "$(OUT)/fft_double"
 	NVK_CUFFT_CUBIN="$(abspath kernels/cufft/fft_kernels.sm_$(KERNEL_SM).cubin)" "$(OUT)/fft_plan_many"

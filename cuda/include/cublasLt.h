@@ -83,6 +83,21 @@ typedef enum cublasLtEpilogue_t {
     CUBLASLT_EPILOGUE_BGRADB = 512
 } cublasLtEpilogue_t;
 
+/* Scale-mode values for CUBLASLT_MATMUL_DESC_{A,B,...}_SCALE_MODE, identical
+ * to NVIDIA's cuBLAS 12.8/12.9 headers.  Values 1..3 are what the low-precision
+ * (mxfp8/mxfp4) matmul paths select; this backend accepts and stores the
+ * attribute but does not implement block-scaled matmul. */
+typedef enum cublasLtMatmulMatrixScale_t {
+    CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F = 0,
+    CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3 = 1,
+    CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0 = 2,
+    CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F = 3,
+    CUBLASLT_MATMUL_MATRIX_SCALE_VEC128_32F = 4,
+    CUBLASLT_MATMUL_MATRIX_SCALE_BLK128x128_32F = 5,
+    CUBLASLT_MATMUL_MATRIX_SCALE_PER_BATCH_SCALAR_32F = 6,
+    CUBLASLT_MATMUL_MATRIX_SCALE_END = 7
+} cublasLtMatmulMatrixScale_t;
+
 typedef enum cublasLtMatmulDescAttributes_t {
     CUBLASLT_MATMUL_DESC_COMPUTE_TYPE = 0,
     CUBLASLT_MATMUL_DESC_SCALE_TYPE = 1,

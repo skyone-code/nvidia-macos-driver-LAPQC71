@@ -3146,11 +3146,43 @@ cufftResult CUFFTAPI cufftMakePlan3d(cufftHandle id, int nx, int ny, int nz,
                              type, 1, work_size);
 }
 
+cufftResult CUFFTAPI cufftMakePlan1d(cufftHandle id, int nx, cufftType type,
+                                     int batch, size_t *work_size)
+{
+    int dimension = nx;
+    return cufftMakePlanMany(id, 1, &dimension, NULL, 1, 1, NULL, 1, 1,
+                             type, batch, work_size);
+}
+
+cufftResult CUFFTAPI cufftMakePlan2d(cufftHandle id, int nx, int ny,
+                                     cufftType type, size_t *work_size)
+{
+    int dimensions[2] = {nx, ny};
+    return cufftMakePlanMany(id, 2, dimensions, NULL, 1, 1, NULL, 1, 1,
+                             type, 1, work_size);
+}
+
 cufftResult CUFFTAPI cufftGetSize3d(cufftHandle id, int nx, int ny, int nz,
                                     cufftType type, size_t *work_size)
 {
     int dimensions[3] = {nx, ny, nz};
     return cufftGetSizeMany(id, 3, dimensions, NULL, 1, 1, NULL, 1, 1,
+                            type, 1, work_size);
+}
+
+cufftResult CUFFTAPI cufftGetSize1d(cufftHandle id, int nx, cufftType type,
+                                    int batch, size_t *work_size)
+{
+    int dimension = nx;
+    return cufftGetSizeMany(id, 1, &dimension, NULL, 1, 1, NULL, 1, 1,
+                            type, batch, work_size);
+}
+
+cufftResult CUFFTAPI cufftGetSize2d(cufftHandle id, int nx, int ny,
+                                    cufftType type, size_t *work_size)
+{
+    int dimensions[2] = {nx, ny};
+    return cufftGetSizeMany(id, 2, dimensions, NULL, 1, 1, NULL, 1, 1,
                             type, 1, work_size);
 }
 

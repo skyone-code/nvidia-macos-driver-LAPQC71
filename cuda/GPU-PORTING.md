@@ -348,8 +348,12 @@ run_log "$out/logs/address-spaces.log" "$out/generic_address_spaces" "$generic"
 
 A renderer can pass imports and still need architecture-specific compute
 state. Inspect the [NVK patch](renderer/nvk-module-globals.patch) for the
-generic address windows and module globals. Its SM86 window setup is an
-Ampere reference. Verify those launch properties on the actual target.
+generic address windows and module globals. Every pre-Blackwell SM that
+reads bank 0 (`sm_75..sm_89`) needs the shared/local window bases at
+`c[0x0][0x18]` / `c[0x0][0x20]`; leaving them zero makes any generic access
+to `__shared__` or `.local` land nowhere, which hangs the submission instead
+of faulting. Confirm the values against the compute queue's
+`NVA0C0_SET_SHADER_*_WINDOW` programming for the target generation.
 
 ## Extend the SDK for a new target
 

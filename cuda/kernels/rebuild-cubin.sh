@@ -13,7 +13,7 @@
 # 输出：<source 同目录>/<base>.sm_<SM>.ptx 与 .cubin
 #
 # 环境变量：
-#   SM            目标架构（必给，默认取 KERNEL_SM，再缺省 86）
+#   SM            目标架构（必给，默认取 KERNEL_SM，再缺省 75）
 #   CLANG / LLC   LLVM 工具；缺省用 GeekAudio CUDA-LLVM-Toolchain
 #   PTXJIT        SDK 的 ptxjit
 #   NVJITLINK     libnvJitLink.so.12
@@ -60,7 +60,7 @@ if [ -z "${NVJITLINK:-}" ]; then
   fi
 fi
 
-SM=${SM:-${KERNEL_SM:-86}}
+SM=${SM:-${KERNEL_SM:-75}}
 
 for tool in ${CLANG:+"$CLANG"} ${LLC:+"$LLC"} "$PTXJIT"; do
   test -x "$tool" || { echo "missing executable: $tool" >&2; exit 1; }

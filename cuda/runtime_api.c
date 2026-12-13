@@ -2346,6 +2346,48 @@ cudaError_t CUDARTAPI cudaIpcOpenEventHandle(cudaEvent_t *event,
     return remember_error(from_driver(cuIpcOpenEventHandle(event, driver_handle)));
 }
 
+cudaError_t CUDARTAPI cudaIpcGetMemHandle(cudaIpcMemHandle_t *handle, void *devPtr)
+{
+    if (!handle || !devPtr)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    CUipcMemHandle driver_handle;
+    _Static_assert(sizeof(*handle) == sizeof(driver_handle), "CUDA IPC memory handle ABI");
+    CUresult result = cuIpcGetMemHandle(&driver_handle, (CUdeviceptr)(uintptr_t)devPtr);
+    if (result == CUDA_SUCCESS)
+        memcpy(handle, &driver_handle, sizeof(driver_handle));
+    return remember_error(from_driver(result));
+}
+
+cudaError_t CUDARTAPI cudaIpcOpenMemHandle(void **devPtr, cudaIpcMemHandle_t handle,
+                                          unsigned int flags)
+{
+    if (!devPtr)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    CUipcMemHandle driver_handle;
+    memcpy(&driver_handle, &handle, sizeof(driver_handle));
+    CUdeviceptr pointer = 0;
+    CUresult result = cuIpcOpenMemHandle_v2(&pointer, driver_handle, flags);
+    if (result == CUDA_SUCCESS)
+        *devPtr = (void *)(uintptr_t)pointer;
+    return remember_error(from_driver(result));
+}
+
+cudaError_t CUDARTAPI cudaIpcCloseMemHandle(void *devPtr)
+{
+    if (!devPtr)
+        return remember_error(cudaErrorInvalidValue);
+    cudaError_t error = cuda_runtime_ensure_context();
+    if (error != cudaSuccess)
+        return error;
+    return remember_error(from_driver(cuIpcCloseMemHandle((CUdeviceptr)(uintptr_t)devPtr)));
+}
+
 cudaError_t CUDARTAPI cudaEventRecord(cudaEvent_t event, cudaStream_t stream)
 {
     return cudaEventRecordWithFlags(event, stream, cudaEventRecordDefault);

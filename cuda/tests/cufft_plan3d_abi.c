@@ -9,6 +9,10 @@ typedef cufftResult (*cufft_size3d_fn)(
     cufftHandle, int, int, int, cufftType, size_t *);
 typedef cufftResult (*cufft_estimate3d_fn)(
     int, int, int, cufftType, size_t *);
+typedef cufftResult (*cufft_ready_1d_fn)(
+    cufftHandle, int, cufftType, int, size_t *);
+typedef cufftResult (*cufft_ready_2d_fn)(
+    cufftHandle, int, int, cufftType, size_t *);
 typedef cufftResult (*cufft_plan_many_fn)(
     cufftHandle *, int, int *, int *, int, int, int *, int, int,
     cufftType, int);
@@ -34,6 +38,14 @@ _Static_assert(_Generic(&cufftGetSize3d, cufft_size3d_fn: 1, default: 0),
                "CUDA 12.9 cufftGetSize3d ABI");
 _Static_assert(_Generic(&cufftMakePlan3d, cufft_size3d_fn: 1, default: 0),
                "CUDA 12.9 cufftMakePlan3d ABI");
+_Static_assert(_Generic(&cufftMakePlan1d, cufft_ready_1d_fn: 1, default: 0),
+               "CUDA 12.9 cufftMakePlan1d ABI");
+_Static_assert(_Generic(&cufftGetSize1d, cufft_ready_1d_fn: 1, default: 0),
+               "CUDA 12.9 cufftGetSize1d ABI");
+_Static_assert(_Generic(&cufftMakePlan2d, cufft_ready_2d_fn: 1, default: 0),
+               "CUDA 12.9 cufftMakePlan2d ABI");
+_Static_assert(_Generic(&cufftGetSize2d, cufft_ready_2d_fn: 1, default: 0),
+               "CUDA 12.9 cufftGetSize2d ABI");
 _Static_assert(_Generic(&cufftEstimate3d, cufft_estimate3d_fn: 1, default: 0),
                "CUDA 12.9 cufftEstimate3d ABI");
 _Static_assert(_Generic(&cufftPlanMany,
@@ -56,6 +68,10 @@ static cufft_plan3d_fn volatile plan3d_api = &cufftPlan3d;
 static cufft_size3d_fn volatile size3d_api = &cufftGetSize3d;
 static cufft_size3d_fn volatile make3d_api = &cufftMakePlan3d;
 static cufft_plan_many_fn volatile plan_many_api = &cufftPlanMany;
+static cufft_ready_1d_fn volatile ready_1d_api = &cufftMakePlan1d;
+static cufft_ready_1d_fn volatile size_1d_api = &cufftGetSize1d;
+static cufft_ready_2d_fn volatile ready_2d_api = &cufftMakePlan2d;
+static cufft_ready_2d_fn volatile size_2d_api = &cufftGetSize2d;
 static cufft_make_plan_many_fn volatile make_plan_many_api =
     &cufftMakePlanMany;
 static cufft_get_size_many_fn volatile get_size_many_api =
@@ -70,8 +86,9 @@ int main(void)
     if (!plan3d_api || !size3d_api || !make3d_api ||
         !plan_many_api || !make_plan_many_api ||
         !get_size_many_api || !make_plan_many64_api ||
-        !get_size_many64_api) {
-        fputs("A rank-3 cuFFT API entry point is missing\n", stderr);
+        !get_size_many64_api || !ready_1d_api || !size_1d_api ||
+        !ready_2d_api || !size_2d_api) {
+        fputs("A rank-1/2/3 cuFFT API entry point is missing\n", stderr);
         return 1;
     }
     size_t estimate = SIZE_MAX;

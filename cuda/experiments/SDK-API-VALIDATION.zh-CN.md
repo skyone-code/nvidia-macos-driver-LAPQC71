@@ -61,6 +61,13 @@ RTX 3080 检查，由CUDA 12.9头文件覆盖分配、 FP32 复杂和真实变�
 
 Rank-2 和 rank-3 复杂计划收集嵌入或间断输入到密闭的设备工作区，并在保存输出孔的同时将结果散落。 元素移动的输出批次需要脱节地址间隔。 RTX 3080 回归检查 FP32 和 FP64 , 现场和场外执行，并重放已修改的输入。 [嵌入式布局回归](../tests/cufft_embedded_complex_gpu.c)
 
+`cufftMakePlan1d`、`cufftMakePlan2d`、`cufftGetSize1d` 和 `cufftGetSize2d` 像 rank-3 同族一样，
+补全 `cufftCreate` 返回的 handle 而不接管所有权；`cufftPlan1d` 与 `cufftPlan2d` 用一次调用建出
+同样的 rank-1 / rank-2 计划。rank-1 计划报告两块输出大小的中间缓冲，rank-2 路径再叠加转置缓冲，
+size 查询不改变计划内容。主机侧 ABI 回归钉住 CUDA 12.9 的函数签名，RTX 2070 Super 回归用
+`cufftMakePlan2d` 建计划并与 CPU DFT 对拍。
+[ready-plan 回归](../tests/cufft_plan_ready_gpu.c)
+
 包装 rank-3 C2C, R2C, C2R, Z2Z, D2Z 和 Z2D 支持 `cufftPlan3d`、 `cufftMakePlan3d`、 大小查询和 `cufftXtMakePlanMany`。 它们使用三个一维通道和设备侧轴的排列。 实际变换使用 `2 * (nz / 2 + 1)` 真实的每行卡路里，每行的缓冲区与 `nz / 2 + 1` 复杂文件箱相同。 使用默认的布局或匹配有单位步数的直线插嵌入。明确的加插布局还使用单独的输入和输出缓冲。 C2R 和 Z2D 在所有三个轴上使用 Hermitian 的对称法重建负频率一半。 `cufftEstimate1d`、 `cufftEstimate2d`、 `cufftEstimate3d` 和 `cufftEstimateMany` 报告 SDK 所支持的几何方法的工作区，但不初始化 GPU。 CPU 固定包括包装布局、 rank-1 大步、默认嵌入和溢出。[估计回归](../tests/cufft_estimate_cpu.c) RTX 3080 回归比较了包装转换为 CPU DFT 引用，检查呼叫员工作区保护，以及由专用和Xt APIs 创建到 CUDA Graph的重播计划。实际转换覆盖 2 × 3 × 4 和 2 × 3 × 5 几何。[FP32 rank-3 回归](../tests/cufft_plan3d_c2c_gpu.c) = [FP64 rank-3 回归](../tests/cufft_plan3d_z2z_gpu.c) □ [FP32 rank-3 真实回归](../tests/cufft_plan3d_real_gpu.c) □ [FP64 rank-3 真实回归](../tests/cufft_plan3d_real64_gpu.c) □ [添加 rank-3 真实回归](../tests/cufft_plan3d_padded_gpu.c) ° [cuFFT 12.9 API](https://docs.nvidia.com/cuda/archive/12.9.2/cufft/index.html#cufftplan3d)
 
 <a id="cublaslt-exported-calls-and-gemm-limits"></a>
@@ -712,6 +719,18 @@ Runtime 解析了 CUDA 编译器注册的可写和常数符号。 探测器验�
 ### cuRAND 菲卢克斯
 
 主机 `CURAND_RNG_PSEUDO_PHILOX4_32_10` 支持种子、 偏移、 流、 无符号的 32-bit 数据、 FP32 / FP64 制服 `(0, 1]` 和 FP32 / FP64 正常和日志正常。 RTX 3080 的结果匹配了独立的 Philox 已知的答案引用，并可在重置种子和偏移中复制。 测试检查样本意味着和差异，当标准偏差为零时保留 FP64 平均值。NVIDIA cuRAND 流的精确顺序未经核实。 [硬件测试](../tests/curand_philox.c)
+
+第二份回归覆盖其余已实现接口。`curandCreateGeneratorHost` 在 CPU 上跑同一套 Philox word 映射，
+因此同一 seed 与 offset 的主机生成器和设备生成器产生完全相同的 32-bit word 与 double 均匀值；
+正态与对数正态因为主机侧用 libm 而非设备近似，只到浮点舍入级别一致。`curandGeneratePoisson`
+（均值小于 10 走 Knuth 乘积法，以上走 Hörmann 变换拒绝）与 `curandGenerateBinomial`（均值小走
+逆变换逐项递推，以上走 Hörmann BTRD）在 CPU 采样后按目标发布：主机生成器写调用方缓冲，设备
+生成器经其流写入显存，这条路径同时覆盖了设备发布。`curandGetVersion`、`curandGetProperty`、
+`curandGenerateSeeds`、`curandSetGeneratorOrdering`、`curandCreatePoissonDistribution` 与
+`curandDestroyDistribution` 一并补齐。测试按各分支的闭式均值与方差核对，并用固定 seed 与 offset
+逐位复算。准随机族（Sobol 方向向量、扰码常量、维度选择）与 `curandGenerateLongLong` 仍留空：
+它们需要 Sobol 生成器，Philox handle 对 64-bit 取数按规范返回 `CURAND_STATUS_TYPE_ERROR`。
+[主机 API 回归](../tests/curand_host.c)
 
 <a id="nvrtc-optix-ir-and-pch-queries"></a>
 ### NVRTC OptiX IR和PCH查询

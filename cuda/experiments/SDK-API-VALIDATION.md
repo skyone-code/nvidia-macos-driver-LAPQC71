@@ -71,6 +71,16 @@ RTX 3080 tests compare both workspace queries, set a caller-owned work
 area with a guard, and verify batched FP32 C2C transforms in both layouts
 against a CPU DFT. [Planning and query test](../tests/cufft_plan_many64_gpu.c)
 
+`cufftMakePlan1d`, `cufftMakePlan2d`, `cufftGetSize1d` and `cufftGetSize2d`
+complete a handle from `cufftCreate` the way the rank-3 counterparts do, so the
+caller keeps ownership of the plan, while `cufftPlan1d` and `cufftPlan2d` build
+the same rank-1 and rank-2 plans in one call. A rank-1 plan reports two
+output-sized work buffers and the rank-2 path adds the transpose buffer on top;
+the size queries leave the plan unchanged. A host ABI regression pins the CUDA
+12.9 signatures and the RTX 2070 Super regression runs a rank-2 plan built by
+`cufftMakePlan2d` against a CPU DFT.
+[Ready-plan regression](../tests/cufft_plan_ready_gpu.c)
+
 Rank-2 and rank-3 complex plans gather pitched or interleaved input into
 dense device workspace and scatter results while preserving output holes.
 Output batches with the same offset modulo the element stride require
@@ -1806,6 +1816,25 @@ match an independent Philox known-answer reference and are reproducible
 across a reset seed and offset. The tests check sample means and variances, and preserve the
 FP64 mean when the standard deviation is zero. Exact NVIDIA cuRAND stream ordering is
 unverified. [Hardware test](../tests/curand_philox.c)
+
+A second regression covers the rest of the shipped surface.
+`curandCreateGeneratorHost` runs the same Philox word mapping on the CPU, so a
+host generator and a device generator started from the same seed and offset
+emit identical 32-bit words and double uniforms, and the normal and log-normal
+draws agree to float rounding because that path uses libm instead of the
+device approximations. `curandGeneratePoisson` (Knuth's product method for a
+mean below 10, Hörmann's transformed rejection above it) and
+`curandGenerateBinomial` (the inversion walk for a small mean, Hörmann's BTRD
+above it) sample on the CPU and publish to the generator target, which also
+exercises the device side through the generator stream. `curandGetVersion`,
+`curandGetProperty`, `curandGenerateSeeds`, `curandSetGeneratorOrdering`,
+`curandCreatePoissonDistribution` and `curandDestroyDistribution` complete the
+set. The tests check sample means and variances against the closed-form values
+for each branch and replay a fixed seed and offset bit for bit. The
+quasi-random family (Sobol direction vectors, scramble constants, dimension
+selection) and `curandGenerateLongLong` stay open: they need a Sobol generator,
+and the Philox handle rejects the 64-bit call with
+`CURAND_STATUS_TYPE_ERROR`. [Host API regression](../tests/curand_host.c)
 
 ### NVRTC OptiX IR and PCH queries
 

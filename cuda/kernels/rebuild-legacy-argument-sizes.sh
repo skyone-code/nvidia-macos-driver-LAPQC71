@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SM=${SM:-86}
+SM=${SM:-75}
 SM_HEX=$(printf '%02x' "$SM")
 PTXVER=${PTXVER:-71}
 if [ "$SM" = 75 ]; then PTXVER=71; fi   # SM75 的 PTX ISA 上限是 7.1

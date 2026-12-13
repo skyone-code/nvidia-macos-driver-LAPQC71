@@ -10,6 +10,12 @@
 
 #define NVK_CUBLASLT_HANDLE_MAGIC UINT64_C(0x4e564b4355424c54)
 
+/* Implemented by the classic cuBLAS library (libcublas_nvk). Returns 0 when
+ * candidate is a live classic cublasHandle_t and stores the CUcontext bound to
+ * it; returns non-zero otherwise. Used to adopt a classic handle that the
+ * caller cast to cublasLtHandle_t. */
+int nvk_cublas_context_of_handle(void *candidate, CUcontext *context_out);
+
 /* Private state for the opaque public Lt handle. The GEMM module is lazy so
  * metadata-only users do not load a kernel, and Lt-only users do not load the
  * classic cuBLAS GEMM cubin. */
@@ -21,6 +27,11 @@ struct cublasLtContext {
   pthread_mutex_t kernel_mutex;
   size_t active_calls;
   bool destroying;
+  /* True when this entry was adopted for a classic cublasHandle_t that the
+   * caller cast to cublasLtHandle_t (cuBLAS documents that a cuBLAS handle
+   * encapsulates a cuBLASLt handle). The classic library owns the pointer, so
+   * Lt may only drop its own bookkeeping for it. */
+  bool alias;
   struct cublasLtContext *next;
 };
 

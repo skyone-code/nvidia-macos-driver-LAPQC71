@@ -260,6 +260,30 @@ validate_handle(cublasHandle_t candidate, cublasHandle_t *handle_out,
     return CUBLAS_STATUS_SUCCESS;
 }
 
+/* 供 libcublasLt 使用。cuBLAS 文档说明一个 cuBLAS 句柄内含一个 cuBLASLt 句柄，
+ * 因此调用方可以把 cublasHandle_t 直接 cast 成 cublasLtHandle_t 传给 Lt API。
+ * PyTorch 在非 ROCm 构建里正是这样做（at::cuda::getCurrentCUDABlasLtHandle），
+ * 于是 Lt 侧需要向经典库查出该句柄绑定的 CUcontext。返回 0 表示 candidate 是
+ * 存活的经典句柄。 */
+int
+nvk_cublas_context_of_handle(void *candidate, CUcontext *context_out)
+{
+    cublasHandle_t handle;
+    if (!context_out)
+        return -1;
+    *context_out = NULL;
+    if (handles_lock() != 0)
+        return -1;
+    handle = find_handle((cublasHandle_t)candidate);
+    if (!handle || handle->destroying || !handle->context) {
+        handles_unlock();
+        return -1;
+    }
+    *context_out = handle->context;
+    handles_unlock();
+    return 0;
+}
+
 static cublasStatus_t
 map_driver_error(CUresult result)
 {
@@ -325,6 +349,37 @@ known_cuda_data_type(cudaDataType type)
     }
 }
 
+/* NVIDIA 的 cublasGemm*Ex 头把 computeType 形参声明成 cudaDataType（CUDA 12.x），
+ * cublasComputeType_t 只属于 cuBLASLt 描述符 API。PyTorch 按官方签名直接传
+ * CUDA_R_32F 之类的值，而内部实现是按 cublasComputeType_t 组织的，这里做一次
+ * 显式映射：输入类型即累加类型（R_16F → 16F 累加，R_32F/R_16BF → 32F 累加）。 */
+static bool
+gemm_ex_compute_type(cudaDataType type, cublasComputeType_t *out)
+{
+    if (!out)
+        return false;
+    switch (type) {
+    case CUDA_R_16F:
+    case CUDA_C_16F:
+        *out = CUBLAS_COMPUTE_16F;
+        return true;
+    case CUDA_R_16BF:
+    case CUDA_R_32F:
+    case CUDA_C_32F:
+        *out = CUBLAS_COMPUTE_32F;
+        return true;
+    case CUDA_R_64F:
+    case CUDA_C_64F:
+        *out = CUBLAS_COMPUTE_64F;
+        return true;
+    case CUDA_R_8I:
+        *out = CUBLAS_COMPUTE_32I;
+        return true;
+    default:
+        return false;
+    }
+}
+
 static bool
 known_compute_type(cublasComputeType_t type)
 {
@@ -348,8 +403,7 @@ known_compute_type(cublasComputeType_t type)
 }
 
 static bool
-known_gemm_algorithm(cublasGemmAlgo_t algorithm)
-{
+known_gemm_algorithm(cublasGemmAlgo_t algorithm){
     int value = (int)algorithm;
     return value == CUBLAS_GEMM_DEFAULT ||
            (value >= CUBLAS_GEMM_ALGO0 && value <= CUBLAS_GEMM_ALGO23) ||
@@ -2477,12 +2531,15 @@ cublasGemmEx(cublasHandle_t handle,
              void *c,
              cudaDataType c_type,
              int ldc,
-             cublasComputeType_t compute_type,
+             cudaDataType compute_type,
              cublasGemmAlgo_t algorithm)
 {
+    cublasComputeType_t compute;
+    if (!gemm_ex_compute_type(compute_type, &compute))
+        return CUBLAS_STATUS_NOT_SUPPORTED;
     return gemm_ex(handle, transa, transb, m, n, k,
                    alpha, a, a_type, lda, b, b_type, ldb,
-                   beta, c, c_type, ldc, compute_type, algorithm);
+                   beta, c, c_type, ldc, compute, algorithm);
 }
 
 CUBLASAPI cublasStatus_t CUBLASWINAPI
@@ -2547,14 +2604,17 @@ cublasGemmStridedBatchedEx(cublasHandle_t handle,
                            int ldc,
                            long long int stride_c,
                            int batch_count,
-                           cublasComputeType_t compute_type,
+                           cudaDataType compute_type,
                            cublasGemmAlgo_t algorithm)
 {
+    cublasComputeType_t compute;
+    if (!gemm_ex_compute_type(compute_type, &compute))
+        return CUBLAS_STATUS_NOT_SUPPORTED;
     return gemm_strided_batched_ex(handle, transa, transb, m, n, k,
                                    alpha, a, a_type, lda, stride_a,
                                    b, b_type, ldb, stride_b,
                                    beta, c, c_type, ldc, stride_c,
-                                   batch_count, compute_type, algorithm);
+                                   batch_count, compute, algorithm);
 }
 
 cublasStatus_t
@@ -5151,7 +5211,7 @@ cublasSgemmBatched(cublasHandle_t handle,
                                (void *const *)c_array,
                                CUDA_R_32F, ldc,
                                batch_count,
-                               CUBLAS_COMPUTE_32F,
+                               CUDA_R_32F,
                                CUBLAS_GEMM_DEFAULT);
 }
 
@@ -5174,10 +5234,11 @@ cublasGemmBatchedEx(cublasHandle_t candidate,
                     cudaDataType c_type,
                     int ldc,
                     int batch_count,
-                    cublasComputeType_t compute_type,
+                    cudaDataType compute_type,
                     cublasGemmAlgo_t algorithm)
 {
     struct gemm_plan plan;
+    cublasComputeType_t compute;
     cublasHandle_t handle = NULL;
     cublasStatus_t status;
     size_t pointer_array_bytes;
@@ -5193,9 +5254,11 @@ cublasGemmBatchedEx(cublasHandle_t candidate,
     void *kernel_parameters[1];
     cublas_handle_scope scope __attribute__((cleanup(release_handle_scope))) = {0};
 
+    if (!gemm_ex_compute_type(compute_type, &compute))
+        return CUBLAS_STATUS_NOT_SUPPORTED;
     status = prepare_gemm(candidate, transa, transb, m, n, k,
                           alpha, a_type, lda, b_type, ldb,
-                          beta, c_type, ldc, compute_type, algorithm, &plan,
+                          beta, c_type, ldc, compute, algorithm, &plan,
                           &scope);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;

@@ -72,6 +72,9 @@ typedef enum cublasDiagType_t {
 #define CUBLAS_VERSION (CUBLAS_VER_MAJOR * 10000 + CUBLAS_VER_MINOR * 100 + CUBLAS_VER_PATCH)
 #endif
 
+/* The legacy Gemm*Ex entry points take cudaDataType (what NVIDIA's headers
+ * declare); cublasComputeType_t belongs to the cuBLASLt descriptor API only.
+ * Both are int-sized, so this is source-level only. */
 typedef enum cublasComputeType_t {
     CUBLAS_COMPUTE_16F = 64,
     CUBLAS_COMPUTE_16F_PEDANTIC = 65,
@@ -398,7 +401,7 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasGemmEx(cublasHandle_t handle,
                                                     void *c,
                                                     cudaDataType c_type,
                                                     int ldc,
-                                                    cublasComputeType_t compute_type,
+                                                    cudaDataType compute_type,
                                                     cublasGemmAlgo_t algorithm);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgemmEx(
     cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
@@ -412,7 +415,7 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasGemmBatchedEx(
     const void *const a_array[], cudaDataType a_type, int lda,
     const void *const b_array[], cudaDataType b_type, int ldb,
     const void *beta, void *const c_array[], cudaDataType c_type, int ldc,
-    int batch_count, cublasComputeType_t compute_type, cublasGemmAlgo_t algorithm);
+    int batch_count, cudaDataType compute_type, cublasGemmAlgo_t algorithm);
 /* Strided-batched offsets are measured in elements; zero strides are invalid. */
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSgemmStridedBatched(
     cublasHandle_t handle,
@@ -588,7 +591,7 @@ CUBLASAPI cublasStatus_t CUBLASWINAPI cublasGemmStridedBatchedEx(
     int ldc,
     long long int stride_c,
     int batch_count,
-    cublasComputeType_t compute_type,
+    cudaDataType compute_type,
     cublasGemmAlgo_t algorithm);
 CUBLASAPI cublasStatus_t CUBLASWINAPI cublasSetPointerMode_v2(cublasHandle_t handle,
                                                               cublasPointerMode_t mode);

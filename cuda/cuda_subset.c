@@ -7564,6 +7564,32 @@ CUresult cuIpcOpenMemHandle_v2(CUdeviceptr *pointer, CUipcMemHandle handle,
     return CUDA_ERROR_NOT_SUPPORTED;
 }
 
+CUresult cuIpcGetMemHandle(CUipcMemHandle *handle, CUdeviceptr dptr)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult result = require_initialized();
+    if (result == CUDA_SUCCESS)
+        result = current_context(NULL);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!handle || dptr == 0)
+        return CUDA_ERROR_INVALID_VALUE;
+    /* No cross-process device memory mapping on this backend. */
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+CUresult cuIpcCloseMemHandle(CUdeviceptr dptr)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    (void)dptr;
+    CUresult result = require_initialized();
+    if (result == CUDA_SUCCESS)
+        result = current_context(NULL);
+    if (result != CUDA_SUCCESS)
+        return result;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
 CUresult cuIpcGetEventHandle(CUipcEventHandle *handle, CUevent event)
 {
     NVK_CUDA_DRIVER_GUARD();

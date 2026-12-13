@@ -10,6 +10,16 @@
 #include <nvrtc.h>
 
 #include <pthread.h>
+
+/* Target SM is parameterized (default follows this fork's LAPQC71, sm_75);
+   pass -DNVRTC_TEST_SM=<arch> to test other SMs. */
+#ifndef NVRTC_TEST_SM
+#define NVRTC_TEST_SM 75
+#endif
+#define NVRTC_TEST_STR2(x) #x
+#define NVRTC_TEST_STR(x) NVRTC_TEST_STR2(x)
+#define NVRTC_TEST_TARGET "sm_" NVRTC_TEST_STR(NVRTC_TEST_SM)
+#define NVRTC_TEST_COMPUTE "compute_" NVRTC_TEST_STR(NVRTC_TEST_SM)
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -243,17 +253,17 @@ static int get_ptx(nvrtcProgram program,
                 label);
         goto cleanup;
     }
-    if (!strstr(ptx, ".target sm_86") ||
+    if (!strstr(ptx, ".target " NVRTC_TEST_TARGET) ||
         !strstr(ptx, ".entry") ||
         (lowered_name && !strstr(ptx, lowered_name))) {
-        fprintf(stderr, "%s PTX is missing sm_86 or the named template entry\n",
-                label);
+        fprintf(stderr, "%s PTX is missing %s or the named template entry\n",
+                label, NVRTC_TEST_TARGET);
         goto cleanup;
     }
     *ptx_out = ptx;
     *size_out = size;
     ptx = NULL;
-    printf("%s PTX size=%zu target=sm_86\n", label, size);
+    printf("%s PTX size=%zu target=%s\n", label, size, NVRTC_TEST_TARGET);
     passed = 1;
 
 cleanup:
@@ -275,7 +285,8 @@ static int get_cubin(nvrtcProgram program,
     if (!check_nvrtc("nvrtcGetCUBINSize", nvrtcGetCUBINSize(program, &size)))
         goto cleanup;
     if (size < 4 || size > kMaxCubinBytes) {
-        fprintf(stderr, "%s reported invalid sm_86 CUBIN size %zu\n", label, size);
+        fprintf(stderr, "%s reported invalid %s CUBIN size %zu\n", label,
+                NVRTC_TEST_TARGET, size);
         goto cleanup;
     }
     cubin = malloc(size + kGuardTailBytes);
@@ -437,7 +448,7 @@ static int test_failure_paths(void)
 {
     nvrtcProgram broken = NULL;
     nvrtcProgram bad_option = NULL;
-    const char *const arch_option[] = {"--gpu-architecture=compute_86"};
+    const char *const arch_option[] = {"--gpu-architecture=" NVRTC_TEST_COMPUTE};
     const char *const invalid_option[] = {"--nvk-nvrtc-option-does-not-exist"};
     int passed = 0;
 
@@ -505,7 +516,7 @@ static int test_owned_inputs(void)
     const char *header_sources[] = {header};
     const char *header_names[] = {include_name};
     const char *const options[] = {
-        "--gpu-architecture=compute_86", "--std=c++14"
+        "--gpu-architecture=" NVRTC_TEST_COMPUTE, "--std=c++14"
     };
     nvrtcProgram program = NULL;
     char *ptx = NULL;
@@ -535,7 +546,7 @@ static int test_owned_inputs(void)
                           sizeof(lowered_buffer),
                           "nvrtcGetLoweredName(deep-copy input)") ||
         !strstr(lowered, "nvrtc_deep_copy_kernel") ||
-        !get_ptx(program, "deep-copy compute_86 program", lowered,
+        !get_ptx(program, "deep-copy " NVRTC_TEST_COMPUTE " program", lowered,
                  &ptx, &ptx_size))
         goto cleanup;
     puts("PASS NVRTC deep-copied source, header, include name, program name, and expression");
@@ -562,16 +573,16 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
     const char *const ptx_options[] = {
-        "--gpu-architecture=compute_86", "--std=c++14", "-DNVRTC_BIAS=37"
+        "--gpu-architecture=" NVRTC_TEST_COMPUTE, "--std=c++14", "-DNVRTC_BIAS=37"
     };
     const char *const cubin_options[] = {
-        "--gpu-architecture=sm_86", "--std=c++14", "-DNVRTC_BIAS=73"
+        "--gpu-architecture=" NVRTC_TEST_TARGET, "--std=c++14", "-DNVRTC_BIAS=73"
     };
     const char *const recompile_options[] = {
-        "--gpu-architecture=compute_86", "--std=c++14", "-DNVRTC_BIAS=41"
+        "--gpu-architecture=" NVRTC_TEST_COMPUTE, "--std=c++14", "-DNVRTC_BIAS=41"
     };
     const char *const invalid_option_after_success[] = {
-        "--gpu-architecture=compute_86", "--std=c++14", "-DNVRTC_BIAS=43",
+        "--gpu-architecture=" NVRTC_TEST_COMPUTE, "--std=c++14", "-DNVRTC_BIAS=43",
         "--nvk-nvrtc-option-does-not-exist"
     };
     nvrtcProgram ptx_program = NULL;
@@ -744,9 +755,11 @@ int main(int argc, char **argv)
                           sizeof(ptx_lowered_name), "nvrtcGetLoweredName(PTX)") ||
         !get_lowered_name(cubin_program, kNameExpression, cubin_lowered_name,
                           sizeof(cubin_lowered_name), "nvrtcGetLoweredName(CUBIN)") ||
-        !get_ptx(ptx_program, "parallel compute_86 program", ptx_lowered_name,
+        !get_ptx(ptx_program, "parallel " NVRTC_TEST_COMPUTE " program",
+                 ptx_lowered_name,
                  &ptx, &ptx_size) ||
-        !get_cubin(cubin_program, "parallel sm_86 program", &cubin, &cubin_size))
+        !get_cubin(cubin_program, "parallel " NVRTC_TEST_TARGET " program", &cubin,
+                   &cubin_size))
         goto cleanup;
     if (!check_nvrtc("nvrtcGetLoweredName(PTX stable pointer)",
                      nvrtcGetLoweredName(ptx_program, kNameExpression,
@@ -754,11 +767,11 @@ int main(int argc, char **argv)
         goto cleanup;
 
     size_t virtual_cubin_size = SIZE_MAX;
-    if (!check_nvrtc("nvrtcGetCUBINSize(compute_86)",
+    if (!check_nvrtc("nvrtcGetCUBINSize(" NVRTC_TEST_COMPUTE ")",
                      nvrtcGetCUBINSize(ptx_program, &virtual_cubin_size)) ||
         virtual_cubin_size != 0) {
-        fprintf(stderr, "virtual compute_86 program should report no CUBIN (got %zu)\n",
-                virtual_cubin_size);
+        fprintf(stderr, "virtual %s program should report no CUBIN (got %zu)\n",
+                NVRTC_TEST_COMPUTE, virtual_cubin_size);
         goto cleanup;
     }
     const char *missing_name = NULL;
@@ -793,7 +806,7 @@ int main(int argc, char **argv)
         !get_lowered_name(ptx_program, kNameExpression, recompiled_lowered_name,
                           sizeof(recompiled_lowered_name),
                           "nvrtcGetLoweredName(recompiled PTX)") ||
-        !get_ptx(ptx_program, "recompiled compute_86 program",
+        !get_ptx(ptx_program, "recompiled " NVRTC_TEST_COMPUTE " program",
                  recompiled_lowered_name, &recompiled_ptx,
                  &recompiled_ptx_size))
         goto cleanup;

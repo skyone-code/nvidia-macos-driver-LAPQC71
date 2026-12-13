@@ -24,7 +24,7 @@ if [ ! -f "$source" ]; then
   exit 66
 fi
 
-SM=${SM:-86}
+SM=${SM:-75}
 case "$SM" in
   ''|*[!0-9]*)
     echo "SM must be a bare architecture number such as 75 or 86 (got '$SM')" >&2

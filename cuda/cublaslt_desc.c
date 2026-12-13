@@ -150,14 +150,50 @@ static struct cublasLtContext *find_handle(cublasLtHandle_t candidate) {
   return NULL;
 }
 
+/* cuBLAS documents that a cuBLAS handle encapsulates a cuBLASLt handle, so
+ * callers may pass a cublasHandle_t (as returned by cublasCreate) to the Lt
+ * API after a plain cast. PyTorch does exactly that on every non-ROCm build
+ * (see at::cuda::getCurrentCUDABlasLtHandle), so the Lt registry has to adopt
+ * such a handle instead of rejecting it. The classic library stays the owner;
+ * this side only keeps an entry keyed by that pointer so repeated calls reuse
+ * one state object. Must be called with the registry lock held. */
+static struct cublasLtContext *adopt_classic_handle(
+    cublasLtHandle_t candidate, CUcontext current_context) {
+  CUcontext classic_context = NULL;
+  if (nvk_cublas_context_of_handle(candidate, &classic_context) != 0 ||
+      !classic_context || classic_context != current_context)
+    return NULL;
+  struct cublasLtContext *alias = calloc(1, sizeof(*alias));
+  if (!alias)
+    return NULL;
+  if (pthread_mutex_init(&alias->kernel_mutex, NULL) != 0) {
+    free(alias);
+    return NULL;
+  }
+  alias->magic = NVK_CUBLASLT_HANDLE_MAGIC;
+  alias->context = current_context;
+  alias->alias = true;
+  alias->next = g_handles;
+  g_handles = alias;
+  return alias;
+}
+
 cublasStatus_t nvk_cublaslt_validate_handle(
     cublasLtHandle_t candidate, CUcontext current_context,
     struct cublasLtContext **state) {
   if (state)
     *state = NULL;
   struct cublasLtContext *handle = find_handle(candidate);
-  if (!handle || handle->destroying || !current_context ||
-      current_context != handle->context)
+  if (handle && !handle->destroying && current_context &&
+      current_context == handle->context) {
+    if (state)
+      *state = handle;
+    return CUBLAS_STATUS_SUCCESS;
+  }
+  if (!current_context)
+    return CUBLAS_STATUS_NOT_INITIALIZED;
+  handle = adopt_classic_handle(candidate, current_context);
+  if (!handle)
     return CUBLAS_STATUS_NOT_INITIALIZED;
   if (state)
     *state = handle;

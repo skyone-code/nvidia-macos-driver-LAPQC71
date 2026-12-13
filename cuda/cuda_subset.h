@@ -1138,6 +1138,8 @@ CUresult cuGetErrorName(CUresult error, const char **name);
  * cannot import CUDA IPC memory handles. */
 CUresult cuIpcOpenMemHandle_v2(CUdeviceptr *pointer, CUipcMemHandle handle,
                                unsigned int flags);
+CUresult cuIpcGetMemHandle(CUipcMemHandle *handle, CUdeviceptr dptr);
+CUresult cuIpcCloseMemHandle(CUdeviceptr dptr);
 CUresult cuGetErrorString(CUresult error, const char **description);
 
 /* Named entry points used by clients compiled for per-thread default streams. */

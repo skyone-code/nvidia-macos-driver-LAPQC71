@@ -24,8 +24,12 @@ typedef struct nvk_cusolver_gesvd_params {
 } nvk_cusolver_gesvd_params;
 
 #define NVK_CUSOLVER_GESVD_THREADS 128u
-#define NVK_CUSOLVER_GESVD_MAX_M 32u
-#define NVK_CUSOLVER_GESVD_MAX_N 16u
+/* Host-side bounds only: the kernel drives every loop from the runtime m/n, so
+ * these just cap the shapes we accept.  The kernel is a single-thread Jacobi
+ * sweep pass, so each extra column costs O(MAX_SWEEPS * n^2 * m) serial work --
+ * n = 64 stays in the low hundreds of milliseconds on sm_75. */
+#define NVK_CUSOLVER_GESVD_MAX_M 256u
+#define NVK_CUSOLVER_GESVD_MAX_N 64u
 #define NVK_CUSOLVER_GESVD_MAX_SWEEPS 80u
 
 #if defined(__cplusplus)

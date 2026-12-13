@@ -694,6 +694,14 @@ static enum nvk_nvrtc_transport_status collect_log(
         fprintf(stderr, "nvrtc_vendor: official log omitted its trailing NUL\n");
         return NVK_NVRTC_TRANSPORT_ERROR;
     }
+    /* Official 12.9.86 NVRTC emits an extra trailing NUL ("...\0\0") even when
+     * GetProgramLogSize reports strlen+1. The wire transports the log as one
+     * NUL-terminated string, so fold any interior NUL into a newline; the log
+     * is diagnostic text and its reported size stays unchanged. */
+    for (size_t i = 0; i + 1u < size; ++i) {
+        if (reply->log[i] == '\0')
+            reply->log[i] = '\n';
+    }
     reply->log_data_size = size;
     return NVK_NVRTC_TRANSPORT_SUCCESS;
 }
