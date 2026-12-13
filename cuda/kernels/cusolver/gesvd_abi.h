@@ -26,11 +26,14 @@ typedef struct nvk_cusolver_gesvd_params {
 #define NVK_CUSOLVER_GESVD_THREADS 128u
 /* Host-side bounds only: the kernel drives every loop from the runtime m/n, so
  * these just cap the shapes we accept.  The kernel is a single-thread Jacobi
- * sweep pass, so each extra column costs O(MAX_SWEEPS * n^2 * m) serial work --
- * n = 64 stays in the low hundreds of milliseconds on sm_75. */
-#define NVK_CUSOLVER_GESVD_MAX_M 256u
+ * sweep pass, so each extra column costs O(MAX_SWEEPS * n^2 * m) serial work:
+ * 512x64 measured ~2.8 s on sm_75.  Accuracy floor (float32 Jacobi, absolute
+ * singular-value error vs CPU): n <= 64 with m <= 128 stays under 1e-4; wider
+ * spectra (m >= 256) drift to ~2e-04 -- fine for a compatibility fallback,
+ * while gesvdj has no shape cap and is the accuracy workhorse. */
+#define NVK_CUSOLVER_GESVD_MAX_M 512u
 #define NVK_CUSOLVER_GESVD_MAX_N 64u
-#define NVK_CUSOLVER_GESVD_MAX_SWEEPS 80u
+#define NVK_CUSOLVER_GESVD_MAX_SWEEPS 160u
 
 #if defined(__cplusplus)
 static_assert(sizeof(nvk_cusolver_gesvd_params) == 88,

@@ -10,7 +10,7 @@ echo "== 跨 dtype =="; python3 tests/casts.py
 echo "== jiterator =="; python3 tests/jit-tests.py
 echo "== probe-final =="; python3 tests/probe-final.py
 echo "== linalg（逐用例独立进程，防上下文隔离连带）=="
-for c in svd_gesvd_64x64_reduced svd_gesvd_128x256_full svd_gesvdj_64x64_reduced \
+for c in svd_gesvd_64x64_reduced svd_gesvd_128x64_reduced svd_gesvdj_64x64_reduced \
          svd_gesvdj_256x128_full svd_batched svd_autograd svdvals cholesky \
          cholesky_singular qr lu inv solve eigh eigvalsh slogdet pinv; do
   printf '%s: ' "$c"

@@ -77,7 +77,7 @@ Hackintosh-pytorch 仓库并入，构建配方与 CUDA 工具链适配同仓维�
 ## 仍存限制
 
 - **`torch.compile`**：Dynamo 捕获 + `backend="eager"` / `"aot_eager"` 的前向与反向已验证通过（loss 与未编译逐位一致）。`backend="inductor"` 不可用——报 `TritonMissing`：macOS 没有 triton 轮子，且 inductor 的 GPU 代码生成只产出 SASS（`ptxas`），Vulkan 后端无法执行。
-- `torch.linalg.svd` 的 `driver='gesvd'` 现在支持 m ≤ 256、n ≤ 64（`gesvd_abi.h` 里宿主侧上限，本次由 32/16 放宽，64×32 实测残差 1.3e-05）；更大尺寸请用默认的 `gesvdj`，那条路没有形状上限。
+- `torch.linalg.svd` 的 `driver='gesvd'` 现在支持 m ≤ 512、n ≤ 64（`gesvd_abi.h` 宿主侧上限，由 256/64 再放宽；Jacobi sweep 上限同步提到 160）。精度边界：m ≤ 128 时绝对奇异值偏差 < 1e-4；m ≥ 256 时谱变宽、偏差漂到 ~2e-04（float32 Jacobi 对小奇异值的物理地板，sweep 加倍也无改善）——对兼容性垫片足够，更高精度/更大形状请用默认 `gesvdj`，那条路没有形状上限且 256×128 验收 PASS。
 
 ## 仓库结构（git 跟踪范围）
 

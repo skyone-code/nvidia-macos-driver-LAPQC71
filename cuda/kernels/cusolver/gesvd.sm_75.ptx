@@ -524,8 +524,8 @@ $L__BB0_20:                             //   in Loop: Header=BB0_17 Depth=1
 	bra.uni 	$L__BB0_21;
 $L__BB0_16:                             //   in Loop: Header=BB0_17 Depth=1
 	add.s32 	%r279, %r30, 1;
-	setp.lt.u32 	%p241, %r30, 79;
-	setp.eq.s32 	%p58, %r279, 80;
+	setp.lt.u32 	%p241, %r30, 159;
+	setp.eq.s32 	%p58, %r279, 160;
 	@%p58 bra 	$L__BB0_21;
 	bra.uni 	$L__BB0_17;
 $L__BB0_21:
@@ -2550,8 +2550,8 @@ $L__BB1_20:                             //   in Loop: Header=BB1_17 Depth=1
 	bra.uni 	$L__BB1_21;
 $L__BB1_16:                             //   in Loop: Header=BB1_17 Depth=1
 	add.s32 	%r277, %r30, 1;
-	setp.lt.u32 	%p241, %r30, 79;
-	setp.eq.s32 	%p58, %r277, 80;
+	setp.lt.u32 	%p241, %r30, 159;
+	setp.eq.s32 	%p58, %r277, 160;
 	@%p58 bra 	$L__BB1_21;
 	bra.uni 	$L__BB1_17;
 $L__BB1_21:
