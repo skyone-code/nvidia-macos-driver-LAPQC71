@@ -22,7 +22,7 @@ Hackintosh-cuda-pytorch-v<版本>-sm75/
 ## 前置条件（README 口径）
 
 - Intel x86_64 macOS + LAPQC71 驱动（kext + renderer，需含 sm_75 CB0 窗口修复）
-- 用户自备 CPython 3.13（torch 是 cp313 轮）——不捆 Python
+- 需 Python 3.13（torch 是 cp313 轮，不捆 Python）；缺失时 install.sh 自动下载并静默安装 python.org 官方 3.13.16 macOS 安装包（installer 命令行静默安装，无需确认）
 - 首次安装联网：install.sh 装时下载官方 NVRTC 12.9.86 vendor 缓存（~106MB，
   每个 OS 用户一次，llama 包没有这一步，torch 必须有——jiterator 运行时要真编译）
 
