@@ -1,5 +1,5 @@
 #!/bin/sh
-# Hackintosh-pytorch runtime environment — self-locating; source this file.
+# Hackintosh-cuda-pytorch runtime environment — self-locating; source this file.
 # Sets PYTHONPATH to the bundled torch tree and DYLD_FALLBACK_LIBRARY_PATH to
 # the bundled same-round CUDA 13-lib copy. Nothing outside this directory is
 # referenced except the LAPQC71 driver (kext + renderer) and the user-level

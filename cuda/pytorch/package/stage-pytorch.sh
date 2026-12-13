@@ -1,5 +1,5 @@
 #!/bin/bash
-# Stage a Hackintosh-pytorch release tree from local build artifacts and cut
+# Stage a Hackintosh-cuda-pytorch release tree from local build artifacts and cut
 # the distributable zip. Run this on the build machine after a torch build
 # round whose CUDA libs came from the SAME driver-repo targets/sm_75 round
 # (ABI pairing is a hard rule: torch links against the round's lib set).
@@ -8,14 +8,14 @@
 #         <version>  e.g. 2.8.0-rc1 (used in dir/zip name and VERSION)
 #         targets    default: ../driver-repo/targets/sm_75/lib (relative to repo root)
 #
-# Output: dist/Hackintosh-pytorch-v<version>-sm75/  (staged tree + SHA256SUMS)
-#         dist/Hackintosh-pytorch-v<version>-sm75.zip
+# Output: dist/Hackintosh-cuda-pytorch-v<version>-sm75/  (staged tree + SHA256SUMS)
+#         dist/Hackintosh-cuda-pytorch-v<version>-sm75.zip
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd -P)
 version=${1:?usage: stage-pytorch.sh <version> [targets-lib-dir]}
 targets=${2:-$(cd "$repo_root/../driver-repo/targets/sm_75/lib" 2>/dev/null && pwd -P)}
-stage="$repo_root/dist/Hackintosh-pytorch-v$version-sm75"
+stage="$repo_root/dist/Hackintosh-cuda-pytorch-v$version-sm75"
 
 step() { printf '\n== %s\n' "$*"; }
 die()  { printf 'STOP: %s\n' "$*" >&2; exit 1; }
@@ -135,7 +135,7 @@ step "SHA256SUMS"
 
 step "cut zip"
 mkdir -p "$repo_root/dist"
-zip_path="$repo_root/dist/Hackintosh-pytorch-v$version-sm75.zip"
+zip_path="$repo_root/dist/Hackintosh-cuda-pytorch-v$version-sm75.zip"
 rm -f "$zip_path"
 ditto -c -k --sequesterRsrc --keepParent "$stage" "$zip_path"
 echo "zip: $zip_path ($(du -h "$zip_path" | cut -f1))"

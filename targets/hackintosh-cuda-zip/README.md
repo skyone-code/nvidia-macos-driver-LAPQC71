@@ -1,6 +1,6 @@
 # targets/hackintosh-cuda-zip/ — AI 加装包模板
 
-打包 `Hackintosh-cuda-v<版本>-sm75.zip` 的装配模板。zip 内容 =
+打包 `Hackintosh-cuda-llama-v<版本>-sm75.zip` 的装配模板。zip 内容 =
 `targets/sm_75/`（库 + 冒烟 + share）+ llama 全套（bin/ 下四件 + ggml/llama dylib）+
 本目录三件套 + LICENSE/NOTICE（PolyForm 主许可在包根）。
 
