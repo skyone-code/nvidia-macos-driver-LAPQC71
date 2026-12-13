@@ -1,5 +1,5 @@
 #!/bin/bash
-# stage_ai.sh <pkgroot> <Hackintosh-cuda-vX.Y.Z.zip>: put the Local AI package (Hackintosh-cuda by GeekAudio, bundled with
+# stage_ai.sh <pkgroot> <Hackintosh-cuda-llama-vX.Y.Z-sm75.zip>: put the Local AI package (Hackintosh-cuda by GeekAudio, bundled with
 # the author's permission) and its installer step into a package tree. ai_install.sh gets the zip's SHA-256 pinned in,
 # so the step refuses any other file. install.sh runs it after the driver (NULLMOTH_AI=0 skips it).
 set -euo pipefail
