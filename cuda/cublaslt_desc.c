@@ -8,6 +8,7 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -144,10 +145,45 @@ static cublasStatus_t map_driver_error(CUresult result) {
 static struct cublasLtContext *find_handle(cublasLtHandle_t candidate) {
   for (struct cublasLtContext *handle = g_handles; handle;
        handle = handle->next) {
-    if (handle == candidate && handle->magic == NVK_CUBLASLT_HANDLE_MAGIC)
+    if (handle->object == candidate &&
+        handle->magic == NVK_CUBLASLT_HANDLE_MAGIC)
       return handle;
   }
   return NULL;
+}
+
+/* NVK_CUBLASLT_STATS=1: count handle churn and cubin loads. Each load maps a
+ * cubin image (52 KiB for gemm.sm_75.cubin), so a per-call load shows up as
+ * growing IOKit mappings and a linear scan of g_handles. */
+unsigned long nvk_cublaslt_stat_create, nvk_cublaslt_stat_adopt,
+    nvk_cublaslt_stat_destroy, nvk_cublaslt_stat_module_load,
+    nvk_cublaslt_stat_module_hit;
+static pthread_once_t lt_stats_once = PTHREAD_ONCE_INIT;
+static int lt_stats_on = -1;
+static int lt_stats_enabled(void) {
+  int value = __atomic_load_n(&lt_stats_on, __ATOMIC_RELAXED);
+  if (value < 0) {
+    const char *text = getenv("NVK_CUBLASLT_STATS");
+    value = text && text[0] && strcmp(text, "0") != 0 ? 1 : 0;
+    __atomic_store_n(&lt_stats_on, value, __ATOMIC_RELAXED);
+  }
+  return value;
+}
+static void lt_stats_at_exit(void) {
+  if (!lt_stats_enabled())
+    return;
+  fprintf(stderr,
+          "[cublaslt] create=%lu adopt=%lu destroy=%lu module_load=%lu module_hit=%lu\n",
+          nvk_cublaslt_stat_create, nvk_cublaslt_stat_adopt,
+          nvk_cublaslt_stat_destroy, nvk_cublaslt_stat_module_load,
+          nvk_cublaslt_stat_module_hit);
+}
+static void lt_stats_register(void) { atexit(lt_stats_at_exit); }
+void nvk_cublaslt_stat_tick(unsigned long *counter) {
+  if (!lt_stats_enabled())
+    return;
+  pthread_once(&lt_stats_once, lt_stats_register);
+  __atomic_add_fetch(counter, 1, __ATOMIC_RELAXED);
 }
 
 /* cuBLAS documents that a cuBLAS handle encapsulates a cuBLASLt handle, so
@@ -171,10 +207,12 @@ static struct cublasLtContext *adopt_classic_handle(
     return NULL;
   }
   alias->magic = NVK_CUBLASLT_HANDLE_MAGIC;
+  alias->object = candidate;
   alias->context = current_context;
   alias->alias = true;
   alias->next = g_handles;
   g_handles = alias;
+  nvk_cublaslt_stat_tick(&nvk_cublaslt_stat_adopt);
   return alias;
 }
 
@@ -442,6 +480,7 @@ cublasLtCreate(cublasLtHandle_t *light_handle_out) {
     return CUBLAS_STATUS_ALLOC_FAILED;
   }
   handle->magic = NVK_CUBLASLT_HANDLE_MAGIC;
+  handle->object = handle;
   handle->context = current;
   if (nvk_cublaslt_registry_lock() != 0) {
     pthread_mutex_destroy(&handle->kernel_mutex);
@@ -451,6 +490,7 @@ cublasLtCreate(cublasLtHandle_t *light_handle_out) {
   handle->next = g_handles;
   g_handles = handle;
   *light_handle_out = handle;
+  nvk_cublaslt_stat_tick(&nvk_cublaslt_stat_create);
   nvk_cublaslt_registry_unlock();
   return CUBLAS_STATUS_SUCCESS;
 }
@@ -475,6 +515,7 @@ cublasLtDestroy(cublasLtHandle_t candidate) {
   if (handle->destroying)
     return CUBLAS_STATUS_NOT_INITIALIZED;
   handle->destroying = true;
+  nvk_cublaslt_stat_tick(&nvk_cublaslt_stat_destroy);
   if (nvk_cublaslt_registry_wait_idle(handle) != 0) {
     handle->destroying = false;
     return CUBLAS_STATUS_INTERNAL_ERROR;

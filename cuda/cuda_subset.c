@@ -2040,9 +2040,29 @@ static bool host_pointer_intersects_device(CUcontext context,
     return false;
 }
 
+/* The Vulkan user-mode driver (libvulkan_nouveau) gives up on a channel whose
+ * semaphore stands still for NVRM_FLUSH_TIMEOUT_MS and reports
+ * VK_ERROR_DEVICE_LOST - with its own log line admitting "the GPU was still
+ * working; this DEADLINE is the only reason the device is being called lost".
+ * Its default is 5000 ms; the Metal plugin raises it per process, but a plain
+ * CUDA process never touches that path, so real inference work (a 2048^3 GEMM
+ * batch, a full mem-efficient attention stack) crosses 5 s of no semaphore
+ * progress and dies as a phantom "GPU fault".  Detecting a genuinely dead
+ * kernel is the job of our own wait window (NVK_CUDA_WAIT_NS + progress
+ * renewal), which knows about submissions; the ICD deadline only knows a
+ * semaphore, so give it a wide berth unless the caller asked for its own. */
+static void
+apply_default_channel_deadline(void)
+{
+    if (getenv("NVRM_FLUSH_TIMEOUT_MS") != NULL)
+        return;
+    (void)setenv("NVRM_FLUSH_TIMEOUT_MS", "600000", 1);
+}
+
 static int initialize_cuda_driver(void *context)
 {
     (void)context;
+    apply_default_channel_deadline();
     CUresult result = create_vulkan_context();
     if (result != CUDA_SUCCESS)
         return result;

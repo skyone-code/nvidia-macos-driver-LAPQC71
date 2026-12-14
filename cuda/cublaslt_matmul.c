@@ -6,6 +6,7 @@
 #include "kernels/cublaslt/gemm_abi.h"
 
 #include <dlfcn.h>
+
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -14,8 +15,97 @@
 #include <string.h>
 #include <unistd.h>
 
+/* NVK_CUBLASLT_ROUTE_TABLE=1: 按 (route,m,n,k,batch,a_type,c_type,epi) 聚合调用次数，
+ * 进程退出时按次数降序打印。拿真实形状分布，不靠猜。 */
+struct nvk_route_entry {
+  unsigned m, n, k, batch, a_type, c_type, epi;
+  int tiled;
+  unsigned long calls;
+};
+static struct nvk_route_entry g_route_table[256];
+static unsigned g_route_used;
+
+static int
+route_table_on(void)
+{
+  static int value = -1;
+  if (value < 0) {
+    const char *text = getenv("NVK_CUBLASLT_ROUTE_TABLE");
+    value = text && text[0] && strcmp(text, "0") != 0;
+  }
+  return value;
+}
+
+static void
+route_table_add(int tiled, unsigned m, unsigned n, unsigned k, unsigned batch,
+                unsigned a_type, unsigned c_type, unsigned epi)
+{
+  for (unsigned i = 0; i < g_route_used; ++i) {
+    struct nvk_route_entry *e = &g_route_table[i];
+    if (e->tiled == tiled && e->m == m && e->n == n && e->k == k &&
+        e->batch == batch && e->a_type == a_type && e->c_type == c_type &&
+        e->epi == epi) {
+      e->calls++;
+      return;
+    }
+  }
+  if (g_route_used >= sizeof(g_route_table) / sizeof(g_route_table[0]))
+    return;
+  struct nvk_route_entry *e = &g_route_table[g_route_used++];
+  e->tiled = tiled;
+  e->m = m; e->n = n; e->k = k; e->batch = batch;
+  e->a_type = a_type; e->c_type = c_type; e->epi = epi;
+  e->calls = 1;
+}
+
+__attribute__((destructor)) static void
+route_table_dump(void)
+{
+  if (!route_table_on() || g_route_used == 0)
+    return;
+  for (unsigned i = 1; i < g_route_used; ++i) {
+    struct nvk_route_entry key = g_route_table[i];
+    unsigned j = i;
+    while (j > 0 && g_route_table[j - 1].calls < key.calls) {
+      g_route_table[j] = g_route_table[j - 1];
+      --j;
+    }
+    g_route_table[j] = key;
+  }
+  unsigned long total = 0;
+  for (unsigned i = 0; i < g_route_used; ++i)
+    total += g_route_table[i].calls;
+  fprintf(stderr, "[routetable] %lu calls, %u shapes\n", total, g_route_used);
+  for (unsigned i = 0; i < g_route_used; ++i) {
+    const struct nvk_route_entry *e = &g_route_table[i];
+    fprintf(stderr, "[routetable] %6lu x %-7s m=%u n=%u k=%u batch=%u a=%u c=%u epi=%u\n",
+            e->calls, e->tiled ? "TILED" : "GENERIC", e->m, e->n, e->k,
+            e->batch, e->a_type, e->c_type, e->epi);
+  }
+}
+
 #define CUBLASLT_GEMM_CUBIN_ENV "NVK_CUBLASLT_GEMM_CUBIN"
 #define CUBLASLT_GEMM_KERNEL_NAME "nvk_cublaslt_gemm"
+/* Optional shared-memory tiled entry from the same cubin (128x128 tile,
+ * 8-deep k, 8x8 accumulators per thread, 256 threads). */
+#define CUBLASLT_GEMM_TILED_KERNEL_NAME "nvk_cublaslt_gemm_tiled"
+#define CUBLASLT_GEMM_TILED_TILE_M 128u
+#define CUBLASLT_GEMM_TILED_TILE_N 128u
+#define CUBLASLT_GEMM_TILED_BLOCK 256u
+#define CUBLASLT_GEMM_HMMA_KERNEL_NAME "nvk_cublaslt_gemm_hmma"
+#define CUBLASLT_GEMM_HMMA_TILE_M 128u
+#define CUBLASLT_GEMM_HMMA_TILE_N 128u
+#define CUBLASLT_GEMM_HMMA_BLOCK 512u
+#define CUBLASLT_GEMM_CUBIN_FILE "gemm.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
+#define CUBLASLT_GEMM_HMMA64_KERNEL_NAME "nvk_cublaslt_gemm_hmma64"
+/* The 128x64 entry ships as its own image: two entries with different static
+ * shared sizes in one module make the driver bind shared for one of them and
+ * the other overruns as soon as four CTAs are resident. */
+#define CUBLASLT_GEMM64_CUBIN_FILE "gemm64.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
+#define CUBLASLT_GEMM_HMMA64_TILE_N 64u
+#define CUBLASLT_GEMM_HMMA64_BLOCK 256u
+/* Wide tile only pays off once grid.y still covers the SMs. */
+#define CUBLASLT_GEMM_HMMA_WIDE_MIN_N 1024u
 #define CUBLASLT_GEMM_BLOCK_SIZE 128u
 #define CUBLASLT_ALGORITHM_MAGIC UINT64_C(0x4e564b4c544d4d31)
 #define CUBLASLT_ALGORITHM_ID UINT64_C(1)
@@ -596,7 +686,7 @@ validate_addresses(const struct LtGemmPlan *plan,
 }
 
 static bool
-find_kernel_path(char *path, size_t capacity)
+find_kernel_path(const char *file_name, char *path, size_t capacity)
 {
   const char *override = getenv(CUBLASLT_GEMM_CUBIN_ENV);
   if (override && *override) {
@@ -615,15 +705,15 @@ find_kernel_path(char *path, size_t capacity)
     return false;
   *slash = '\0';
 
-  static const char *const candidates[] = {
-      "../kernels/cublaslt/gemm.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
-      "../cuda/kernels/cublaslt/gemm.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
-      "kernels/cublaslt/gemm.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin",
-      "../share/nvk-cuda/kernels/cublaslt/gemm.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"};
-  for (size_t index = 0; index < sizeof(candidates) / sizeof(candidates[0]);
+  static const char *const directories[] = {
+      "../kernels/cublaslt/",
+      "../cuda/kernels/cublaslt/",
+      "kernels/cublaslt/",
+      "../share/nvk-cuda/kernels/cublaslt/"};
+  for (size_t index = 0; index < sizeof(directories) / sizeof(directories[0]);
        ++index) {
-    int length = snprintf(path, capacity, "%s/%s", library_path,
-                          candidates[index]);
+    int length = snprintf(path, capacity, "%s/%s%s", library_path,
+                          directories[index], file_name);
     if (length >= 0 && (size_t)length < capacity && access(path, R_OK) == 0)
       return true;
   }
@@ -663,7 +753,14 @@ ensure_kernel(struct cublasLtContext *state, CUfunction *function_out)
     *function_out = state->matmul_function;
     return CUBLAS_STATUS_SUCCESS;
   }
-  if (state->matmul_module || state->matmul_function) {
+  if (state->matmul_module || state->matmul_function ||
+      state->matmul_module64) {
+    if (state->matmul_module64) {
+      result = cuModuleUnload(state->matmul_module64);
+      if (result != CUDA_SUCCESS)
+        return map_driver_error(result);
+      state->matmul_module64 = NULL;
+    }
     if (state->matmul_module) {
       result = cuModuleUnload(state->matmul_module);
       if (result != CUDA_SUCCESS)
@@ -671,8 +768,11 @@ ensure_kernel(struct cublasLtContext *state, CUfunction *function_out)
     }
     state->matmul_module = NULL;
     state->matmul_function = NULL;
+    state->matmul_function_tiled = NULL;
+    state->matmul_function_hmma = NULL;
+    state->matmul_function_hmma64 = NULL;
   }
-  if (!find_kernel_path(path, sizeof(path)))
+  if (!find_kernel_path(CUBLASLT_GEMM_CUBIN_FILE, path, sizeof(path)))
     return CUBLAS_STATUS_NOT_SUPPORTED;
 
   result = cuModuleLoad(&module, path);
@@ -690,6 +790,38 @@ ensure_kernel(struct cublasLtContext *state, CUfunction *function_out)
   }
   state->matmul_module = module;
   state->matmul_function = function;
+  {
+    const char *until = getenv("NVK_CUBLASLT_UNTILED");
+    const char *nohmma = getenv("NVK_CUBLASLT_NOHMMA");
+    CUfunction tiled = NULL;
+    state->matmul_function_tiled = NULL;
+    state->matmul_function_hmma = NULL;
+    state->matmul_function_hmma64 = NULL;
+    if (!(until && until[0] && strcmp(until, "0") != 0) &&
+        cuModuleGetFunction(&tiled, module,
+                            CUBLASLT_GEMM_TILED_KERNEL_NAME) == CUDA_SUCCESS)
+      state->matmul_function_tiled = tiled;
+    if (!(nohmma && nohmma[0] && strcmp(nohmma, "0") != 0)) {
+      CUfunction hmma = NULL;
+      if (cuModuleGetFunction(&hmma, module,
+                              CUBLASLT_GEMM_HMMA_KERNEL_NAME) == CUDA_SUCCESS)
+        state->matmul_function_hmma = hmma;
+      /* The 128x64 tile lives in its own image; a missing file just keeps the
+       * wide tile for every shape. */
+      char path64[PATH_MAX];
+      CUmodule module64 = NULL;
+      CUfunction hmma64 = NULL;
+      if (find_kernel_path(CUBLASLT_GEMM64_CUBIN_FILE, path64, sizeof(path64)) &&
+          cuModuleLoad(&module64, path64) == CUDA_SUCCESS &&
+          cuModuleGetFunction(&hmma64, module64,
+                              CUBLASLT_GEMM_HMMA64_KERNEL_NAME) == CUDA_SUCCESS) {
+        state->matmul_module64 = module64;
+        state->matmul_function_hmma64 = hmma64;
+      } else if (module64) {
+        (void)cuModuleUnload(module64);
+      }
+    }
+  }
   *function_out = function;
   return CUBLAS_STATUS_SUCCESS;
 }
@@ -925,6 +1057,83 @@ cublasLtMatmul(cublasLtHandle_t lightHandle,
   parameters.bias_type = plan.bias_type;
   parameters.epilogue = (uint32_t)snapshot.epilogue;
   kernel_parameters[0] = &parameters;
+
+  {
+    /* Tiled path: only for epilogues the generator implements (no GELU /
+     * aux variants) and for products big enough that a 128x128 tile pays off. */
+    const uint32_t tiled_epilogue = (uint32_t)snapshot.epilogue;
+    const bool tiled_epilogue_ok =
+        tiled_epilogue == CUBLASLT_EPILOGUE_DEFAULT ||
+        tiled_epilogue == CUBLASLT_EPILOGUE_RELU ||
+        tiled_epilogue == CUBLASLT_EPILOGUE_BIAS ||
+        tiled_epilogue == CUBLASLT_EPILOGUE_RELU_BIAS;
+    const bool tiled_types_ok = true;
+    const bool tiled_shape =
+        (uint64_t)plan.m * (uint64_t)plan.n * (uint64_t)plan.k >= 262144u;
+    /* Tensor-core path: f16 in, contiguous k on both operands (that is the
+     * layout the app's calls hand us), anything f16 C/D, same epilogue set. */
+    const bool hmma_types =
+        plan.a_type == NVK_GEMM_TYPE_F16 && plan.b_type == NVK_GEMM_TYPE_F16 &&
+        (plan.c_type == NVK_GEMM_TYPE_F16 || plan.c_type == NVK_GEMM_TYPE_F32) &&
+        (plan.d_type == NVK_GEMM_TYPE_F16 || plan.d_type == NVK_GEMM_TYPE_F32);
+    const bool hmma_strides =
+        plan.a_col_stride == 1u && plan.a_row_stride != 0u &&
+        plan.b_row_stride == 1u && plan.b_col_stride != 0u &&
+        (plan.a_row_stride & 7u) == 0u && (plan.b_col_stride & 7u) == 0u &&
+        plan.k >= 8u;
+    const bool hmma = state_lease->matmul_function_hmma && tiled_epilogue_ok &&
+                      hmma_types && hmma_strides && plan.batch_count <= 65535 &&
+                      tiled_shape;
+    const bool tiled = state_lease->matmul_function_tiled && tiled_epilogue_ok &&
+                       tiled_types_ok && plan.batch_count <= 65535 && tiled_shape;
+    if (route_table_on())
+      route_table_add(tiled, plan.m, plan.n, plan.k, plan.batch_count,
+                      plan.a_type, plan.c_type, tiled_epilogue);
+    if (hmma) {
+      {
+        static int hmma_trace = -1;
+        if (hmma_trace < 0) {
+          const char *e = getenv("NVK_CUBLASLT_HMMA_TRACE");
+          hmma_trace = (e && e[0] && strcmp(e, "0") != 0) ? 1 : 0;
+        }
+        if (hmma_trace)
+          fprintf(stderr,
+                  "[hmma] m=%llu n=%llu k=%llu batch=%llu as=%llu bs=%llu "
+                  "ab=%llu bb=%llu c=%llu d=%llu epi=%llu alpha=%g beta=%g\n",
+                  (unsigned long long)plan.m, (unsigned long long)plan.n,
+                  (unsigned long long)plan.k,
+                  (unsigned long long)plan.batch_count,
+                  (unsigned long long)plan.a_row_stride,
+                  (unsigned long long)plan.b_col_stride,
+                  (unsigned long long)plan.a_type, (unsigned long long)plan.b_type,
+                  (unsigned long long)plan.c_type, (unsigned long long)plan.d_type,
+                  (unsigned long long)snapshot.epilogue, (double)alpha_value,
+                  (double)beta_value);
+      }
+      const bool wide = state_lease->matmul_function_hmma64 == NULL ||
+                        plan.n >= CUBLASLT_GEMM_HMMA_WIDE_MIN_N;
+      const uint64_t tile_n =
+          wide ? CUBLASLT_GEMM_HMMA_TILE_N : CUBLASLT_GEMM_HMMA64_TILE_N;
+      driver_result = cuLaunchKernel(
+          wide ? state_lease->matmul_function_hmma
+               : state_lease->matmul_function_hmma64,
+          (plan.m + CUBLASLT_GEMM_HMMA_TILE_M - 1u) / CUBLASLT_GEMM_HMMA_TILE_M,
+          (plan.n + tile_n - 1u) / tile_n,
+          plan.batch_count,
+          wide ? CUBLASLT_GEMM_HMMA_BLOCK : CUBLASLT_GEMM_HMMA64_BLOCK,
+          1, 1, 0, (CUstream)stream, kernel_parameters, NULL);
+      return map_driver_error(driver_result);
+    }
+    if (tiled) {
+      driver_result = cuLaunchKernel(
+          state_lease->matmul_function_tiled,
+          (plan.m + CUBLASLT_GEMM_TILED_TILE_M - 1u) / CUBLASLT_GEMM_TILED_TILE_M,
+          (plan.n + CUBLASLT_GEMM_TILED_TILE_N - 1u) / CUBLASLT_GEMM_TILED_TILE_N,
+          plan.batch_count, CUBLASLT_GEMM_TILED_BLOCK, 1, 1, 0,
+          (CUstream)stream, kernel_parameters, NULL);
+      return map_driver_error(driver_result);
+    }
+  }
 
   driver_result = cuLaunchKernel(function, plan.grid_x, 1, 1,
                                  CUBLASLT_GEMM_BLOCK_SIZE, 1, 1, 0,

@@ -3,8 +3,10 @@
 # /Library/SkyOneCode/pytorch-sm75 (root:wheel), then fill the NVRTC vendor
 # cache and run a GPU smoke test as the invoking user.
 # Requires: the LAPQC71 NVIDIA driver (kext + renderer) already installed,
-# and Python 3.13 for the invoking user (cp313 build; the installer offers
-# to auto-download the official python.org 3.13.16 macOS pkg when missing).
+# the Hackintosh-cuda-userland package at /Library/SkyOneCode/cuda-sm75 (this
+# package no longer bundles CUDA libraries/cubins/workers), and Python 3.13 for
+# the invoking user (cp313 build; the installer offers to auto-download the
+# official python.org 3.13.16 macOS pkg when missing).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd -P)
@@ -22,6 +24,10 @@ shasum -a 256 -c SHA256SUMS --quiet || die "integrity check failed; do not insta
 
 step "target sanity"
 [ "$(uname)" = Darwin ] && [ "$(uname -m)" = x86_64 ] || die "Intel x86_64 macOS required"
+
+step "CUDA userland check"
+[ -f /Library/SkyOneCode/cuda-sm75/lib/libcuda_nvk.dylib ] \
+  || die "CUDA userland missing at /Library/SkyOneCode/cuda-sm75; install Hackintosh-cuda-userland-v*-sm75 first (this package no longer bundles CUDA libraries)"
 
 # Run a command as the invoking (non-root) user, with its own HOME.
 run_as_user() {
@@ -108,6 +114,8 @@ Installed. Quick start:
   source /Library/SkyOneCode/pytorch-sm75/env.sh
   python3.13 -c 'import torch; print(torch.__version__, torch.cuda.get_device_name(0))'
 
+CUDA libraries, sm_75 cubins and the ptxjit/nvrtc_compile workers are provided by
+/Library/SkyOneCode/cuda-sm75 (Hackintosh-cuda-userland package).
 Python 3.13 is required (torch is cp313); if it was missing, this installer
 fetched and silently installed the official python.org 3.13.16 macOS pkg. The NVRTC vendor cache
 under ~/Library/Caches/GeekAudio/NVK-CUDA/ was filled once during install; it

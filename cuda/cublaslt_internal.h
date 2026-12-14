@@ -16,14 +16,36 @@
  * caller cast to cublasLtHandle_t. */
 int nvk_cublas_context_of_handle(void *candidate, CUcontext *context_out);
 
+/* NVK_CUBLASLT_STATS=1 diagnostics: handle churn and cubin load counters. */
+extern unsigned long nvk_cublaslt_stat_create, nvk_cublaslt_stat_adopt,
+    nvk_cublaslt_stat_destroy, nvk_cublaslt_stat_module_load,
+    nvk_cublaslt_stat_module_hit;
+void nvk_cublaslt_stat_tick(unsigned long *counter);
+
 /* Private state for the opaque public Lt handle. The GEMM module is lazy so
  * metadata-only users do not load a kernel, and Lt-only users do not load the
  * classic cuBLAS GEMM cubin. */
 struct cublasLtContext {
   uint64_t magic;
+  /* The value the caller holds as a cublasLtHandle_t: this allocation for a
+   * handle from cublasLtCreate, or the classic cublasHandle_t a caller cast
+   * (see adopt_classic_handle). Registry lookups key on this, not on the
+   * allocation's own address, or adopted handles never match and every matmul
+   * builds a fresh state - and reloads the GEMM cubin with it. */
+  void *object;
   CUcontext context;
   CUmodule matmul_module;
+  /* Separate image for the 128x64 tensor-core tile: static shared sizes differ
+   * and one module cannot carry both (see gen_hmma_reg.py). */
+  CUmodule matmul_module64;
   CUfunction matmul_function;
+  /* Optional shared-memory tiled entry from the same cubin; absent from older
+   * kernel images and disablable with NVK_CUBLASLT_UNTILED=1. */
+  CUfunction matmul_function_tiled;
+  CUfunction matmul_function_hmma;
+  /* 128x64 variant of the same entry, used when n is too small for the wide
+   * tile to fill the grid. Same cubin, different launch shape. */
+  CUfunction matmul_function_hmma64;
   pthread_mutex_t kernel_mutex;
   size_t active_calls;
   bool destroying;

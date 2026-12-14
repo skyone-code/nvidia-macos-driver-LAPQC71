@@ -1,10 +1,14 @@
-# Hackintosh-cuda (NVK-CUDA sm_75 userland + llama.cpp inference)
+# Hackintosh-cuda llama (llama.cpp inference over the shared CUDA userland)
 # usage: source <package>/env.sh
-ENV_FILE="${BASH_SOURCE[0]:-%.%}"
+ENV_FILE="${BASH_SOURCE[0]:-$0}"
 NVK_CUDA_ROOT="$(cd "$(dirname "$ENV_FILE")" && pwd -P)"
 export NVK_CUDA_ROOT
-export DYLD_LIBRARY_PATH="$NVK_CUDA_ROOT/lib:$NVK_CUDA_ROOT/bin${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
-export PATH="$NVK_CUDA_ROOT/bin:$NVK_CUDA_ROOT/lib${PATH:+:$PATH}"
+# CUDA libs (libcuda / libcudart / libcublas / libcublasLt / ...) come from the
+# separate Hackintosh-cuda-userland package installed at /Library/SkyOneCode/cuda-sm75.
+# Override NVK_CUDA_USERLAND only to test a staged tree.
+CUDA_USERLAND="${NVK_CUDA_USERLAND:-/Library/SkyOneCode/cuda-sm75}"
+export DYLD_LIBRARY_PATH="$NVK_CUDA_ROOT/bin:$CUDA_USERLAND/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+export PATH="$NVK_CUDA_ROOT/bin:$CUDA_USERLAND/bin${PATH:+:$PATH}"
 # nvJitLink has no macOS build; the Linux .so is loaded through ptxjit's ELF loader.
 export NVK_CUDA_NVJITLINK="/Library/SkyOneCode/NVK-CUDA/nvJitLink-12.9.86/libnvJitLink.so.12"
 

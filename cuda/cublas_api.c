@@ -33,6 +33,24 @@
 #define CUBLAS_MAGIC UINT64_C(0x4e564b4355424c41)
 #define CUBLAS_GEMM_CUBIN_ENV "NVK_CUDA_GEMM_CUBIN"
 #define GEMM_KERNEL_NAME "tinyblas_gemm_f32"
+#define GEMM_TILED_KERNEL_NAME "tinyblas_gemm_tiled"
+#define GEMM_HMMA_KERNEL_NAME "tinyblas_gemm_hmma"
+#define GEMM_HMMA64_KERNEL_NAME "tinyblas_gemm_hmma64"
+#define GEMM_HMMA_CUBIN_FILE "gemm.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
+/* Different static shared size => different module, otherwise the driver binds
+ * shared for one entry and the other overruns past four resident CTAs. */
+#define GEMM_HMMA64_CUBIN_FILE "gemm64.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
+/* Wide 128x128 tile only pays off once grid.y still covers the SMs. */
+#define GEMM_HMMA_WIDE_MIN_N 1024u
+/* The tiled fp32 entry stages a 128x64 block (TB_M / TB_N in
+ * kernels/macuda/tinyblas_gemm_f32.cu), so the grid needs both values. */
+#define GEMM_TILED_TILE_M 128u
+#define GEMM_TILED_TILE_N 64u
+/* Block shape of the f16 tensor-core entry in the cublaslt cubin; keep in step
+ * with gen_hmma_reg.py (HMMA_TILE_M / HMMA_TILE_N / HMMA_THREADS). */
+#define GEMM_HMMA_TILE_M 128u
+#define GEMM_HMMA_TILE_N 128u
+#define GEMM_HMMA_THREADS 512u
 #define CUBLAS_GEMM_DOUBLE_CUBIN_ENV "NVK_CUBLAS_GEMM_DOUBLE_CUBIN"
 #define CUBLAS_GEMM_DOUBLE_KERNEL_NAME "nvk_cublas_gemm_f64"
 #define CUBLAS_GEMM_COMPLEX_CUBIN_ENV "NVK_CUBLAS_GEMM_COMPLEX_CUBIN"
@@ -88,6 +106,13 @@ struct cublasContext {
     CUcontext context;
     CUmodule module;
     CUfunction gemm;
+    CUfunction gemm_tiled;   /* optional: shared-memory tiled entry, same cubin */
+    CUfunction gemm_hmma;    /* optional: f16 tensor-core entry, from the cublaslt cubin */
+    CUfunction gemm_hmma64;  /* optional: 128x64 variant of the same letter */
+    CUmodule gemm_hmma_module;
+    /* 128x64 tile ships as its own image: two entries with different static
+     * shared sizes cannot share one module (see gen_hmma_reg.py). */
+    CUmodule gemm_hmma64_module;
     CUmodule gemm_double_module;
     CUfunction gemm_double;
     CUmodule gemm_complex_module;
@@ -477,6 +502,41 @@ device_range_contains(CUdeviceptr pointer, size_t bytes)
         return false;
     offset = pointer - allocation_base;
     return offset <= allocation_size && bytes <= allocation_size - (size_t)offset;
+}
+
+/* The tensor-core f16 entry lives in the cuBLASLt kernel image, which sits in
+ * a sibling directory; libcublas loads it lazily and only when it is present. */
+static bool
+find_cublaslt_gemm_cubin(const char *file_name, char *path, size_t capacity)
+{
+    static const char *const directories[] = {
+        "../cuda/kernels/cublaslt/",
+        "../kernels/cublaslt/",
+        "kernels/cublaslt/",
+        "../share/nvk-cuda/kernels/cublaslt/"
+    };
+    Dl_info library_info;
+    char library_path[PATH_MAX];
+    char *slash;
+
+    if (dladdr((const void *)(uintptr_t)find_cublaslt_gemm_cubin, &library_info) == 0 ||
+        !library_info.dli_fname || !library_info.dli_fname[0])
+        return false;
+    if (strlen(library_info.dli_fname) >= sizeof(library_path))
+        return false;
+    strcpy(library_path, library_info.dli_fname);
+    slash = strrchr(library_path, '/');
+    if (!slash)
+        return false;
+    *slash = '\0';
+    for (size_t index = 0; index < sizeof(directories) / sizeof(directories[0]); ++index) {
+        if ((size_t)snprintf(path, capacity, "%s/%s%s", library_path,
+                             directories[index], file_name) >= capacity)
+            continue;
+        if (access(path, R_OK) == 0)
+            return true;
+    }
+    return false;
 }
 
 static bool
@@ -1669,12 +1729,54 @@ cublasCreate_v2(cublasHandle_t *handle_out)
     if (driver_result == CUDA_SUCCESS)
         driver_result = cuModuleGetFunction(&handle->gemm, handle->module,
                                             GEMM_KERNEL_NAME);
+    if (driver_result == CUDA_SUCCESS && !getenv("NVK_CUBLAS_UNTILED")) {
+        /* Optional: the tiled entry stages a 64x64 tile through shared memory
+         * and is 20-60x faster on the shapes torch/ggml call; an older image
+         * without it keeps the per-element kernel. */
+        CUfunction tiled = NULL;
+        if (cuModuleGetFunction(&tiled, handle->module,
+                                GEMM_TILED_KERNEL_NAME) == CUDA_SUCCESS)
+            handle->gemm_tiled = tiled;
+    }
     if (driver_result != CUDA_SUCCESS) {
         if (handle->module)
             (void)cuModuleUnload(handle->module);
         pthread_mutex_destroy(&handle->call_mutex);
         free(handle);
         return map_driver_error(driver_result);
+    }
+
+    /* Optional third entry: the f16 tensor-core kernel. It ships inside the
+     * cuBLASLt image; a stack without that image keeps the tiled path. */
+    if (!getenv("NVK_CUBLAS_NOHMMA")) {
+        char hmma_path[PATH_MAX];
+        if (find_cublaslt_gemm_cubin(GEMM_HMMA_CUBIN_FILE, hmma_path,
+                                     sizeof(hmma_path))) {
+            CUmodule hmma_module = NULL;
+            CUfunction hmma_entry = NULL;
+            if (cuModuleLoad(&hmma_module, hmma_path) == CUDA_SUCCESS &&
+                cuModuleGetFunction(&hmma_entry, hmma_module,
+                                    GEMM_HMMA_KERNEL_NAME) == CUDA_SUCCESS) {
+                handle->gemm_hmma_module = hmma_module;
+                handle->gemm_hmma = hmma_entry;
+            } else if (hmma_module) {
+                (void)cuModuleUnload(hmma_module);
+            }
+        }
+        char narrow_path[PATH_MAX];
+        if (find_cublaslt_gemm_cubin(GEMM_HMMA64_CUBIN_FILE, narrow_path,
+                                     sizeof(narrow_path))) {
+            CUmodule narrow_module = NULL;
+            CUfunction narrow_entry = NULL;
+            if (cuModuleLoad(&narrow_module, narrow_path) == CUDA_SUCCESS &&
+                cuModuleGetFunction(&narrow_entry, narrow_module,
+                                    GEMM_HMMA64_KERNEL_NAME) == CUDA_SUCCESS) {
+                handle->gemm_hmma64_module = narrow_module;
+                handle->gemm_hmma64 = narrow_entry;
+            } else if (narrow_module) {
+                (void)cuModuleUnload(narrow_module);
+            }
+        }
     }
 
     handle->magic = CUBLAS_MAGIC;
@@ -1912,6 +2014,24 @@ cublasDestroy_v2(cublasHandle_t candidate)
         handle->reduce_c64_final = NULL;
     }
 
+    if (handle->gemm_hmma64_module) {
+        CUresult narrow_result = cuModuleUnload(handle->gemm_hmma64_module);
+        if (narrow_result != CUDA_SUCCESS) {
+            status = map_driver_error(narrow_result);
+            goto restore_handle;
+        }
+        handle->gemm_hmma64_module = NULL;
+        handle->gemm_hmma64 = NULL;
+    }
+    if (handle->gemm_hmma_module) {
+        CUresult hmma_result = cuModuleUnload(handle->gemm_hmma_module);
+        if (hmma_result != CUDA_SUCCESS) {
+            status = map_driver_error(hmma_result);
+            goto restore_handle;
+        }
+        handle->gemm_hmma_module = NULL;
+        handle->gemm_hmma = NULL;
+    }
     CUresult result = cuModuleUnload(handle->module);
     if (result != CUDA_SUCCESS) {
         status = map_driver_error(result);
@@ -2276,6 +2396,52 @@ submit_gemm(const struct gemm_plan *plan,
      * with B and C advanced to its first column. */
     const int max_columns = 65535 * 16;
     CUresult result = CUDA_SUCCESS;
+
+    /* Tiled dispatch (same parameter array, 64x64 tile, 256 threads). The
+     * product has to be big enough to fill a tile; narrower work keeps the
+     * per-element kernel, whose launch is cheaper than the staging. */
+    if (getenv("NVK_CUBLAS_GEMM_TRACE"))
+        fprintf(stderr, "[cublasgemm] single m=%d n=%d k=%d opa=%d opb=%d lda=%d ldb=%d in=%d out=%d tiled=%d\n",
+                plan->m, plan->n, kernel_k, plan->op_a, plan->op_b,
+                plan->lda, plan->ldb, plan->input_dtype, plan->output_dtype,
+                plan->handle->gemm_tiled != NULL);
+    /* f16 with k contiguous on both operands (cuBLAS opA=1, opB=0) is the
+     * shape every un-biased matmul in the model hands us; the tensor-core
+     * tile runs it ~1.4x faster than the fp32 tiled kernel. The 8-half
+     * alignment keeps the 16-byte staging loads legal. */
+    if (plan->handle->gemm_hmma && kernel_k >= 8 &&
+        input_dtype == 1 && (output_dtype == 0 || output_dtype == 1) &&
+        op_a == 1 && op_b == 0 &&
+        (plan->lda % 8) == 0 && (plan->ldb % 8) == 0 &&
+        (uint64_t)plan->m * (uint64_t)plan->n * (uint64_t)kernel_k >= 262144u &&
+        plan->m <= (int)(65535 * GEMM_HMMA_TILE_M) &&
+        plan->n <= (int)(65535 * GEMM_HMMA_TILE_N)) {
+        /* n is the grid's slow axis: when it is small the wide tile leaves
+         * SMs idle, so fall back to the narrow one (half the tile, twice the
+         * blocks, 256 threads). */
+        const int wide = !plan->handle->gemm_hmma64 ||
+                         (unsigned int)plan->n >= GEMM_HMMA_WIDE_MIN_N;
+        const unsigned int tile_m = GEMM_HMMA_TILE_M;
+        const unsigned int tile_n = wide ? GEMM_HMMA_TILE_N : 64u;
+        const unsigned int threads = wide ? GEMM_HMMA_THREADS : 256u;
+        return map_driver_error(cuLaunchKernel(
+            wide ? plan->handle->gemm_hmma : plan->handle->gemm_hmma64,
+            ((unsigned int)plan->m + tile_m - 1u) / tile_m,
+            ((unsigned int)plan->n + tile_n - 1u) / tile_n, 1,
+            threads, 1, 1, 0, (CUstream)plan->handle->stream,
+            parameters, NULL));
+    }
+    if (plan->handle->gemm_tiled && kernel_k >= 16 &&
+        (uint64_t)plan->m * (uint64_t)plan->n * (uint64_t)kernel_k >= 262144u &&
+        plan->m <= (int)(65535 * GEMM_TILED_TILE_M) &&
+        plan->n <= (int)(65535 * GEMM_TILED_TILE_N)) {
+        return map_driver_error(cuLaunchKernel(
+            plan->handle->gemm_tiled,
+            ((unsigned int)plan->m + GEMM_TILED_TILE_M - 1u) / GEMM_TILED_TILE_M,
+            ((unsigned int)plan->n + GEMM_TILED_TILE_N - 1u) / GEMM_TILED_TILE_N, 1,
+            16, 16, 1, 0, (CUstream)plan->handle->stream, parameters, NULL));
+    }
+
     if (plan->n <= max_columns) {
         result = cuLaunchKernel(plan->handle->gemm,
                                 plan->grid_x, plan->grid_y, 1,
@@ -5326,6 +5492,10 @@ cublasGemmBatchedEx(cublasHandle_t candidate,
     parameters.beta = plan.beta;
     kernel_parameters[0] = &parameters;
 
+    if (getenv("NVK_CUBLAS_GEMM_TRACE"))
+        fprintf(stderr, "[cublasgemm] batched m=%u n=%u k=%u batch=%d opa=%d opb=%d tiled=%d\n",
+                (unsigned)m, (unsigned)n, (unsigned)k, (int)batch_count,
+                plan.op_a, plan.op_b, handle->batched_gemm_tiled != NULL);
     if (handle->batched_gemm_tiled && batch_count <= 65535) {
         driver_result = cuLaunchKernel(handle->batched_gemm_tiled,
                                        ((unsigned int)m + 63u) / 64u,

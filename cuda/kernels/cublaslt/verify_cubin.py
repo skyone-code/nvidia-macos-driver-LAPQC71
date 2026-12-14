@@ -19,12 +19,17 @@ def verify_ptx(path, entry=ENTRY, parameter_size=PARAM_SIZE, scalar_widths=(), s
     if not re.search(rf"^\s*\.target\s+sm_{sm}\s*$", text, re.MULTILINE):
         fail(f"PTX target is not sm_{sm}")
     match = re.search(
-        rf"(?s)^\s*\.visible\s+\.entry\s+{re.escape(entry)}\s*\((.*?)\)\s*\{{",
+        rf"(?s)^\s*\.visible\s+\.entry\s+{re.escape(entry)}\s*\((.*?)\)\s*"
+        r"(?:\.maxntid[^\n]*\n)?\s*(?:\.minnctapersm[^\n]*\n)?\s*\{",
         text,
         re.MULTILINE,
     )
     if not match:
         fail(f"PTX entry {entry} is missing")
+    # The runtime maps only the entry's own .text, so any .local storage
+    # (i.e. a spilled array) hangs the kernel around the next bar.sync.
+    if re.search(r"^\s*\.local\s+\.align", text, re.MULTILINE):
+        fail(f"PTX entry {entry} declares .local storage (register spill)")
     if scalar_widths:
         declaration = re.compile(
             r"\.param\s+\.[busf](32|64)"

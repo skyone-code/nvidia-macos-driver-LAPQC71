@@ -1,20 +1,26 @@
 #!/bin/bash
-# llama.cpp completion launcher: wires the CUDA backend to the bundled NVK sm_75 userland.
-# usage: ./llama-infer -m model.gguf [-ngl 99] [-p "prompt"]
+# llama.cpp completion launcher: wires the CUDA backend to the shared NVK sm_75 userland.
+# usage: ./llama-infer -m model.gguf [-ngl 99] [-p "prompt"] [--list-devices]
 # Defaults to conversation mode with the jinja chat template (auto-detected from the GGUF);
 # pass -no-cnv --no-jinja for raw-completion behaviour.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")" && pwd -P)
+cuda_userland="${NVK_CUDA_USERLAND:-/Library/SkyOneCode/cuda-sm75}"
 if [[ ! -f "$root/bin/libggml-cuda.so" ]]; then
     printf 'libggml-cuda backend not found under %s/bin\n' "$root" >&2
     exit 1
 fi
+if [[ ! -f "$cuda_userland/lib/libcuda_nvk.dylib" ]]; then
+    printf 'CUDA userland not found at %s (install Hackintosh-cuda-userland-v*-sm75)\n' "$cuda_userland" >&2
+    exit 1
+fi
 unset DYLD_FALLBACK_LIBRARY_PATH DYLD_INSERT_LIBRARIES GGML_BACKEND_PATH
-export DYLD_LIBRARY_PATH="$root/bin:$root/lib"
+export DYLD_LIBRARY_PATH="$root/bin:$cuda_userland/lib"
 export GGML_BACKEND_PATH="$root/bin/libggml-cuda.so"
 export GGML_CUDA_PDL=0
 export LLAMA_ARG_DEVICE="${LLAMA_ARG_DEVICE:-CUDA0}"
+export NVK_CUDA_NVJITLINK="${NVK_CUDA_NVJITLINK:-/Library/SkyOneCode/NVK-CUDA/nvJitLink-12.9.86/libnvJitLink.so.12}"
 export NVK_CUDA_VA_GUARD_RANGE="${NVK_CUDA_VA_GUARD_RANGE:-0x200000000:0x1000000000}"
 
 exec "$root/bin/llama-completion" -cnv --jinja "$@"

@@ -66,3 +66,8 @@ nvk_cublaslt_gemm(nvk_cublaslt_gemm_params params)
                              col * params.d_col_stride;
     nvk_gemm_store(params.d, d_index, params.d_type, result);
 }
+
+/* gemm_tiled.cu is compiled into this same cubin: the host loads one module
+ * and resolves both entry points from it (cuModuleGetFunction). */
+#include "gemm_tiled.cu"
+#include "gemm_hmma.cu"

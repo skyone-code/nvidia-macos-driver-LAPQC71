@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 #include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -776,6 +777,60 @@ submit_batch_limit(void)
     return limit;
 }
 
+/* 高分辨率时间戳（微秒），只用于 SUBMIT_TRACE 计时。 */
+static double
+now_us(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (double)tv.tv_sec * 1e6 + (double)tv.tv_usec;
+}
+
+/* NVK_PROFILE=1: 累计「记录 / 批量提交 / 显存分配」三类耗时，退出时打印汇总。
+ * 用来把端到端的 CPU 侧时间拆成三块，其余即 PyTorch/Python 侧。 */
+static double g_prof_record_us, g_prof_flush_us, g_prof_alloc_us, g_prof_wait_us;
+static unsigned long g_prof_record_n, g_prof_flush_n, g_prof_alloc_n, g_prof_wait_n;
+static double g_prof_first_us, g_prof_last_us;
+
+static int
+prof_enabled(void)
+{
+    static int value = -1;
+    if (value < 0) {
+        const char *text = getenv("NVK_PROFILE");
+        value = text && text[0] && strcmp(text, "0") != 0;
+    }
+    return value;
+}
+
+static void
+prof_note(double us)
+{
+    double now = now_us();
+    if (g_prof_first_us == 0.0)
+        g_prof_first_us = now;
+    g_prof_last_us = now;
+    (void)us;
+}
+
+__attribute__((destructor)) static void
+prof_dump(void)
+{
+    if (!prof_enabled() || g_prof_first_us == 0.0)
+        return;
+    double span = (g_prof_last_us - g_prof_first_us) / 1e6;
+    double known = (g_prof_record_us + g_prof_flush_us + g_prof_alloc_us +
+                    g_prof_wait_us) / 1e6;
+    fprintf(stderr,
+            "[nvkprof] span=%.2fs record=%.2fs/%lu flush=%.2fs/%lu alloc=%.2fs/%lu "
+            "wait=%.2fs/%lu rest=%.2fs\n",
+            span, g_prof_record_us / 1e6, g_prof_record_n,
+            g_prof_flush_us / 1e6, g_prof_flush_n,
+            g_prof_alloc_us / 1e6, g_prof_alloc_n,
+            g_prof_wait_us / 1e6, g_prof_wait_n,
+            span - known);
+}
+
 /* NVK_CUDA_SUBMIT_TRACE=1: log every submission and blocking wait. */
 static int
 submit_trace(void)
@@ -813,6 +868,7 @@ close_open_command_buffer(CudaVkContext *context, char *error, size_t error_capa
 static int
 flush_pending_submissions(CudaVkContext *context, char *error, size_t error_capacity)
 {
+    const double prof_t0 = prof_enabled() ? now_us() : 0.0;
     if (close_open_command_buffer(context, error, error_capacity) != 0)
         return -1;
     const uint32_t count = context->pending_count;
@@ -874,6 +930,10 @@ flush_pending_submissions(CudaVkContext *context, char *error, size_t error_capa
     if (result == VK_ERROR_DEVICE_LOST) {
         context->poisoned = 1;
         return vk_error(error, error_capacity, "vkQueueSubmit (batched)", result);
+    }
+    if (prof_t0 != 0.0) {
+        g_prof_flush_us += now_us() - prof_t0;
+        g_prof_flush_n++;
     }
     return 0;
 }
@@ -1486,6 +1546,7 @@ submit_recorded_command(CudaVkContext *context,
 {
     if (submission_serial)
         *submission_serial = 0;
+    const double prof_t0 = prof_enabled() ? now_us() : 0.0;
     struct CudaVkSubmission *submission = calloc(1, sizeof(*submission));
     if (!submission) {
         context->vk.FreeCommandBuffers(context->device, context->command_pool,
@@ -1535,12 +1596,19 @@ submit_recorded_command(CudaVkContext *context,
         return -1;
     if (submission_serial)
         *submission_serial = submission->serial;
+    if (prof_t0 != 0.0) {
+        g_prof_record_us += now_us() - prof_t0;
+        g_prof_record_n++;
+        prof_note(0.0);
+    }
     if (submit_trace())
-        fprintf(stderr, "[trace] submit serial=%llu pending=%u kernel=%d cmd_own=%d\n",
+        fprintf(stderr, "[trace] t=%.0f submit serial=%llu pending=%u kernel=%d cmd_own=%d fn=%s\n",
+                now_us(),
                 (unsigned long long)submission->serial,
                 context->pending_count,
                 function != NULL,
-                command_buffer != VK_NULL_HANDLE);
+                command_buffer != VK_NULL_HANDLE,
+                (function && function->name) ? function->name : "-");
     return 0;
 }
 
@@ -1896,7 +1964,7 @@ normalize_wait_mode(int wait_mode)
 }
 
 static VkResult
-wait_for_fence(CudaVkContext *context, VkFence fence, int wait_mode)
+wait_for_fence_impl(CudaVkContext *context, VkFence fence, int wait_mode)
 {
     wait_mode = normalize_wait_mode(wait_mode);
     if (wait_mode == CUDA_VK_WAIT_SPIN || wait_mode == CUDA_VK_WAIT_YIELD) {
@@ -1924,6 +1992,18 @@ wait_for_fence(CudaVkContext *context, VkFence fence, int wait_mode)
         context->device, 1, &fence, VK_TRUE, cuda_vk_wait_ns());
 }
 
+static VkResult
+wait_for_fence(CudaVkContext *context, VkFence fence, int wait_mode)
+{
+    const double prof_t0 = prof_enabled() ? now_us() : 0.0;
+    VkResult result = wait_for_fence_impl(context, fence, wait_mode);
+    if (prof_t0 != 0.0) {
+        g_prof_wait_us += now_us() - prof_t0;
+        g_prof_wait_n++;
+    }
+    return result;
+}
+
 static int
 wait_for_serial(CudaVkContext *context,
                 uint64_t serial,
@@ -1937,7 +2017,8 @@ wait_for_serial(CudaVkContext *context,
         flush_pending_submissions(context, error, error_capacity) != 0)
         return -1;
     if (submit_trace() && wait)
-        fprintf(stderr, "[trace] wait serial=%llu completed=%llu head=%s fence=%d\n",
+        fprintf(stderr, "[trace] t=%.0f wait serial=%llu completed=%llu head=%s fence=%d\n",
+                now_us(),
                 (unsigned long long)serial,
                 (unsigned long long)context->completed_serial,
                 context->submission_head ? "yes" : "none",
@@ -1950,6 +2031,14 @@ wait_for_serial(CudaVkContext *context,
         return 0;
 
     context->retiring_submissions = 1;
+    /* Patience renews with progress: a fence covers a whole submission batch,
+     * so it legitimately stays unsignaled for as long as the batch's slowest
+     * kernel runs.  A VK_TIMEOUT only means "not done yet".  If ANY submission
+     * retired during the wait window the queue is still draining (slow GEMM
+     * streams overrun a single window many times over), so renew the wait.
+     * Only a window with zero retirements (a hung or crashed kernel) escalates
+     * to the quarantine below. */
+    uint64_t last_progress = context->completed_serial;
     while (context->submission_head &&
            context->submission_head->serial <= serial) {
         struct CudaVkSubmission *submission = context->submission_head;
@@ -1959,6 +2048,17 @@ wait_for_serial(CudaVkContext *context,
         if (wait) {
             result = wait_for_fence(context, submission->fence,
                                     context->wait_mode);
+            if (result == VK_TIMEOUT &&
+                context->completed_serial != last_progress) {
+                if (submit_trace())
+                    fprintf(stderr, "[trace] wait renewed at serial=%llu "
+                            "(progress %llu -> %llu)\n",
+                            (unsigned long long)submission->serial,
+                            (unsigned long long)last_progress,
+                            (unsigned long long)context->completed_serial);
+                last_progress = context->completed_serial;
+                continue;
+            }
         } else {
             result = context->vk.GetFenceStatus(context->device,
                                                  submission->fence);
@@ -2638,13 +2738,17 @@ cuda_vk_wait_ticket_wait(CudaVkWaitTicket *ticket,
         return set_error(error, error_capacity,
                          "GPU wait ticket is null or already consumed");
     ticket->wait_started = 1;
-    ticket->wait_result = wait_for_fence(ticket->context,
-                                        ticket->submission->fence,
-                                        ticket->wait_mode);
-    if (ticket->wait_result != VK_SUCCESS)
+    /* Route through wait_for_serial so the blocking wait renews its patience
+     * while the queue is still draining (progress-based renewal); a raw
+     * wait_for_fence here would kill slow-but-healthy deep queues with the
+     * single-window VK_TIMEOUT.  wait_for_serial also retires completed work
+     * as it goes, which is what the finish step would do anyway. */
+    if (wait_for_serial(ticket->context, ticket->serial, 1, NULL, 0) != 0) {
+        ticket->wait_result = VK_TIMEOUT;
         return vk_error(error, error_capacity,
-                        "GPU submission completion wait",
-                        ticket->wait_result);
+                        "GPU submission completion wait", VK_TIMEOUT);
+    }
+    ticket->wait_result = VK_SUCCESS;
     return 0;
 }
 
@@ -2978,7 +3082,12 @@ buffer_create_internal(CudaVkContext *context,
         .allocationSize = requirements.size,
         .memoryTypeIndex = memory_type_index,
     };
+    const double prof_a0 = prof_enabled() ? now_us() : 0.0;
     result = context->vk.AllocateMemory(context->device, &allocation_info, NULL, &buffer->memory);
+    if (prof_a0 != 0.0) {
+        g_prof_alloc_us += now_us() - prof_a0;
+        g_prof_alloc_n++;
+    }
     if (result != VK_SUCCESS) {
         context->vk.DestroyBuffer(context->device, buffer->buffer, NULL);
         free(buffer);

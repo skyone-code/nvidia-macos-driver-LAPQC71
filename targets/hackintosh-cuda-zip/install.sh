@@ -1,13 +1,14 @@
 #!/bin/bash
-# Hackintosh-cuda installer template: verify integrity, then install to
-# /Library/SkyOneCode/hackintosh-cuda-sm75 (root:wheel; sudo required).
-# Requires the LAPQC71 NVIDIA driver (or a compatible NVRM) already installed.
-# Root-owned location under the fork's own /Library/SkyOneCode root — the
-# original 3.4.2 home-dir install (~/nvk-cuda/hackintosh-cuda-sm75) is retired on the way.
+# Hackintosh-cuda-llama installer template: verify integrity, then install the
+# llama.cpp package to /Library/SkyOneCode/hackintosh-cuda-sm75 (root:wheel; sudo
+# required). CUDA libraries are NOT bundled: they come from the separate
+# Hackintosh-cuda-userland package at /Library/SkyOneCode/cuda-sm75, which must
+# be installed first. Requires the LAPQC71 NVIDIA driver (or a compatible NVRM).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd -P)
 dest="/Library/SkyOneCode/hackintosh-cuda-sm75"
+CUDA_USERLAND="/Library/SkyOneCode/cuda-sm75"
 
 step() { printf '\n== %s\n' "$*"; }
 die()  { printf 'STOP: %s\n' "$*" >&2; exit 1; }
@@ -22,6 +23,10 @@ shasum -a 256 -c SHA256SUMS --quiet || die "integrity check failed; do not insta
 step "target sanity"
 [ "$(uname)" = Darwin ] && [ "$(uname -m)" = x86_64 ] || die "Intel x86_64 macOS required"
 
+step "CUDA userland check"
+[ -f "$CUDA_USERLAND/lib/libcuda_nvk.dylib" ] \
+    || die "CUDA userland missing at $CUDA_USERLAND; install Hackintosh-cuda-userland-v*-sm75 first (this package no longer bundles CUDA libraries)"
+
 step "install to $dest"
 mkdir -p /Library/SkyOneCode
 rm -rf "$dest"
@@ -35,19 +40,19 @@ fi
 
 step "smoke test"
 source "$dest/env.sh"
-"$dest/bin/vector_add" "$dest/share/nvk-cuda/kernels/general/vector_add.sm_75.cubin" >/dev/null \
-    || die "GPU smoke test failed; check the NVRM driver is installed and loaded"
-echo "OK: vector_add ran on the GPU."
+"$CUDA_USERLAND/bin/vector_add" "$CUDA_USERLAND/share/nvk-cuda/kernels/general/vector_add.sm_75.cubin" >/dev/null \
+    || die "GPU smoke test failed; check the CUDA userland package and the NVRM driver are installed and loaded"
+echo "OK: vector_add ran on the GPU through the shared CUDA userland."
 
 cat <<'USAGE'
 
 Installed. Quick start:
 
   source /Library/SkyOneCode/hackintosh-cuda-sm75/env.sh
-  /Library/SkyOneCode/hackintosh-cuda-sm75/verify.sh            # CUDA layer smoke tests
   /Library/SkyOneCode/hackintosh-cuda-sm75/llama-infer -m model.gguf -ngl 99 -p "你好"
 
 Bring your own GGUF model. GGML_CUDA_PDL=0 and LLAMA_ARG_DEVICE=CUDA0 are preset
 by env.sh / llama-infer; both are required on sm_75.
+CUDA libraries are provided by /Library/SkyOneCode/cuda-sm75 (Hackintosh-cuda-userland).
 To remove: sudo bash /Library/SkyOneCode/hackintosh-cuda-sm75/uninstall.sh
 USAGE
