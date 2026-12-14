@@ -92,11 +92,9 @@ for b in NVMTLDriver.bundle NVIDIAShared.bundle nvmtl nvmtl-allow.txt; do rm -rf
 rm -rf /Library/NullMoth/kexts /Library/NullMoth/nvfw /Library/NullMoth/licenses /Library/NullMoth/dlss /Library/NullMoth/driver-version /Library/NullMoth/update-pending /Library/LaunchDaemons/com.nullmoth.osupdate.plist || die "cannot remove the cached driver or update switcher"
 # the firmware used to live here; an install no longer writes it, so take the leftover with us
 rm -rf /Users/Shared/nvfw 2>/dev/null || true
-# the CUDA sm_75 userland the install laid down (/Library/SkyOneCode). Only cuda-sm75 is
-# the driver's; the AI pack keeps its own uninstall, so the SkyOneCode root survives while
-# hackintosh-cuda-sm75 is still there.
-rm -rf /Library/SkyOneCode/cuda-sm75 2>/dev/null || true
-rmdir /Library/SkyOneCode 2>/dev/null || true
+# The CUDA sm_75 userland (/Library/SkyOneCode/cuda-sm75) belongs to the separate
+# Hackintosh-cuda-userland package now; the driver uninstaller leaves every
+# /Library/SkyOneCode tree to its own uninstall.sh.
 # retire home-dir installs from the original 3.4.2 release and earlier, plus the GeekAudio-cache ptxjit blob
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
   uhome=$(eval echo "~$SUDO_USER")

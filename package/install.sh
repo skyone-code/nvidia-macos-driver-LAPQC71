@@ -1017,29 +1017,9 @@ for t in rmmsgctl rmmsgctl.c; do
   cp -p "$HERE/$t" "/Library/NullMoth/$t" && chmod 0755 "/Library/NullMoth/$t" || true
 done
 
-# NVK CUDA sm_75 userland: installed under /Library/SkyOneCode (root:wheel), the fork's own
-# compute-runtime root. The original 3.4.2 location was ~/nvk-cuda/sm75, which housekeeping tools
-# like to sweep away. Location-independent (@rpath dylibs, self-locating env.sh and verify.sh).
-# Installs from the original 3.4.2 release are migrated: the old home-dir tree and the GeekAudio-cache
-# ptxjit ELF blob move to the new root, then the leftovers are retired.
-if [ "$AUDIO_ONLY" = 0 ] && [ -d "$HERE/nvk-cuda-sm75" ]; then
-  REAL_HOME=$(eval echo "~${SUDO_USER:-$USER}")
-  [ -d "$REAL_HOME" ] || REAL_HOME="$HOME"
-  mkdir -p /Library/SkyOneCode
-  rm -rf /Library/SkyOneCode/cuda-sm75
-  ditto "$HERE/nvk-cuda-sm75" /Library/SkyOneCode/cuda-sm75 || die "install the NVK CUDA sm_75 userland to /Library/SkyOneCode/cuda-sm75"
-  chown -R root:wheel /Library/SkyOneCode/cuda-sm75
-  # migrate the ptxjit nvJitLink ELF blob (3.4.2 and earlier kept it in the user cache)
-  if [ -d "$REAL_HOME/Library/Caches/GeekAudio/NVK-CUDA" ]; then
-    rm -rf /Library/SkyOneCode/NVK-CUDA
-    ditto "$REAL_HOME/Library/Caches/GeekAudio/NVK-CUDA" /Library/SkyOneCode/NVK-CUDA
-    chown -R root:wheel /Library/SkyOneCode/NVK-CUDA
-    rm -rf "$REAL_HOME/Library/Caches/GeekAudio/NVK-CUDA"
-  fi
-  # retire the original 3.4.2 home-dir install (sm75 userland and the old AI-pack location alike)
-  rm -rf "$REAL_HOME/nvk-cuda"
-  ok "NVK CUDA sm_75 userland installed to /Library/SkyOneCode/cuda-sm75 (source /Library/SkyOneCode/cuda-sm75/env.sh)"
-fi
+# CUDA sm_75 userland: no longer part of the driver package (four-package layout since
+# 2026-12-15). It ships in Hackintosh-cuda-userland-v*-sm75 and installs to
+# /Library/SkyOneCode/cuda-sm75; consumers (llama / pytorch) link to that tree.
 
 # Optional DLSS 4 / 4.5 files: downloaded from NVIDIA on this Mac and checked against pinned hashes. A failure here
 # never undoes the driver install.
