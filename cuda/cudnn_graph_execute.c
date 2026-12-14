@@ -1670,7 +1670,7 @@ static cudnnStatus_t execute_matmul(
           &alpha, gemm_a, gemm_a_type, gemm_lda,
           gemm_b, gemm_b_type, gemm_ldb, &beta,
           (void *)(uintptr_t)c_pointer, arguments->c_type, arguments->ldc,
-          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+          CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
     }
     if (blas_status != CUBLAS_STATUS_SUCCESS)
       return nvk_cudnn_from_blas_status(blas_status);

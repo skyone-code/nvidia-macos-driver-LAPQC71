@@ -56,6 +56,16 @@ cudaError_t cudaFree(void *device_pointer) {
   return cudaSuccess;
 }
 
+/* The classic library is not linked into this host build; there are no live
+ * classic handles here, so the cross-library query always reports "not a
+ * classic handle" (the adopt-classic-handle path is never exercised). */
+int nvk_cublas_context_of_handle(void *candidate, CUcontext *context_out) {
+  (void)candidate;
+  if (context_out)
+    *context_out = NULL;
+  return -1;
+}
+
 typedef struct {
   unsigned int index;
   cublasLtMatmulPreference_t shared_preference;

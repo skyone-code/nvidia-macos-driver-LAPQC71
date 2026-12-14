@@ -328,7 +328,8 @@ static int run_case(cublasHandle_t handle,
                                       alpha_arg, device_a_array, input_type, lda,
                                       device_b_array, input_type, ldb,
                                       beta_arg, device_c_array, output_type, kCld,
-                                      kBatchCount, compute_type, algorithm));
+                                      kBatchCount,
+                                      (cudaDataType)compute_type, algorithm));
     }
     CUDA_TRY(cudaMemcpyAsync(host_result, device_c, c_total_bytes,
                              cudaMemcpyDeviceToHost, compute));

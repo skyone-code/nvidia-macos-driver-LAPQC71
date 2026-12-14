@@ -2077,6 +2077,13 @@ wait_for_serial(CudaVkContext *context,
                                  : "GPU submission completion query",
                             result);
         }
+        /* vkWaitForFences suspends the driver lock: another thread may retire
+         * the head (and everything behind it) while this thread is parked in
+         * the fence wait.  Only retire when this thread still owns the head;
+         * otherwise the submission is already retired and the queue state has
+         * moved on, so re-evaluate the loop condition instead. */
+        if (context->submission_head != submission)
+            continue;
         retire_submission(context);
     }
     context->retiring_submissions = 0;
@@ -2738,15 +2745,33 @@ cuda_vk_wait_ticket_wait(CudaVkWaitTicket *ticket,
         return set_error(error, error_capacity,
                          "GPU wait ticket is null or already consumed");
     ticket->wait_started = 1;
-    /* Route through wait_for_serial so the blocking wait renews its patience
-     * while the queue is still draining (progress-based renewal); a raw
-     * wait_for_fence here would kill slow-but-healthy deep queues with the
-     * single-window VK_TIMEOUT.  wait_for_serial also retires completed work
-     * as it goes, which is what the finish step would do anyway. */
-    if (wait_for_serial(ticket->context, ticket->serial, 1, NULL, 0) != 0) {
-        ticket->wait_result = VK_TIMEOUT;
+    /* Wait on the ticket's own fence with the wait-mode snapshot taken at
+     * prepare time (the context mode may have changed since).  Renew the
+     * patience while the queue is still draining: a fence covers a whole
+     * submission batch, so a single-window VK_TIMEOUT only means "not done
+     * yet" when ANY submission retired during the window (e.g. another
+     * queue's polling thread); only a window with zero progress escalates.
+     * Deliberately NOT routed through wait_for_serial: its retire loop runs
+     * on this thread after the fence wait returns, but vkWaitForFences
+     * suspends the driver lock and another thread may have retired the whole
+     * queue in the meantime -- the finish step below is the single owner of
+     * this ticket's retirement. */
+    uint64_t last_progress = ticket->context->completed_serial;
+    for (;;) {
+        VkResult result = wait_for_fence(ticket->context,
+                                         ticket->submission->fence,
+                                         ticket->wait_mode);
+        if (result == VK_SUCCESS) {
+            break;
+        }
+        if (result == VK_TIMEOUT &&
+            ticket->context->completed_serial != last_progress) {
+            last_progress = ticket->context->completed_serial;
+            continue;
+        }
+        ticket->wait_result = result;
         return vk_error(error, error_capacity,
-                        "GPU submission completion wait", VK_TIMEOUT);
+                        "GPU submission completion wait", result);
     }
     ticket->wait_result = VK_SUCCESS;
     return 0;

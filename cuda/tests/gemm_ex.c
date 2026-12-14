@@ -217,7 +217,8 @@ static int run_case(cublasHandle_t handle,
         : cublasGemmEx(handle, transa, transb, MATRIX_M, MATRIX_N, MATRIX_K,
                        &alpha, device_a, input_type, lda, device_b, input_type, ldb,
                        &beta, device_c, output_type, ldc,
-                       CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                       (cudaDataType)CUBLAS_COMPUTE_32F,
+                       CUBLAS_GEMM_DEFAULT);
     if (gemm_status != CUBLAS_STATUS_SUCCESS) {
         fprintf(stderr, "cublas%s failed: %s (%s)\n", routine,
                 cublasGetStatusName(gemm_status), cublasGetStatusString(gemm_status));
@@ -335,7 +336,8 @@ static cublasStatus_t call_strided_batched(cublasHandle_t handle,
                                       &alpha, device_a, input_type, BATCH_LDA, stride_a,
                                       device_b, input_type, BATCH_LDB, stride_b,
                                       &beta, device_c, CUDA_R_32F, BATCH_LDC, stride_c,
-                                      batch_count, CUBLAS_COMPUTE_32F,
+                                      batch_count,
+                                      (cudaDataType)CUBLAS_COMPUTE_32F,
                                       CUBLAS_GEMM_DEFAULT);
 }
 
@@ -849,7 +851,8 @@ static int expect_config_status(cublasHandle_t handle,
                                          1, 1, 1, &alpha,
                                          NULL, a_type, 1, NULL, b_type, 1,
                                          &beta, NULL, c_type, 1,
-                                         compute_type, algorithm);
+                                         (cudaDataType)compute_type,
+                                         algorithm);
     if (actual == expected)
         return 1;
     fprintf(stderr, "unsupported-config status mismatch: expected %s, got %s\n",

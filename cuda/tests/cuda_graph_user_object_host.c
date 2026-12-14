@@ -814,6 +814,26 @@ static int test_graph_kernel_node_capture_extra_params(void)
 
 /* The fixture links the real graph/user-object implementations against these
  * host-only context and stream stubs. They never initialize a Vulkan device. */
+/* The recorded-fast-path helpers live in cuda_subset.c, which this host build
+ * does not link (it drags in the full runtime). The contract documented in
+ * cuda_graph_internal.h is "CUDA_ERROR_NOT_SUPPORTED: replay node by node",
+ * which is exactly what a host fixture with no kernel work wants. */
+CUresult nvk_cuda_graph_launch_recorded(const NvkGraphLaunchKernel *kernels,
+                                        size_t count, CUstream stream,
+                                        void **cache)
+{
+    (void)kernels;
+    (void)count;
+    (void)stream;
+    (void)cache;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+
+void nvk_cuda_graph_recording_free(void *cache)
+{
+    (void)cache;
+}
+
 CUresult cuCtxGetCurrent(CUcontext *context)
 {
     if (!context)

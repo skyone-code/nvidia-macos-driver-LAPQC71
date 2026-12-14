@@ -383,21 +383,38 @@ gemm_ex_compute_type(cudaDataType type, cublasComputeType_t *out)
 {
     if (!out)
         return false;
-    switch (type) {
+    /* Callers may pass either a cudaDataType (legacy cublasGemmEx style) or a
+     * cublasComputeType_t value (what real clients such as PyTorch hand to
+     * GemmEx/GemmStridedBatchedEx/GemmBatchedEx). The two enum families live
+     * in disjoint numeric ranges (cudaDataType < 16, compute types 64..77),
+     * so a single switch can accept both safely. */
+    /* Cast to int: the two enum families are deliberately merged below. */
+    switch ((int)type) {
     case CUDA_R_16F:
     case CUDA_C_16F:
+    case CUBLAS_COMPUTE_16F:
+    case CUBLAS_COMPUTE_16F_PEDANTIC:
         *out = CUBLAS_COMPUTE_16F;
         return true;
     case CUDA_R_16BF:
     case CUDA_R_32F:
     case CUDA_C_32F:
+    case CUBLAS_COMPUTE_32F:
+    case CUBLAS_COMPUTE_32F_PEDANTIC:
+    case CUBLAS_COMPUTE_32F_FAST_16F:
+    case CUBLAS_COMPUTE_32F_FAST_16BF:
+    case CUBLAS_COMPUTE_32F_FAST_TF32:
         *out = CUBLAS_COMPUTE_32F;
         return true;
     case CUDA_R_64F:
     case CUDA_C_64F:
+    case CUBLAS_COMPUTE_64F:
+    case CUBLAS_COMPUTE_64F_PEDANTIC:
         *out = CUBLAS_COMPUTE_64F;
         return true;
     case CUDA_R_8I:
+    case CUBLAS_COMPUTE_32I:
+    case CUBLAS_COMPUTE_32I_PEDANTIC:
         *out = CUBLAS_COMPUTE_32I;
         return true;
     default:
