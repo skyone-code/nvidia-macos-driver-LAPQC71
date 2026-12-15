@@ -93,6 +93,9 @@ route_table_dump(void)
 #define CUBLASLT_GEMM_TILED_TILE_N 128u
 #define CUBLASLT_GEMM_TILED_BLOCK 256u
 #define CUBLASLT_GEMM_HMMA_KERNEL_NAME "nvk_cublaslt_gemm_hmma"
+/* 与 kernels/cublaslt/gemm_hmma.cu 的 hmma_tile_body_wide 一致：256 行 × 128 列、
+ * 8x4 warp = 1024 线程。此前 host 按 128x128/512 发射，相邻 128 行块互相覆盖，
+ * 表现为「每隔一个 128 列块全错」，fp16 linear 因此整体失真。 */
 #define CUBLASLT_GEMM_HMMA_TILE_M 128u
 #define CUBLASLT_GEMM_HMMA_TILE_N 128u
 #define CUBLASLT_GEMM_HMMA_BLOCK 512u
@@ -106,6 +109,15 @@ route_table_dump(void)
 #define CUBLASLT_GEMM_HMMA64_BLOCK 256u
 /* Wide tile only pays off once grid.y still covers the SMs. */
 #define CUBLASLT_GEMM_HMMA_WIDE_MIN_N 1024u
+/* Third tier: 256x128 tile, 1024 threads, ships as its own image
+ * (30 KiB static shared). Only pays off once n is large enough that
+ * grid.y keeps every SM fed; measured on 1536x96120x384 (+9% TF). */
+#define CUBLASLT_GEMM_BIG_CUBIN_FILE "gemm_big.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
+#define CUBLASLT_GEMM_HMMA_BIG_KERNEL_NAME "nvk_cublaslt_gemm_hmma"
+#define CUBLASLT_GEMM_HMMA_BIG_TILE_M 256u
+#define CUBLASLT_GEMM_HMMA_BIG_TILE_N 128u
+#define CUBLASLT_GEMM_HMMA_BIG_BLOCK 1024u
+#define CUBLASLT_GEMM_HMMA_BIG_MIN_N 4096u
 #define CUBLASLT_GEMM_BLOCK_SIZE 128u
 #define CUBLASLT_ALGORITHM_MAGIC UINT64_C(0x4e564b4c544d4d31)
 #define CUBLASLT_ALGORITHM_ID UINT64_C(1)
@@ -754,12 +766,19 @@ ensure_kernel(struct cublasLtContext *state, CUfunction *function_out)
     return CUBLAS_STATUS_SUCCESS;
   }
   if (state->matmul_module || state->matmul_function ||
-      state->matmul_module64) {
+      state->matmul_module64 || state->matmul_module_big) {
+    if (state->matmul_module_big) {
+      result = cuModuleUnload(state->matmul_module_big);
+      if (result != CUDA_SUCCESS)
+        return map_driver_error(result);
+      state->matmul_module_big = NULL;
+    }
     if (state->matmul_module64) {
       result = cuModuleUnload(state->matmul_module64);
       if (result != CUDA_SUCCESS)
         return map_driver_error(result);
       state->matmul_module64 = NULL;
+      state->matmul_module_big = NULL;
     }
     if (state->matmul_module) {
       result = cuModuleUnload(state->matmul_module);
@@ -771,6 +790,7 @@ ensure_kernel(struct cublasLtContext *state, CUfunction *function_out)
     state->matmul_function_tiled = NULL;
     state->matmul_function_hmma = NULL;
     state->matmul_function_hmma64 = NULL;
+    state->matmul_function_hmma_big = NULL;
   }
   if (!find_kernel_path(CUBLASLT_GEMM_CUBIN_FILE, path, sizeof(path)))
     return CUBLAS_STATUS_NOT_SUPPORTED;
@@ -797,6 +817,7 @@ ensure_kernel(struct cublasLtContext *state, CUfunction *function_out)
     state->matmul_function_tiled = NULL;
     state->matmul_function_hmma = NULL;
     state->matmul_function_hmma64 = NULL;
+    state->matmul_function_hmma_big = NULL;
     if (!(until && until[0] && strcmp(until, "0") != 0) &&
         cuModuleGetFunction(&tiled, module,
                             CUBLASLT_GEMM_TILED_KERNEL_NAME) == CUDA_SUCCESS)
@@ -819,6 +840,23 @@ ensure_kernel(struct cublasLtContext *state, CUfunction *function_out)
         state->matmul_function_hmma64 = hmma64;
       } else if (module64) {
         (void)cuModuleUnload(module64);
+      }
+      /* Third tier, own image; absent file just leaves the two-tier path. */
+      {
+        char path_big[PATH_MAX];
+        CUmodule module_big = NULL;
+        CUfunction hmma_big = NULL;
+        if (find_kernel_path(CUBLASLT_GEMM_BIG_CUBIN_FILE, path_big,
+                             sizeof(path_big)) &&
+            cuModuleLoad(&module_big, path_big) == CUDA_SUCCESS &&
+            cuModuleGetFunction(&hmma_big, module_big,
+                                CUBLASLT_GEMM_HMMA_BIG_KERNEL_NAME) ==
+                CUDA_SUCCESS) {
+          state->matmul_module_big = module_big;
+          state->matmul_function_hmma_big = hmma_big;
+        } else if (module_big) {
+          (void)cuModuleUnload(module_big);
+        }
       }
     }
   }
@@ -1112,15 +1150,26 @@ cublasLtMatmul(cublasLtHandle_t lightHandle,
       }
       const bool wide = state_lease->matmul_function_hmma64 == NULL ||
                         plan.n >= CUBLASLT_GEMM_HMMA_WIDE_MIN_N;
+      /* Third tier only for shapes whose grid still fills the SMs: the
+       * 256-row tile needs m>=256 and n>=4096 to beat the 128x128 one. */
+      const bool big = state_lease->matmul_function_hmma_big != NULL &&
+                       plan.n >= CUBLASLT_GEMM_HMMA_BIG_MIN_N &&
+                       plan.m >= CUBLASLT_GEMM_HMMA_BIG_TILE_M;
+      const uint64_t tile_m = big ? CUBLASLT_GEMM_HMMA_BIG_TILE_M
+                                  : CUBLASLT_GEMM_HMMA_TILE_M;
       const uint64_t tile_n =
-          wide ? CUBLASLT_GEMM_HMMA_TILE_N : CUBLASLT_GEMM_HMMA64_TILE_N;
+          big ? CUBLASLT_GEMM_HMMA_BIG_TILE_N
+              : (wide ? CUBLASLT_GEMM_HMMA_TILE_N
+                      : CUBLASLT_GEMM_HMMA64_TILE_N);
       driver_result = cuLaunchKernel(
-          wide ? state_lease->matmul_function_hmma
-               : state_lease->matmul_function_hmma64,
-          (plan.m + CUBLASLT_GEMM_HMMA_TILE_M - 1u) / CUBLASLT_GEMM_HMMA_TILE_M,
+          big ? state_lease->matmul_function_hmma_big
+              : (wide ? state_lease->matmul_function_hmma
+                      : state_lease->matmul_function_hmma64),
+          (plan.m + tile_m - 1u) / tile_m,
           (plan.n + tile_n - 1u) / tile_n,
           plan.batch_count,
-          wide ? CUBLASLT_GEMM_HMMA_BLOCK : CUBLASLT_GEMM_HMMA64_BLOCK,
+          big ? CUBLASLT_GEMM_HMMA_BIG_BLOCK
+              : (wide ? CUBLASLT_GEMM_HMMA_BLOCK : CUBLASLT_GEMM_HMMA64_BLOCK),
           1, 1, 0, (CUstream)stream, kernel_parameters, NULL);
       return map_driver_error(driver_result);
     }

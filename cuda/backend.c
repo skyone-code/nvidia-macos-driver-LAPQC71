@@ -41,8 +41,47 @@ cuda_vk_wait_ns(void)
     }
     return cached;
 }
+/* 临时诊断：每 100 次提交打印一次队列积压，用于区分"提交没发出去"和"GPU 真停"。
+ * NVK_CUDA_LEAK_TRACE=1 打开，默认关。 */
+static int
+leak_trace_on(void)
+{
+    static int value = -1;
+    if (value < 0) {
+        const char *text = getenv("NVK_CUDA_LEAK_TRACE");
+        value = text && text[0] && strcmp(text, "0") != 0;
+    }
+    return value;
+}
+
+static void
+leak_trace_dump(uint64_t serial, uint64_t completed, size_t pending,
+                uint64_t inflight)
+{
+    if (!leak_trace_on())
+        return;
+    fprintf(stderr, "[leak] sub=%llu completed=%llu pending=%zu inflight=%llu\n",
+            (unsigned long long)serial, (unsigned long long)completed, pending,
+            (unsigned long long)inflight);
+}
+
 #define CUDA_VK_MAX_KERNEL_PARAMETERS 256u
-#define CUDA_VK_MAX_PENDING_SUBMISSIONS 1024u
+#define CUDA_VK_MAX_PENDING_SUBMISSIONS_DEFAULT 1024u
+/* NVK_CUDA_MAX_PENDING overrides the in-flight submission cap, so the
+ * queue-depth hypothesis can be probed without a rebuild. */
+static size_t
+max_pending_submissions(void)
+{
+    static size_t value = 0;
+    if (!value) {
+        const char *spec = getenv("NVK_CUDA_MAX_PENDING");
+        value = spec && *spec ? (size_t)strtoul(spec, NULL, 10) : 0;
+        if (!value)
+            value = CUDA_VK_MAX_PENDING_SUBMISSIONS_DEFAULT;
+    }
+    return value;
+}
+#define CUDA_VK_MAX_PENDING_SUBMISSIONS max_pending_submissions()
 
 struct CudaVkFunctions {
     PFN_vkDestroyInstance DestroyInstance;
@@ -913,6 +952,9 @@ flush_pending_submissions(CudaVkContext *context, char *error, size_t error_capa
             .pCommandBuffers = context->pending_command_buffers,
         };
         result = context->vk.QueueSubmit(context->queue, 1, &submit, shared->fence);
+        leak_trace_dump(0, context->completed_serial,
+                        context->pending_submission_count,
+                        context->submitted_serial - context->completed_serial);
         if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
             context->vk.DestroyFence(context->device, shared->fence, NULL);
     }
@@ -1101,6 +1143,9 @@ append_submission(CudaVkContext *context,
     context->pending_submission_count++;
     if (function)
         function->live_submissions++;
+    leak_trace_dump(submission->serial, context->completed_serial,
+                    context->pending_submission_count,
+                    context->submitted_serial - context->completed_serial);
 }
 
 static void *
@@ -1284,6 +1329,9 @@ cuda_vk_launch_host(CudaVkContext *context, void (*function)(void *), void *data
         goto cleanup;
     }
     result = context->vk.QueueSubmit(context->queue, 2, submits, submission->fence);
+    leak_trace_dump(submission->serial, context->completed_serial,
+                    context->pending_submission_count,
+                    context->submitted_serial - context->completed_serial);
     if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
         goto cleanup;
 

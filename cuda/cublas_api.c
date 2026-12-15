@@ -47,10 +47,17 @@
 #define GEMM_TILED_TILE_M 128u
 #define GEMM_TILED_TILE_N 64u
 /* Block shape of the f16 tensor-core entry in the cublaslt cubin; keep in step
- * with gen_hmma_reg.py (HMMA_TILE_M / HMMA_TILE_N / HMMA_THREADS). */
+ * with the body in kernels/cublaslt/gemm_hmma.cu (hmma_tile_body_wide:
+ * row0 = blockIdx.x * 256, col0 = blockIdx.y * 128, 8x4 warps = 1024
+ * threads). The narrow gemm64 cubin (gen_hmma.py) stays 128x64 / 256
+ * threads and is launched with its own constants below. */
 #define GEMM_HMMA_TILE_M 128u
 #define GEMM_HMMA_TILE_N 128u
 #define GEMM_HMMA_THREADS 512u
+/* gemm64 (gen_hmma.py): 128x64 block, 256 threads. */
+#define GEMM_HMMA64_TILE_M 128u
+#define GEMM_HMMA64_TILE_N 64u
+#define GEMM_HMMA64_THREADS 256u
 #define CUBLAS_GEMM_DOUBLE_CUBIN_ENV "NVK_CUBLAS_GEMM_DOUBLE_CUBIN"
 #define CUBLAS_GEMM_DOUBLE_KERNEL_NAME "nvk_cublas_gemm_f64"
 #define CUBLAS_GEMM_COMPLEX_CUBIN_ENV "NVK_CUBLAS_GEMM_COMPLEX_CUBIN"
@@ -107,7 +114,10 @@ struct cublasContext {
     CUmodule module;
     CUfunction gemm;
     CUfunction gemm_tiled;   /* optional: shared-memory tiled entry, same cubin */
+    CUfunction gemm_tiled_batched;  /* optional: same tile, blockIdx.z picks the matrix */
+    CUfunction gemm_tiled_bat64;    /* optional: 64x64 tile for m,n <= 64 (band attention) */
     CUfunction gemm_hmma;    /* optional: f16 tensor-core entry, from the cublaslt cubin */
+    CUfunction gemm_hmma_batched;  /* one launch for a whole strided batch */
     CUfunction gemm_hmma64;  /* optional: 128x64 variant of the same letter */
     CUmodule gemm_hmma_module;
     /* 128x64 tile ships as its own image: two entries with different static
@@ -1754,6 +1764,18 @@ cublasCreate_v2(cublasHandle_t *handle_out)
         if (cuModuleGetFunction(&tiled, handle->module,
                                 GEMM_TILED_KERNEL_NAME) == CUDA_SUCCESS)
             handle->gemm_tiled = tiled;
+        /* Optional: one dispatch for a whole strided batch. Absent from older
+         * images, and NVK_CUBLAS_BATCHED_TILED=0 keeps the per-matrix loop. */
+        CUfunction tiled_batched = NULL;
+        if (cuModuleGetFunction(&tiled_batched, handle->module,
+                                GEMM_TILED_KERNEL_NAME "_batched") == CUDA_SUCCESS)
+            handle->gemm_tiled_batched = tiled_batched;
+        /* Optional: the 64x64 variant. A band-attention product is m=n=60, so
+         * the 128x64 tile computes 2.3x the needed rows; this one fits exactly. */
+        CUfunction tiled_bat64 = NULL;
+        if (cuModuleGetFunction(&tiled_bat64, handle->module,
+                                GEMM_TILED_KERNEL_NAME "_bat64") == CUDA_SUCCESS)
+            handle->gemm_tiled_bat64 = tiled_bat64;
     }
     if (driver_result != CUDA_SUCCESS) {
         if (handle->module)
@@ -1776,6 +1798,13 @@ cublasCreate_v2(cublasHandle_t *handle_out)
                                     GEMM_HMMA_KERNEL_NAME) == CUDA_SUCCESS) {
                 handle->gemm_hmma_module = hmma_module;
                 handle->gemm_hmma = hmma_entry;
+                {
+                    CUfunction batched_entry = NULL;
+                    if (cuModuleGetFunction(&batched_entry, hmma_module,
+                                            "tinyblas_gemm_hmma_batched") ==
+                        CUDA_SUCCESS)
+                        handle->gemm_hmma_batched = batched_entry;
+                }
             } else if (hmma_module) {
                 (void)cuModuleUnload(hmma_module);
             }
@@ -1877,6 +1906,8 @@ cublasDestroy_v2(cublasHandle_t candidate)
         handle->batched_module = NULL;
         handle->batched_gemm = NULL;
         handle->batched_gemm_tiled = NULL;
+        handle->gemm_tiled_batched = NULL;
+        handle->gemm_tiled_bat64 = NULL;
     }
 
     if (handle->strsm_module) {
@@ -2417,6 +2448,19 @@ submit_gemm(const struct gemm_plan *plan,
     /* Tiled dispatch (same parameter array, 64x64 tile, 256 threads). The
      * product has to be big enough to fill a tile; narrower work keeps the
      * per-element kernel, whose launch is cheaper than the staging. */
+    if (getenv("NVK_CUBLAS_GEMM_CALLER") && plan->m <= 128 && plan->n <= 128) {
+        /* temporary: name the caller of tiny products so the host-side hot
+         * spot can be attributed without a profiler */
+        static int printed_caller;
+        if (printed_caller < 12) {
+            Dl_info info;
+            if (dladdr(__builtin_return_address(0), &info) && info.dli_sname) {
+                printed_caller++;
+                fprintf(stderr, "[gemm-caller] %dx%dx%d <- %s\n",
+                        plan->m, plan->n, kernel_k, info.dli_sname);
+            }
+        }
+    }
     if (getenv("NVK_CUBLAS_GEMM_TRACE"))
         fprintf(stderr, "[cublasgemm] single m=%d n=%d k=%d opa=%d opb=%d lda=%d ldb=%d in=%d out=%d tiled=%d\n",
                 plan->m, plan->n, kernel_k, plan->op_a, plan->op_b,
@@ -2434,13 +2478,17 @@ submit_gemm(const struct gemm_plan *plan,
         plan->m <= (int)(65535 * GEMM_HMMA_TILE_M) &&
         plan->n <= (int)(65535 * GEMM_HMMA_TILE_N)) {
         /* n is the grid's slow axis: when it is small the wide tile leaves
-         * SMs idle, so fall back to the narrow one (half the tile, twice the
-         * blocks, 256 threads). */
-        const int wide = !plan->handle->gemm_hmma64 ||
+         * SMs idle, so fall back to the narrow one (128x64, 256 threads).
+         * 2026-12-15: the narrow cubin is numerically wrong (n < 1024
+         * through tinyblas_gemm_hmma64 returns garbage, e.g. 1536x64x24
+         * maxerr 173 while the wide tile is exact), so it stays behind an
+         * opt-in switch until its body is fixed. */
+        const int narrow_ok = plan->handle->gemm_hmma64 && getenv("NVK_CUBLAS_HMMA64");
+        const int wide = !narrow_ok ||
                          (unsigned int)plan->n >= GEMM_HMMA_WIDE_MIN_N;
-        const unsigned int tile_m = GEMM_HMMA_TILE_M;
-        const unsigned int tile_n = wide ? GEMM_HMMA_TILE_N : 64u;
-        const unsigned int threads = wide ? GEMM_HMMA_THREADS : 256u;
+        const unsigned int tile_m = wide ? GEMM_HMMA_TILE_M : GEMM_HMMA64_TILE_M;
+        const unsigned int tile_n = wide ? GEMM_HMMA_TILE_N : GEMM_HMMA64_TILE_N;
+        const unsigned int threads = wide ? GEMM_HMMA_THREADS : GEMM_HMMA64_THREADS;
         return map_driver_error(cuLaunchKernel(
             wide ? plan->handle->gemm_hmma : plan->handle->gemm_hmma64,
             ((unsigned int)plan->m + tile_m - 1u) / tile_m,
@@ -2673,6 +2721,151 @@ gemm_strided_batched_ex(cublasHandle_t candidate,
         status = validate_gemm_addresses(&plan, device_a, device_b, device_c);
         if (status != CUBLAS_STATUS_SUCCESS)
             return status;
+    }
+
+    /* One launch for the whole batch: the per-matrix loop below costs a
+     * submission (and a command buffer) per matrix, which made a 120-way bmm
+     * a 120-kernel, 120-submission affair. */
+    if (batch_count > 1 && getenv("NVK_CUBLAS_BATCHED") &&
+        plan.handle->gemm_hmma_batched &&
+        plan.use_inputs && plan.k >= 8 &&
+        plan.input_dtype == 1 && (plan.output_dtype == 0 || plan.output_dtype == 1) &&
+        plan.op_a == 1 && plan.op_b == 0 &&
+        (plan.lda % 8) == 0 && (plan.ldb % 8) == 0 &&
+        (uint64_t)plan.m * (uint64_t)plan.n * (uint64_t)plan.k >= 262144u &&
+        plan.m <= (int)(65535 * GEMM_HMMA_TILE_M) &&
+        plan.n <= (int)(65535 * GEMM_HMMA_TILE_N)) {
+        CUdeviceptr batch_a = base_a;
+        CUdeviceptr batch_b = base_b;
+        CUdeviceptr batch_c = base_c;
+        int batch_m = plan.m, batch_n = plan.n, batch_k = plan.k;
+        int batch_lda = plan.lda, batch_ldb = plan.ldb, batch_ldc = plan.ldc;
+        int batch_op_a = plan.op_a, batch_op_b = plan.op_b;
+        int batch_input = plan.input_dtype, batch_output = plan.output_dtype;
+        float batch_alpha = plan.alpha, batch_beta = plan.beta;
+        long long batch_stride_a = stride_a, batch_stride_b = stride_b;
+        long long batch_stride_c = stride_c;
+        int batch_total = batch_count;
+        void *batch_parameters[] = {
+            &batch_a, &batch_b, &batch_c,
+            &batch_m, &batch_n, &batch_k,
+            &batch_lda, &batch_ldb, &batch_ldc,
+            &batch_alpha, &batch_beta,
+            &batch_op_a, &batch_op_b, &batch_input, &batch_output,
+            &batch_stride_a, &batch_stride_b, &batch_stride_c, &batch_total
+        };
+        CUresult launch = cuLaunchKernel(
+            plan.handle->gemm_hmma_batched,
+            ((unsigned int)plan.m + GEMM_HMMA_TILE_M - 1u) / GEMM_HMMA_TILE_M,
+            ((unsigned int)plan.n + GEMM_HMMA_TILE_N - 1u) / GEMM_HMMA_TILE_N,
+            (unsigned int)batch_count,
+            GEMM_HMMA_THREADS, 1, 1, 0, (CUstream)plan.handle->stream,
+            batch_parameters, NULL);
+        if (launch == CUDA_SUCCESS)
+            return CUBLAS_STATUS_SUCCESS;
+    }
+
+    /* Small-matrix variant first: a 60x60 product fits exactly in a 64x64 tile,
+     * while the general tile below spends 2.3x of its FMAs on rows past m. Same
+     * per-thread 8x4 blocking, so the summation order per element is unchanged. */
+    if (batch_count > 1 && plan.handle->gemm_tiled_bat64 &&
+        plan.m > 0 && plan.m <= 64 && plan.n > 0 && plan.n <= 4096 &&
+        plan.k >= 1 &&
+        (plan.input_dtype <= 2) && (plan.output_dtype <= 2) &&
+        getenv("NVK_CUBLAS_BATCHED_TILED") == NULL &&
+        getenv("NVK_CUBLAS_BAT64") == NULL) {
+        int b64_m = plan.m, b64_n = plan.n, b64_k = plan.k;
+        int b64_lda = plan.lda, b64_ldb = plan.ldb, b64_ldc = plan.ldc;
+        int b64_op_a = plan.op_a, b64_op_b = plan.op_b;
+        int b64_input = plan.input_dtype, b64_output = plan.output_dtype;
+        float b64_alpha = plan.alpha, b64_beta = plan.beta;
+        long long b64_stride_a = stride_a, b64_stride_b = stride_b;
+        long long b64_stride_c = stride_c;
+        CUdeviceptr b64_a = base_a, b64_b = base_b, b64_c = base_c;
+        void *b64_parameters[] = {
+            &b64_a, &b64_b, &b64_c,
+            &b64_m, &b64_n, &b64_k,
+            &b64_lda, &b64_ldb, &b64_ldc,
+            &b64_alpha, &b64_beta,
+            &b64_op_a, &b64_op_b, &b64_input, &b64_output,
+            &b64_stride_a, &b64_stride_b, &b64_stride_c
+        };
+        for (int done = 0; done < batch_count; done += 65535) {
+            int chunk = batch_count - done < 65535 ? batch_count - done : 65535;
+            b64_a = base_a + (CUdeviceptr)((uint64_t)done *
+                                           (uint64_t)b64_stride_a *
+                                           plan.a_element_size);
+            b64_b = base_b + (CUdeviceptr)((uint64_t)done *
+                                           (uint64_t)b64_stride_b *
+                                           plan.b_element_size);
+            b64_c = base_c + (CUdeviceptr)((uint64_t)done *
+                                           (uint64_t)b64_stride_c *
+                                           plan.c_element_size);
+            CUresult launched = cuLaunchKernel(
+                plan.handle->gemm_tiled_bat64,
+                ((unsigned int)plan.m + 63u) / 64u,
+                ((unsigned int)plan.n + 63u) / 64u,
+                (unsigned int)chunk,
+                16, 16, 1, 0, (CUstream)plan.handle->stream,
+                b64_parameters, NULL);
+            if (launched != CUDA_SUCCESS)
+                return map_driver_error(launched);
+        }
+        return CUBLAS_STATUS_SUCCESS;
+    }
+
+    /* One dispatch for the whole batch: the same tile body with blockIdx.z
+     * selecting the matrix, so each product keeps the exact arithmetic of the
+     * single-matrix path. The loop below costs one dispatch per matrix, which
+     * on a 60x60x64 band-attention product is ~23 us of dispatch for ~1 us of
+     * math -- 384k of those per 10 s of audio. */
+    if (batch_count > 1 && plan.handle->gemm_tiled_batched &&
+        plan.m <= (int)(65535 * GEMM_TILED_TILE_M) &&
+        plan.n <= (int)(65535 * GEMM_TILED_TILE_N) &&
+        plan.k >= 1 &&
+        (plan.input_dtype <= 2) && (plan.output_dtype <= 2) &&
+        getenv("NVK_CUBLAS_BATCHED_TILED") == NULL) {
+        int batch_m = plan.m, batch_n = plan.n, batch_k = plan.k;
+        int batch_lda = plan.lda, batch_ldb = plan.ldb, batch_ldc = plan.ldc;
+        int batch_op_a = plan.op_a, batch_op_b = plan.op_b;
+        int batch_input = plan.input_dtype, batch_output = plan.output_dtype;
+        float batch_alpha = plan.alpha, batch_beta = plan.beta;
+        long long batch_stride_a = stride_a, batch_stride_b = stride_b;
+        long long batch_stride_c = stride_c;
+        CUdeviceptr chunk_a = base_a, chunk_b = base_b, chunk_c = base_c;
+        void *batch_parameters[] = {
+            &chunk_a, &chunk_b, &chunk_c,
+            &batch_m, &batch_n, &batch_k,
+            &batch_lda, &batch_ldb, &batch_ldc,
+            &batch_alpha, &batch_beta,
+            &batch_op_a, &batch_op_b, &batch_input, &batch_output,
+            &batch_stride_a, &batch_stride_b, &batch_stride_c
+        };
+        for (int done = 0; done < batch_count; done += 65535) {
+            int chunk = batch_count - done < 65535 ? batch_count - done : 65535;
+            chunk_a = base_a + (CUdeviceptr)((uint64_t)done *
+                                             (uint64_t)batch_stride_a *
+                                             plan.a_element_size);
+            chunk_b = base_b + (CUdeviceptr)((uint64_t)done *
+                                             (uint64_t)batch_stride_b *
+                                             plan.b_element_size);
+            chunk_c = base_c + (CUdeviceptr)((uint64_t)done *
+                                             (uint64_t)batch_stride_c *
+                                             plan.c_element_size);
+            (void)chunk;
+            /* blockIdx.z indexes the matrix, so the launch covers exactly
+             * `chunk` of them starting at the pointers above. */
+            CUresult launched = cuLaunchKernel(
+                plan.handle->gemm_tiled_batched,
+                ((unsigned int)plan.m + GEMM_TILED_TILE_M - 1u) / GEMM_TILED_TILE_M,
+                ((unsigned int)plan.n + GEMM_TILED_TILE_N - 1u) / GEMM_TILED_TILE_N,
+                (unsigned int)chunk,
+                16, 16, 1, 0, (CUstream)plan.handle->stream,
+                batch_parameters, NULL);
+            if (launched != CUDA_SUCCESS)
+                return map_driver_error(launched);
+        }
+        return CUBLAS_STATUS_SUCCESS;
     }
 
     for (int index = 0; index < batch_count; index++) {

@@ -46,6 +46,10 @@ struct cublasLtContext {
   /* 128x64 variant of the same entry, used when n is too small for the wide
    * tile to fill the grid. Same cubin, different launch shape. */
   CUfunction matmul_function_hmma64;
+  /* 256x128 / 1024-thread image from gemm_big.cubin; third tier, only for
+   * the n>=4096 shapes where grid.y still covers all SMs. */
+  CUmodule matmul_module_big;
+  CUfunction matmul_function_hmma_big;
   pthread_mutex_t kernel_mutex;
   size_t active_calls;
   bool destroying;

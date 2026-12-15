@@ -1119,8 +1119,8 @@ $(OUT)/cublas_gemv_strided_batched_gpu: $(BLAS_KERNEL) $(BLAS_VECTORS_KERNEL) $(
 $(BLAS): kernels/cublas/trsm_typed_abi.h kernels/cublas/trsm_typed.sm_$(KERNEL_SM).cubin
 
 # macuda gemm：从 tinyblas 源码按构建 SM 现编（上游只发过 sm_86 二进制）。
-NVK_MACUDA_FP16_INCLUDE ?= $(abspath $(HOME)/nvidia-macos/driver-repo/tools-sm75/shim)
-NVK_MACUDA_CRT_INCLUDE ?= $(abspath $(HOME)/nvidia-macos/cuda-userland/deps/nvidia/cuda_nvcc/include)
+NVK_MACUDA_FP16_INCLUDE ?= $(abspath $(CURDIR)/../tools-sm75/shim)
+NVK_MACUDA_CRT_INCLUDE ?= $(abspath $(CURDIR)/../../03-llama包/cuda-userland/deps/nvidia/cuda_nvcc/include)
 kernels/macuda/gemm.sm_$(KERNEL_SM).cubin kernels/macuda/gemm.sm_$(KERNEL_SM).ptx: \
         kernels/macuda/tinyblas_gemm_f32.cu kernels/rebuild-cubin.sh | tools-sm75-shim-stamp
 	PTXJIT="$(abspath $(OUT)/ptxjit)" NVJITLINK="$(NVK_CUDA_NVJITLINK)" SM=$(KERNEL_SM) \

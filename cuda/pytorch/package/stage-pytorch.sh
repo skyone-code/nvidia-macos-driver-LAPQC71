@@ -105,7 +105,11 @@ if find "$stage" -name 'libcuda_nvk.dylib' -o -name '*.sm_75.cubin' -o -name 'pt
 fi
 
 step "VERSION provenance"
-drv_commit=$(git -C "$repo_root/../driver-repo" rev-parse --short HEAD 2>/dev/null || echo unknown)
+driver_repo=""
+for cand in "$repo_root/../driver-repo" "$HOME/nvidia-macos/02-CUDA用户态包/driver-repo"; do
+  [ -d "$cand/.git" ] && { driver_repo=$cand; break; }
+done
+drv_commit=$(git -C "$driver_repo" rev-parse --short HEAD 2>/dev/null || echo unknown)
 targets_libcuda_sha=$(shasum -a 256 "$targets/libcuda_nvk.dylib" 2>/dev/null | cut -d' ' -f1 || true)
 cat > "$stage/VERSION" <<EOF
 version: $version

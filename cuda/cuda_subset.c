@@ -6950,6 +6950,30 @@ static CUresult cu_launch_kernel_impl(
                 live_function->resource_status[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] == CUDA_SUCCESS
                     ? live_function->resource_values[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] : -1,
                 shared_memory_bytes);
+    /* NVK_CUDA_TRACE_ARGS: dump the first eight packed arguments (as 64-bit
+     * words) of attention kernels, so per-instance tensor addresses can be
+     * compared across launches of the same shape. */
+    static int trace_args = -1;
+    if (trace_args < 0)
+        trace_args = getenv("NVK_CUDA_TRACE_ARGS") != NULL;
+    if (trace_args && strstr(live_function->name, "fmha") != NULL) {
+        fprintf(stderr, "nvk-cuda args: %.40s nargs=%u", live_function->name,
+                (unsigned)live_function->parameter_count);
+        for (uint32_t a = 0; a < live_function->parameter_count; ++a) {
+            const size_t bytes = live_function->parameters[a].size;
+            const uint8_t *raw = kernel_parameters[a];
+            if (!raw)
+                continue;
+            for (size_t off = 0; off < bytes; off += 8) {
+                uint64_t word = 0;
+                const size_t take = bytes - off < 8 ? bytes - off : 8;
+                memcpy(&word, raw + off, take);
+                fprintf(stderr, " %u:%zu=0x%llx", a, off,
+                        (unsigned long long)word);
+            }
+        }
+        fprintf(stderr, "\n");
+    }
     if (live_function->resource_status[CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK] == CUDA_SUCCESS &&
         (uint64_t)block_x * block_y * block_z >
             (uint64_t)live_function->resource_values[CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK]) {
