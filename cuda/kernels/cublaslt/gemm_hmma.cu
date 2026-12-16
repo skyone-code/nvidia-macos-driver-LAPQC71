@@ -155,8 +155,8 @@ hmma_tile_body_wide(const nvk_cublaslt_gemm_params &params)
                     0u + unit_k, params.k, aq00);
         hmma_gather(b, params.n, col0 + b_row0, params.b_col_stride,
                     0u + unit_k, params.k, bq00);
-        hmma_scatter(&a_stage[a_row0 * HMMA_PITCH + unit_k], aq00);
-        hmma_scatter(&b_stage[b_row0 * HMMA_PITCH + unit_k], bq00);
+        hmma_scatter(&a_stage[(a_row0) * HMMA_PITCH + unit_k], aq00);
+        hmma_scatter(&b_stage[(b_row0) * HMMA_PITCH + unit_k], bq00);
         hmma_block_sync();
 
         const uint32_t a_base = a_shared;
@@ -253,8 +253,8 @@ hmma_tile_body_wide(const nvk_cublaslt_gemm_params &params)
                      a1x0_1, a1x1_1, b3x0_1);
             hmma_block_sync();
             if (more) {
-                hmma_scatter(&a_stage[a_row0 * HMMA_PITCH + unit_k], aq00);
-                hmma_scatter(&b_stage[b_row0 * HMMA_PITCH + unit_k], bq00);
+                hmma_scatter(&a_stage[(a_row0) * HMMA_PITCH + unit_k], aq00);
+                hmma_scatter(&b_stage[(b_row0) * HMMA_PITCH + unit_k], bq00);
                 hmma_block_sync();
             }
         }

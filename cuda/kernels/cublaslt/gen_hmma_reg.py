@@ -197,13 +197,13 @@ def emit_body(tag, tile_m, tile_n, threads, occ):
         oa = (off_a + " + ") if off_a else ""
         ob = (off_b + " + ") if off_b else ""
         for u in range(a_units):
-            a(pad + f"hmma_scatter(&a_stage[{oa}{rows('a_row0', u)} * HMMA_PITCH"
+            a(pad + f"hmma_scatter(&a_stage[({oa}{rows('a_row0', u)}) * HMMA_PITCH"
                     f" + unit_k], {'zero_q' if SC0 else f'aq{bank}{u}'});")
         bpad = pad + "    " if b_pred else pad
         if b_pred:
             a(pad + f"if (tid < {b_lanes}u) {{")
         for u in range(b_units):
-            a(bpad + f"hmma_scatter(&b_stage[{ob}{rows('b_row0', u)} * HMMA_PITCH"
+            a(bpad + f"hmma_scatter(&b_stage[({ob}{rows('b_row0', u)}) * HMMA_PITCH"
                     f" + unit_k], {'zero_q' if SC0 else f'bq{bank}{u}'});")
         if b_pred:
             a(pad + "}")
