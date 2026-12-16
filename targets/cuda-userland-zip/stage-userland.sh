@@ -68,6 +68,10 @@ echo "staged $cubin_count sm_75 cubins"
 
 step "VERSION provenance"
 drv_commit=$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown)
+# Mark a staged round that carries not-yet-committed source/library changes.
+if ! git -C "$repo" diff --quiet -- cuda targets/sm_75 2>/dev/null; then
+  drv_commit="$drv_commit-dirty"
+fi
 cat > "$stage/VERSION" <<EOF
 version: $version
 component: CUDA userland (NVK-CUDA sm_75)

@@ -4694,7 +4694,12 @@ static cudnnStatus_t finalize_engine_heuristics(
     if (status != CUDNN_STATUS_SUCCESS || count != 1)
         return CUDNN_STATUS_BAD_PARAM;
     cudnnBackendHeurMode_t mode = *(const cudnnBackendHeurMode_t *)values;
-    if (mode != CUDNN_HEUR_MODE_A && mode != CUDNN_HEUR_MODE_INSTANT)
+    /* The plan builder is mode-agnostic (it returns the single plan the
+     * shim has for a graph).  Accept every cuDNN 9 heuristics mode so
+     * torch.backends.cudnn.benchmark / TORCH_CUDNN_USE_HEURISTIC_MODE_B
+     * and CUDNN_HEUR_MODE_FALLBACK don't fail descriptor validation. */
+    if (mode != CUDNN_HEUR_MODE_A && mode != CUDNN_HEUR_MODE_INSTANT &&
+        mode != CUDNN_HEUR_MODE_B && mode != CUDNN_HEUR_MODE_FALLBACK)
         return CUDNN_STATUS_NOT_SUPPORTED;
 
     struct cudnnBackendDescriptorStruct *graph_entry = NULL;

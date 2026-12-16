@@ -611,7 +611,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnFFTCausalConv1dForward(
     status = fft_causal_map_driver_error(driver_result);
     goto done;
   }
-  if (compute_major != 8 || compute_minor != 6) {
+  if (!((compute_major == 7 && compute_minor == 5) ||
+        (compute_major == 8 && compute_minor == 6))) {
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
