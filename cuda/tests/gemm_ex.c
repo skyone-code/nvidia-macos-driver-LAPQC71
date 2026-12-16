@@ -143,7 +143,8 @@ static int run_case(cublasHandle_t handle,
                     cudaDataType output_type,
                     cublasOperation_t transa,
                     cublasOperation_t transb,
-                    bool legacy_sgemm)
+                    bool legacy_sgemm,
+                    cublasGemmAlgo_t algorithm)
 {
     const float alpha = 0.73f;
     const float beta = -0.31f;
@@ -218,7 +219,7 @@ static int run_case(cublasHandle_t handle,
                        &alpha, device_a, input_type, lda, device_b, input_type, ldb,
                        &beta, device_c, output_type, ldc,
                        (cudaDataType)CUBLAS_COMPUTE_32F,
-                       CUBLAS_GEMM_DEFAULT);
+                       algorithm);
     if (gemm_status != CUBLAS_STATUS_SUCCESS) {
         fprintf(stderr, "cublas%s failed: %s (%s)\n", routine,
                 cublasGetStatusName(gemm_status), cublasGetStatusString(gemm_status));
@@ -269,9 +270,9 @@ static int run_case(cublasHandle_t handle,
         }
     }
 
-    printf("PASS %s type=%d output=%d trans=%d/%d shape=%dx%dx%d, rounded output and guards\n",
+    printf("PASS %s type=%d output=%d trans=%d/%d algo=%d shape=%dx%dx%d, rounded output and guards\n",
            routine, (int)input_type, (int)output_type, (int)transa, (int)transb,
-           MATRIX_M, MATRIX_N, MATRIX_K);
+           (int)algorithm, MATRIX_M, MATRIX_N, MATRIX_K);
     passed = 1;
 
 cleanup:
@@ -860,6 +861,135 @@ static int expect_config_status(cublasHandle_t handle,
     return 0;
 }
 
+/* cuBLAS lets A or B carry batch stride 0 ("every batch reuses the same matrix"),
+ * which is how PyTorch broadcasts batched matmul. Stride C 0 is still rejected
+ * (multiple batches would write one output), but input 0 must succeed and
+ * produce the broadcast result. */
+static int run_batched_zero_input_stride(cublasHandle_t handle,
+                                         cudaDataType input_type,
+                                         int zero_a)
+{
+    const float alpha = 0.83f;
+    const float beta = -0.27f;
+    const float sentinel = 16.0f;
+    const size_t a_span = batch_matrix_span(BATCH_M, BATCH_K, BATCH_LDA);
+    const size_t b_span = batch_matrix_span(BATCH_K, BATCH_N, BATCH_LDB);
+    const size_t c_span = batch_matrix_span(BATCH_M, BATCH_N, BATCH_LDC);
+    const long long stride_a = zero_a ? 0 : (long long)(a_span + BATCH_A_GAP);
+    const long long stride_b = zero_a ? (long long)(b_span + BATCH_B_GAP) : 0;
+    const long long stride_c = (long long)(c_span + BATCH_C_GAP);
+    const size_t a_count = batch_allocation_count(BATCH_COUNT, stride_a, a_span);
+    const size_t b_count = batch_allocation_count(BATCH_COUNT, stride_b, b_span);
+    const size_t c_count = batch_allocation_count(BATCH_COUNT, stride_c, c_span);
+    const size_t a_bytes = a_count * element_size(input_type);
+    const size_t b_bytes = b_count * element_size(input_type);
+    const size_t c_bytes = c_count * sizeof(float);
+    void *host_a = malloc(a_bytes);
+    void *host_b = malloc(b_bytes);
+    float *host_c = malloc(c_bytes);
+    float *before_c = malloc(c_bytes);
+    void *device_a = NULL;
+    void *device_b = NULL;
+    void *device_c = NULL;
+    int passed = 0;
+
+    if (!host_a || !host_b || !host_c || !before_c) {
+        fprintf(stderr, "zero input stride host allocation failed\n");
+        goto cleanup;
+    }
+    for (size_t i = 0; i < a_count; i++)
+        store_element(host_a, input_type, i, sentinel);
+    for (size_t i = 0; i < b_count; i++)
+        store_element(host_b, input_type, i, sentinel);
+    for (int batch = 0; batch < (zero_a ? 1 : BATCH_COUNT); batch++) {
+        size_t a_base = (size_t)GUARD_ELEMENTS + (size_t)batch * (size_t)stride_a;
+        for (int e = 0; e < BATCH_K; e++) {
+            for (int i = 0; i < BATCH_M; i++) {
+                store_element(host_a, input_type,
+                              a_base + (size_t)e * BATCH_LDA + (size_t)i,
+                              input_a(i, e) + (float)batch * 0.125f);
+            }
+        }
+    }
+    for (int batch = 0; batch < (zero_a ? BATCH_COUNT : 1); batch++) {
+        size_t b_base = (size_t)GUARD_ELEMENTS + (size_t)batch * (size_t)stride_b;
+        for (int j = 0; j < BATCH_N; j++) {
+            for (int e = 0; e < BATCH_K; e++) {
+                store_element(host_b, input_type,
+                              b_base + (size_t)j * BATCH_LDB + (size_t)e,
+                              input_b(e, j) - (float)batch * 0.09375f);
+            }
+        }
+    }
+    fill_batch_output(host_c, c_count, stride_c, sentinel);
+    memcpy(before_c, host_c, c_bytes);
+    if (!check_cuda(cudaMalloc(&device_a, a_bytes), "cudaMalloc zero-stride A") ||
+        !check_cuda(cudaMalloc(&device_b, b_bytes), "cudaMalloc zero-stride B") ||
+        !check_cuda(cudaMalloc(&device_c, c_bytes), "cudaMalloc zero-stride C") ||
+        !check_cuda(cudaMemcpy(device_a, host_a, a_bytes, cudaMemcpyHostToDevice), "upload zero-stride A") ||
+        !check_cuda(cudaMemcpy(device_b, host_b, b_bytes, cudaMemcpyHostToDevice), "upload zero-stride B") ||
+        !check_cuda(cudaMemcpy(device_c, host_c, c_bytes, cudaMemcpyHostToDevice), "upload zero-stride C"))
+        goto cleanup;
+
+    void *batched_a = (uint8_t *)device_a + (size_t)GUARD_ELEMENTS * element_size(input_type);
+    void *batched_b = (uint8_t *)device_b + (size_t)GUARD_ELEMENTS * element_size(input_type);
+    void *batched_c = (uint8_t *)device_c + (size_t)GUARD_ELEMENTS * sizeof(float);
+    cublasStatus_t actual = call_strided_batched(handle, input_type,
+                                                  batched_a, stride_a,
+                                                  batched_b, stride_b,
+                                                  batched_c, stride_c,
+                                                  BATCH_COUNT);
+    if (actual != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "zero %c stride type=%d rejected: %s\n",
+                zero_a ? 'A' : 'B', (int)input_type, cublasGetStatusName(actual));
+        goto cleanup;
+    }
+    if (!check_cuda(cudaMemcpy(host_c, device_c, c_bytes, cudaMemcpyDeviceToHost),
+                    "download zero-stride C"))
+        goto cleanup;
+
+    for (int batch = 0; batch < BATCH_COUNT; batch++) {
+        size_t a_base = (size_t)GUARD_ELEMENTS +
+                        (size_t)(zero_a ? 0 : batch) * (size_t)stride_a;
+        size_t b_base = (size_t)GUARD_ELEMENTS +
+                        (size_t)(zero_a ? batch : 0) * (size_t)stride_b;
+        size_t c_base = (size_t)GUARD_ELEMENTS + (size_t)batch * (size_t)stride_c;
+        for (int j = 0; j < BATCH_N; j++) {
+            for (int i = 0; i < BATCH_M; i++) {
+                float accumulator = 0.0f;
+                for (int e = 0; e < BATCH_K; e++) {
+                    accumulator += load_element(host_a, input_type,
+                                                a_base + (size_t)e * BATCH_LDA + (size_t)i) *
+                                   load_element(host_b, input_type,
+                                                b_base + (size_t)j * BATCH_LDB + (size_t)e);
+                }
+                size_t c_index = c_base + (size_t)j * BATCH_LDC + (size_t)i;
+                float expected = alpha * accumulator + beta * before_c[c_index];
+                if (fabsf(host_c[c_index] - expected) > 5.0e-5f) {
+                    fprintf(stderr,
+                            "zero %c stride mismatch type=%d batch=%d (%d,%d): expected %.9g, got %.9g\n",
+                            zero_a ? 'A' : 'B', (int)input_type, batch, i, j,
+                            expected, host_c[c_index]);
+                    goto cleanup;
+                }
+            }
+        }
+    }
+    printf("PASS strided-batched zero %c stride broadcasts type=%d across %d batches\n",
+           zero_a ? 'A' : 'B', (int)input_type, BATCH_COUNT);
+    passed = 1;
+
+cleanup:
+    if (device_c && !check_cuda(cudaFree(device_c), "cudaFree zero-stride C")) passed = 0;
+    if (device_b && !check_cuda(cudaFree(device_b), "cudaFree zero-stride B")) passed = 0;
+    if (device_a && !check_cuda(cudaFree(device_a), "cudaFree zero-stride A")) passed = 0;
+    free(before_c);
+    free(host_c);
+    free(host_b);
+    free(host_a);
+    return passed;
+}
+
 int main(void)
 {
     cublasHandle_t handle = NULL;
@@ -890,9 +1020,6 @@ int main(void)
                               CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT,
                               CUBLAS_STATUS_NOT_SUPPORTED) ||
         !expect_config_status(handle, CUDA_R_32F, CUDA_R_32F, CUDA_R_32F,
-                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_ALGO0,
-                              CUBLAS_STATUS_NOT_SUPPORTED) ||
-        !expect_config_status(handle, CUDA_R_32F, CUDA_R_32F, CUDA_R_32F,
                               (cublasComputeType_t)999, CUBLAS_GEMM_DEFAULT,
                               CUBLAS_STATUS_INVALID_VALUE) ||
         !expect_config_status(handle, CUDA_R_32F, CUDA_R_32F, CUDA_R_32F,
@@ -917,11 +1044,20 @@ int main(void)
                 for (int transpose_b = 0; transpose_b <= 1; transpose_b++) {
                     cublasOperation_t transa = transpose_a ? CUBLAS_OP_T : CUBLAS_OP_N;
                     cublasOperation_t transb = transpose_b ? CUBLAS_OP_T : CUBLAS_OP_N;
-                    if (!run_case(handle, input_type, outputs[output_index], transa, transb, false) ||
-                        !run_case(handle, input_type, outputs[output_index], transa, transb, true))
+                    if (!run_case(handle, input_type, outputs[output_index], transa, transb, false,
+                                  CUBLAS_GEMM_DEFAULT) ||
+                        !run_case(handle, input_type, outputs[output_index], transa, transb, true,
+                                  CUBLAS_GEMM_DEFAULT))
                         status = EXIT_FAILURE;
                 }
             }
+            /* Explicit legacy algorithm IDs (ALGO0..ALGO23) are valid cuBLAS
+             * selections for FP32, not an unsupported configuration: they act
+             * as hints and must produce the same result as DEFAULT. */
+            if (input_type == CUDA_R_32F && outputs[output_index] == CUDA_R_32F &&
+                !run_case(handle, input_type, outputs[output_index],
+                          CUBLAS_OP_N, CUBLAS_OP_N, false, CUBLAS_GEMM_ALGO0))
+                status = EXIT_FAILURE;
         }
     }
 
@@ -946,18 +1082,14 @@ int main(void)
                                          batched_stride_a, batched_stride_b,
                                          batched_stride_c, 0, CUBLAS_STATUS_SUCCESS))
             status = EXIT_FAILURE;
+        if (!run_batched_zero_input_stride(handle, input_type, 1) ||
+            !run_batched_zero_input_stride(handle, input_type, 0))
+            status = EXIT_FAILURE;
     }
 
-    /* CUDA 12.9 documents nonzero batch offsets. Zero stride, including an
-     * attempted A/B broadcast, must be rejected before any output is written. */
-    if (!run_batched_status_no_write(handle, "zero A stride", CUDA_R_32F,
-                                     0, batched_stride_b, batched_stride_c,
-                                     BATCH_COUNT, CUBLAS_STATUS_INVALID_VALUE))
-        status = EXIT_FAILURE;
-    if (!run_batched_status_no_write(handle, "zero B stride", CUDA_R_32F,
-                                     batched_stride_a, 0, batched_stride_c,
-                                     BATCH_COUNT, CUBLAS_STATUS_INVALID_VALUE))
-        status = EXIT_FAILURE;
+    /* A/B batch stride 0 means "reuse one matrix for every batch" (broadcast)
+     * and is covered by run_batched_zero_input_stride above. C stride 0 would
+     * make every batch write the same output matrix and stays rejected. */
     if (!run_batched_status_no_write(handle, "zero C stride", CUDA_R_32F,
                                      batched_stride_a, batched_stride_b, 0,
                                      BATCH_COUNT, CUBLAS_STATUS_INVALID_VALUE))

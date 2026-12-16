@@ -158,11 +158,13 @@ close_value(struct number got, struct number expected, enum gemv_type type)
                tolerance * (1.0 + fabs(expected.imag));
 }
 
+/* zero_input: 0 = normal strides, 1 = stride_a is 0 (A broadcasts across batches),
+ * 2 = stride_x is 0 (x broadcasts across batches). */
 static int
 run_case(cublasHandle_t handle, cudaStream_t stream,
          enum gemv_type type, cublasOperation_t trans,
          cublasPointerMode_t pointer_mode, int incx, int incy,
-         int negative_batch_strides)
+         int negative_batch_strides, int zero_input)
 {
     const int output_count = trans == CUBLAS_OP_N ? kM : kN;
     const int inner_count = trans == CUBLAS_OP_N ? kN : kM;
@@ -220,9 +222,13 @@ run_case(cublasHandle_t handle, cudaStream_t stream,
     store_value(host_beta, 0, type, beta_real, beta_imag);
 
     for (int physical_batch = 0; physical_batch < kBatchCount; ++physical_batch) {
-        const size_t a_base = (size_t)physical_batch * (size_t)stride_a;
-        const size_t x_base = (size_t)physical_batch * (size_t)stride_x;
+        const size_t a_base = zero_input == 1
+            ? 0u : (size_t)physical_batch * (size_t)stride_a;
+        const size_t x_base = zero_input == 2
+            ? 0u : (size_t)physical_batch * (size_t)stride_x;
         const size_t y_base = (size_t)physical_batch * (size_t)stride_y;
+        if (!((zero_input == 1 && physical_batch > 0) ||
+              (zero_input == 2 && physical_batch > 0))) {
         for (int column = 0; column < kN; ++column) {
             for (int row = 0; row < kM; ++row) {
                 const size_t index = a_base + (size_t)row + (size_t)column * lda;
@@ -240,6 +246,7 @@ run_case(cublasHandle_t handle, cudaStream_t stream,
             const struct number value = input_value(physical_batch, output, 3);
             store_value(host_y, index, type, value.real, value.imag);
         }
+        }
     }
     memcpy(expected_y, host_y, y_bytes);
 
@@ -247,8 +254,10 @@ run_case(cublasHandle_t handle, cudaStream_t stream,
     for (int batch = 0; batch < kBatchCount; ++batch) {
         const int physical_batch = negative_batch_strides
             ? kBatchCount - batch - 1 : batch;
-        const size_t a_base = (size_t)physical_batch * (size_t)stride_a;
-        const size_t x_base = (size_t)physical_batch * (size_t)stride_x;
+        const size_t a_base = zero_input == 1
+            ? 0u : (size_t)physical_batch * (size_t)stride_a;
+        const size_t x_base = zero_input == 2
+            ? 0u : (size_t)physical_batch * (size_t)stride_x;
         const size_t y_base = (size_t)physical_batch * (size_t)stride_y;
         for (int output = 0; output < output_count; ++output) {
             struct number sum = {0.0, 0.0};
@@ -320,8 +329,10 @@ run_case(cublasHandle_t handle, cudaStream_t stream,
     const void *api_beta = pointer_mode == CUBLAS_POINTER_MODE_DEVICE
         ? device_beta : host_beta;
     if (!check_blas(call_strided_gemv(handle, type, trans, kM, kN,
-                                      api_alpha, api_a, lda, api_stride_a,
-                                      api_x, incx, api_stride_x,
+                                      api_alpha, api_a, lda,
+                                      zero_input == 1 ? 0 : api_stride_a,
+                                      api_x, incx,
+                                      zero_input == 2 ? 0 : api_stride_x,
                                       api_beta, api_y, incy, api_stride_y,
                                       kBatchCount),
                     "cublas<T>gemvStridedBatched") ||
@@ -368,6 +379,86 @@ cleanup:
     return passed;
 }
 
+/* stride_y 0 would make every batch write the same output vector; must be
+ * rejected before any launch (and without touching y). */
+static int
+run_zero_output_stride_rejected(cublasHandle_t handle, cudaStream_t stream,
+                                enum gemv_type type)
+{
+    const size_t bytes_per_element = element_size(type);
+    const int lda = kM + 2;
+    const size_t a_count = (size_t)lda * kN;
+    const size_t x_count = (size_t)kN;
+    const size_t y_count = (size_t)kM;
+    const size_t a_bytes = a_count * bytes_per_element;
+    const size_t x_bytes = x_count * bytes_per_element;
+    const size_t y_bytes = y_count * bytes_per_element;
+    void *host_a = malloc(a_bytes);
+    void *host_x = malloc(x_bytes);
+    void *host_y = malloc(y_bytes);
+    void *check_y = malloc(y_bytes);
+    void *host_alpha = malloc(bytes_per_element);
+    void *host_beta = malloc(bytes_per_element);
+    void *device_a = NULL, *device_x = NULL, *device_y = NULL;
+    int passed = 0;
+
+    if (!host_a || !host_x || !host_y || !check_y || !host_alpha || !host_beta) {
+        fprintf(stderr, "zero output stride host allocation failed\n");
+        goto cleanup;
+    }
+    store_value(host_alpha, 0, type, 0.75, 0.0);
+    store_value(host_beta, 0, type, -0.5, 0.0);
+    for (size_t i = 0; i < a_count; ++i)
+        store_value(host_a, i, type, (double)((int)i % 7) / 8.0, 0.0);
+    for (size_t i = 0; i < x_count; ++i)
+        store_value(host_x, i, type, (double)((int)i % 5) / 4.0, 0.0);
+    for (size_t i = 0; i < y_count; ++i)
+        store_value(host_y, i, type, kSentinel, -kSentinel);
+    memcpy(check_y, host_y, y_bytes);
+    if (!check_cuda(cudaMalloc(&device_a, a_bytes), "cudaMalloc zero-y A") ||
+        !check_cuda(cudaMalloc(&device_x, x_bytes), "cudaMalloc zero-y x") ||
+        !check_cuda(cudaMalloc(&device_y, y_bytes), "cudaMalloc zero-y y") ||
+        !check_cuda(cudaMemcpy(device_a, host_a, a_bytes, cudaMemcpyHostToDevice),
+                    "upload zero-y A") ||
+        !check_cuda(cudaMemcpy(device_x, host_x, x_bytes, cudaMemcpyHostToDevice),
+                    "upload zero-y x") ||
+        !check_cuda(cudaMemcpy(device_y, host_y, y_bytes, cudaMemcpyHostToDevice),
+                    "upload zero-y y"))
+        goto cleanup;
+    cublasStatus_t status = call_strided_gemv(
+        handle, type, CUBLAS_OP_N, kM, kN,
+        host_alpha, device_a, lda, (long long)a_count + 7,
+        device_x, 1, (long long)x_count + 5,
+        host_beta, device_y, 1, 0, kBatchCount);
+    if (status != CUBLAS_STATUS_INVALID_VALUE) {
+        fprintf(stderr, "%s GEMV stride_y 0 returned %s\n", type_name(type),
+                cublasGetStatusName(status));
+        goto cleanup;
+    }
+    if (!check_cuda(cudaMemcpy(host_y, device_y, y_bytes, cudaMemcpyDeviceToHost),
+                    "download zero-y y") ||
+        !check_cuda(cudaStreamSynchronize(stream), "sync zero-y stream"))
+        goto cleanup;
+    if (memcmp(host_y, check_y, y_bytes) != 0) {
+        fprintf(stderr, "%s GEMV stride_y 0 modified y\n", type_name(type));
+        goto cleanup;
+    }
+    passed = 1;
+
+cleanup:
+    (void)cudaStreamSynchronize(stream);
+    if (device_y) (void)cudaFree(device_y);
+    if (device_x) (void)cudaFree(device_x);
+    if (device_a) (void)cudaFree(device_a);
+    free(host_beta);
+    free(host_alpha);
+    free(check_y);
+    free(host_y);
+    free(host_x);
+    free(host_a);
+    return passed;
+}
+
 int
 main(void)
 {
@@ -391,11 +482,19 @@ main(void)
     for (int type = GEMV_F32; type <= GEMV_C64; ++type) {
         for (size_t op = 0; op < sizeof(operations) / sizeof(operations[0]); ++op) {
             if (!run_case(handle, stream, (enum gemv_type)type, operations[op],
-                          CUBLAS_POINTER_MODE_HOST, 2, -1, 0) ||
+                          CUBLAS_POINTER_MODE_HOST, 2, -1, 0, 0) ||
                 !run_case(handle, stream, (enum gemv_type)type, operations[op],
-                          CUBLAS_POINTER_MODE_DEVICE, -2, 2, 1))
+                          CUBLAS_POINTER_MODE_DEVICE, -2, 2, 1, 0))
+                passed = 0;
+            /* A stride 0 / x stride 0 = broadcast that operand across batches. */
+            if (!run_case(handle, stream, (enum gemv_type)type, operations[op],
+                          CUBLAS_POINTER_MODE_HOST, 1, 1, 0, 1) ||
+                !run_case(handle, stream, (enum gemv_type)type, operations[op],
+                          CUBLAS_POINTER_MODE_HOST, 1, 1, 0, 2))
                 passed = 0;
         }
+        if (!run_zero_output_stride_rejected(handle, stream, (enum gemv_type)type))
+            passed = 0;
     }
 
     if (!check_cuda(cudaStreamSynchronize(stream), "final stream sync"))
@@ -405,6 +504,6 @@ main(void)
     if (!check_cuda(cudaStreamDestroy(stream), "cudaStreamDestroy"))
         passed = 0;
     if (passed)
-        puts("PASS: S/D/C/Z strided GEMV, column-major N/T/C, signed strides, host/device scalars, nonblocking stream");
+        puts("PASS: S/D/C/Z strided GEMV, column-major N/T/C, signed strides, host/device scalars, nonblocking stream, A/x stride-0 broadcast, stride_y 0 rejected");
     return passed ? 0 : 1;
 }

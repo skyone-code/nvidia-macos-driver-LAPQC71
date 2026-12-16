@@ -7,7 +7,8 @@
 #
 # Usage:  bash package/stage-pytorch.sh <version> [targets-lib-dir]
 #         <version>  e.g. 2.8.0 (used in dir/zip name and VERSION)
-#         targets    default: ../driver-repo/targets/sm_75/lib (relative to repo root);
+#         targets    default: first of ../driver-repo, ../../02-CUDA用户态包/driver-repo,
+#                    $HOME/nvidia-macos/02-CUDA用户态包/driver-repo that has targets/sm_75/lib;
 #                    read only for VERSION provenance (expected libcuda_nvk SHA)
 #
 # Output: dist/Hackintosh-cuda-pytorch-v<version>-sm75/  (staged tree + SHA256SUMS)
@@ -21,7 +22,16 @@ set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd -P)
 version=${1:?usage: stage-pytorch.sh <version> [targets-lib-dir]}
-targets=${2:-$(cd "$repo_root/../driver-repo/targets/sm_75/lib" 2>/dev/null && pwd -P)}
+if [ $# -ge 2 ]; then
+  targets=$2
+else
+  targets=""
+  for cand in "$repo_root/../driver-repo" "$repo_root/../../02-CUDA用户态包/driver-repo" "$HOME/nvidia-macos/02-CUDA用户态包/driver-repo"; do
+    [ -d "$cand/targets/sm_75/lib" ] || continue
+    targets=$(cd "$cand/targets/sm_75/lib" && pwd -P)
+    break
+  done
+fi
 stage="$repo_root/dist/Hackintosh-cuda-pytorch-v$version-sm75"
 
 step() { printf '\n== %s\n' "$*"; }
@@ -106,7 +116,7 @@ fi
 
 step "VERSION provenance"
 driver_repo=""
-for cand in "$repo_root/../driver-repo" "$HOME/nvidia-macos/02-CUDA用户态包/driver-repo"; do
+for cand in "$repo_root/../driver-repo" "$repo_root/../../02-CUDA用户态包/driver-repo" "$HOME/nvidia-macos/02-CUDA用户态包/driver-repo"; do
   [ -d "$cand/.git" ] && { driver_repo=$cand; break; }
 done
 drv_commit=$(git -C "$driver_repo" rev-parse --short HEAD 2>/dev/null || echo unknown)

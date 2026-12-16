@@ -260,15 +260,6 @@ check_invalid_batches(cublasHandle_t handle, cudaStream_t stream)
     }
     status = cublasDgemmStridedBatched(
         handle, CUBLAS_OP_N, CUBLAS_OP_N, kM, kN, kK,
-        &alpha, a, lda, 0, b, ldb, span_b, &beta,
-        c, ldc, span_c, 2);
-    if (status != CUBLAS_STATUS_INVALID_VALUE) {
-        fprintf(stderr, "zero input stride returned %s\n",
-                cublasGetStatusName(status));
-        goto cleanup;
-    }
-    status = cublasDgemmStridedBatched(
-        handle, CUBLAS_OP_N, CUBLAS_OP_N, kM, kN, kK,
         &alpha, a, lda, LLONG_MAX, b, ldb, span_b, &beta,
         c, ldc, span_c, 2);
     if (status != CUBLAS_STATUS_INVALID_VALUE) {
@@ -294,6 +285,94 @@ cleanup:
         cudaFree(b);
     if (c)
         cudaFree(c);
+    return passed;
+}
+
+/* cuBLAS semantics: a zero batch stride for A or B broadcasts that operand to
+ * every batch (PyTorch's expand-view bmm passes exactly this). It must succeed
+ * and compute A*B[batch] per batch, not be rejected as an invalid value. */
+static int
+check_broadcast_input_strides(cublasHandle_t handle, cudaStream_t stream)
+{
+    const double alpha = 0.75, beta = -0.25;
+    const int lda = kM, ldb = kK, ldc = kM;
+    const size_t a_elems = (size_t)kM * kK;
+    const size_t b_elems = (size_t)kBatchCount * kK * kN;
+    const size_t c_elems = (size_t)kBatchCount * kM * kN;
+    double *host_a = calloc(a_elems, sizeof(double));
+    double *host_b = calloc(b_elems, sizeof(double));
+    double *host_c = calloc(c_elems, sizeof(double));
+    double *host_ref = calloc(c_elems, sizeof(double));
+    double *device_a = NULL, *device_b = NULL, *device_c = NULL;
+    int passed = 0;
+
+    if (!host_a || !host_b || !host_c || !host_ref) {
+        fprintf(stderr, "broadcast host allocation failed\n");
+        goto cleanup;
+    }
+    for (size_t i = 0; i < a_elems; ++i)
+        host_a[i] = matrix_value(0, (int)(i % kM), (int)(i / kM), 4);
+    for (size_t i = 0; i < b_elems; ++i) {
+        const int batch = (int)(i / ((size_t)kK * kN));
+        const size_t in_batch = i % ((size_t)kK * kN);
+        host_b[i] = matrix_value(batch, (int)(in_batch % kK), (int)(in_batch / kK), 5);
+    }
+    for (int batch = 0; batch < kBatchCount; ++batch) {
+        for (int column = 0; column < kN; ++column) {
+            for (int row = 0; row < kM; ++row) {
+                double sum = 0.0;
+                host_c[(size_t)batch * kM * kN + row + column * ldc] = 0.5 + 0.25 * (batch + row + column);
+                for (int inner = 0; inner < kK; ++inner)
+                    sum += host_a[row + inner * lda] *
+                           host_b[(size_t)batch * kK * kN + inner + column * ldb];
+                host_ref[(size_t)batch * kM * kN + row + column * ldc] = sum;
+            }
+        }
+    }
+    if (!check_cuda(cudaMalloc((void **)&device_a, a_elems * sizeof(double)), "bc A alloc") ||
+        !check_cuda(cudaMalloc((void **)&device_b, b_elems * sizeof(double)), "bc B alloc") ||
+        !check_cuda(cudaMalloc((void **)&device_c, c_elems * sizeof(double)), "bc C alloc") ||
+        !check_cuda(cudaMemcpy(device_a, host_a, a_elems * sizeof(double), cudaMemcpyHostToDevice), "bc A copy") ||
+        !check_cuda(cudaMemcpy(device_b, host_b, b_elems * sizeof(double), cudaMemcpyHostToDevice), "bc B copy") ||
+        !check_cuda(cudaMemcpy(device_c, host_c, c_elems * sizeof(double), cudaMemcpyHostToDevice), "bc C copy") ||
+        !check_blas(cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_HOST), "bc pointer mode") ||
+        !check_blas(cublasSetStream_v2(handle, stream), "bc stream"))
+        goto cleanup;
+    /* stride_a == 0 -> every batch reuses A; stride_b is per-batch; beta applies. */
+    if (!check_blas(cublasDgemmStridedBatched(
+                        handle, CUBLAS_OP_N, CUBLAS_OP_N, kM, kN, kK,
+                        &alpha, device_a, lda, 0, device_b, ldb,
+                        (long long)kK * kN, &beta, device_c, ldc,
+                        (long long)kM * kN, kBatchCount),
+                    "broadcast A zero-stride dgemm"))
+        goto cleanup;
+    if (!check_cuda(cudaStreamSynchronize(stream), "bc sync") ||
+        !check_cuda(cudaMemcpy(host_c, device_c, c_elems * sizeof(double), cudaMemcpyDeviceToHost), "bc C read"))
+        goto cleanup;
+    for (size_t i = 0; i < c_elems; ++i) {
+        const int row = (int)(i % kM), column = (int)((i / kM) % kN);
+        const int batch = (int)(i / ((size_t)kM * kN));
+        const double c0 = 0.5 + 0.25 * (batch + row + column);
+        const double expected = alpha * host_ref[i] + beta * c0;
+        if (fabs(host_c[i] - expected) > 1e-12 * (1.0 + fabs(expected))) {
+            fprintf(stderr, "broadcast A output mismatch at %zu: got %.17g expected %.17g\n",
+                    i, host_c[i], expected);
+            goto cleanup;
+        }
+    }
+    passed = 1;
+
+cleanup:
+    if (device_a)
+        cudaFree(device_a);
+    if (device_b)
+        cudaFree(device_b);
+    if (device_c)
+        cudaFree(device_c);
+    free(host_a);
+    free(host_b);
+    free(host_c);
+    free(host_ref);
     return passed;
 }
 
@@ -329,7 +408,8 @@ main(void)
                   1, 1, 0, 0.0, 0.5) ||
         !run_case(handle, stream, CUBLAS_OP_N, CUBLAS_OP_C,
                   1, 0, 1, -0.375, 0.625) ||
-        !check_invalid_batches(handle, stream))
+        !check_invalid_batches(handle, stream) ||
+        !check_broadcast_input_strides(handle, stream))
         goto cleanup;
 
     passed = 1;

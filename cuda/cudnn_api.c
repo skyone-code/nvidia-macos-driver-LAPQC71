@@ -5,6 +5,7 @@
 #include "cudnn_backend_internal.h"
 #include "include/cudnn.h"
 #include "include/cufft.h"
+#include "include/cublas_v2.h"
 #include "cudnn_error_internal.h"
 #include "cudnn_graph_plan.h"
 #include "cudnn_matmul_internal.h"
@@ -39,6 +40,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CUDNN_HANDLE_MAGIC UINT64_C(0x4e564b4355444e4e)
@@ -170,6 +172,15 @@ struct cudnnContext {
   CUcontext context;
   CUmodule module;
   CUfunction function;
+  CUfunction conv1d_igemm;        /* optional: fused implicit-GEMM 1D conv (no im2col buffer) */
+  CUfunction conv1d_igemm_n1;     /* optional: 单输出通道 1D 卷积（沿 K 归约） */
+  CUfunction conv1d_igemm_w;      /* optional: 128x128 tile 的 1D 融合卷积（N >= 128） */
+  CUfunction conv1d_igemm_big;    /* optional: 128x128 tile / 512 线程 / 单缓冲 1D 融合卷积 */
+  CUfunction conv1d_igemm_db;     /* optional: 双缓冲 1D 融合卷积（128x64 tile） */
+  CUfunction conv2d_igemm_s;      /* optional: 小 M 的 2D 融合卷积（64x64 tile） */
+  CUfunction conv1d_db_ks[4];     /* optional: ksize 特化（3/5/7/11）的双缓冲 1D 融合卷积 */
+  CUfunction conv1d_igemm_dx;     /* optional: same for input gradient (ConvTranspose1d) */
+  CUfunction conv2d_igemm;        /* optional: 2D fused implicit GEMM (rmvpe's Conv2d stack) */
   CUfunction strided_forward[5];
   CUmodule backward_module;
   CUfunction backward_function;
@@ -222,6 +233,8 @@ struct cudnnContext {
   CUfunction norm_backward_data_function;
   CUfunction norm_backward_affine_function;
   cublasHandle_t matmul_handle;
+  CUdeviceptr conv_scratch;       /* per-handle scratch for the im2col+SGEMM conv path */
+  size_t conv_scratch_bytes;
   cudaStream_t stream;
   uint32_t *runtime_error_host;
   CUdeviceptr runtime_error_device;
@@ -1349,6 +1362,41 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreate(cudnnHandle_t *handle_out) {
   if (result == CUDA_SUCCESS)
     result = load_single_parameter_kernel(handle->module, CUDNN_KERNEL_NAME,
                                 sizeof(nvk_cudnn_conv2d_params), &handle->function);
+  if (result == CUDA_SUCCESS) {
+    CUfunction ig = NULL;
+    if (cuModuleGetFunction(&ig, handle->module, "nvk_conv1d_igemm") == CUDA_SUCCESS)
+      handle->conv1d_igemm = ig;
+    CUfunction ig1 = NULL;
+    if (cuModuleGetFunction(&ig1, handle->module, "nvk_conv1d_igemm_n1") == CUDA_SUCCESS)
+      handle->conv1d_igemm_n1 = ig1;
+    CUfunction igw = NULL;
+    if (cuModuleGetFunction(&igw, handle->module, "nvk_conv1d_igemm_w") == CUDA_SUCCESS)
+      handle->conv1d_igemm_w = igw;
+    CUfunction igdb = NULL;
+    if (cuModuleGetFunction(&igdb, handle->module, "nvk_conv1d_igemm_db") == CUDA_SUCCESS)
+      handle->conv1d_igemm_db = igdb;
+    CUfunction igbig = NULL;
+    if (cuModuleGetFunction(&igbig, handle->module, "nvk_conv1d_igemm_big") == CUDA_SUCCESS)
+      handle->conv1d_igemm_big = igbig;
+    CUfunction ig2s = NULL;
+    if (cuModuleGetFunction(&ig2s, handle->module, "nvk_conv2d_igemm_s") == CUDA_SUCCESS)
+      handle->conv2d_igemm_s = ig2s;
+    {
+      static const char *names[4] = {"nvk_conv1d_igemm_db_k3", "nvk_conv1d_igemm_db_k5",
+                                     "nvk_conv1d_igemm_db_k7", "nvk_conv1d_igemm_db_k11"};
+      for (int i = 0; i < 4; ++i) {
+        CUfunction kf = NULL;
+        if (cuModuleGetFunction(&kf, handle->module, names[i]) == CUDA_SUCCESS)
+          handle->conv1d_db_ks[i] = kf;
+      }
+    }
+    CUfunction igdx = NULL;
+    if (cuModuleGetFunction(&igdx, handle->module, "nvk_conv1d_igemm_dx") == CUDA_SUCCESS)
+      handle->conv1d_igemm_dx = igdx;
+    CUfunction ig2 = NULL;
+    if (cuModuleGetFunction(&ig2, handle->module, "nvk_conv2d_igemm") == CUDA_SUCCESS)
+      handle->conv2d_igemm = ig2;
+  }
   if (result != CUDA_SUCCESS) {
     if (handle->module)
       cuModuleUnload(handle->module);
@@ -1414,6 +1462,10 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
       return nvk_cudnn_from_blas_status(cleanup);
     handle->matmul_handle = NULL;
   }
+  CUresult conv_scratch_cleanup = handle->conv_scratch
+      ? cuMemFree_v2(handle->conv_scratch) : CUDA_SUCCESS;
+  handle->conv_scratch = 0;
+  handle->conv_scratch_bytes = 0;
   cudnnStatus_t backward_cleanup_status = unload_backward_state(handle);
   cudnnStatus_t backward_fft_cleanup_status =
       unload_backward_fft_state(handle);
@@ -1490,6 +1542,8 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
     return map_driver_error(norm_backward_cleanup);
   if (resample_cleanup != CUDA_SUCCESS)
     return map_driver_error(resample_cleanup);
+  if (conv_scratch_cleanup != CUDA_SUCCESS)
+    return map_driver_error(conv_scratch_cleanup);
   return map_driver_error(module_result);
 }
 
@@ -3237,6 +3291,362 @@ static cudnnStatus_t validate_convolution_buffers(
   return CUDNN_STATUS_SUCCESS;
 }
 
+/* ---- 卷积前向改走 im2col + SGEMM ----------------------------------------
+ * 直接卷积内核是标量实现（每线程一个输出、没有 tile、没有复用），在 2070S 上
+ * 只有 ~30 GFLOP/s；svc（net_g / diffusion / HiFiGAN）全靠 conv，串起来就是
+ * 分钟级。这里在标准 NCHW fp32、单 group、无 dilation、cross-correlation 的
+ * 情况下改走 im2col + cublas SGEMM（MSST 那条链已经把 GEMM 推到 >10 TFLOP/s）。
+ * 任何不满足条件的情况都原样落回原来的直接卷积，行为不变。
+ * 关掉这条快速路径：NVK_CUDNN_CONV_GEMM=0。
+ */
+/* 每句柄一份 col 缓冲：PyTorch 每个线程自己建 cuDNN 句柄，进程级静态缓冲会被
+ * 一个线程在另一个线程仍在读它时 free/重分配（且绑在第一个执行 conv 的设备上下文上）。 */
+static cudnnStatus_t conv_gemm_scratch(cudnnHandle_t handle, size_t bytes,
+                                       CUdeviceptr *out) {
+  if (bytes <= handle->conv_scratch_bytes && handle->conv_scratch) {
+    *out = handle->conv_scratch;
+    return CUDNN_STATUS_SUCCESS;
+  }
+  if (handle->conv_scratch) {
+    (void)cuMemFree_v2(handle->conv_scratch);
+    handle->conv_scratch = 0;
+    handle->conv_scratch_bytes = 0;
+  }
+  CUdeviceptr buffer = 0;
+  if (cuMemAlloc_v2(&buffer, bytes) != CUDA_SUCCESS)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  handle->conv_scratch = buffer;
+  handle->conv_scratch_bytes = bytes;
+  *out = buffer;
+  return CUDNN_STATUS_SUCCESS;
+}
+
+static bool conv_gemm_applicable(const cudnnTensorDescriptor_t xd,
+                                 const cudnnFilterDescriptor_t wd,
+                                 const cudnnTensorDescriptor_t yd,
+                                 const cudnnConvolutionDescriptor_t conv) {
+  const char *disable = getenv("NVK_CUDNN_CONV_GEMM");
+  if (disable && disable[0] == '0')
+    return false;
+  if (xd->rank != 4 || yd->rank != 4 || wd->rank != 4)
+    return false;
+  if (xd->data_type != CUDNN_DATA_FLOAT || yd->data_type != CUDNN_DATA_FLOAT ||
+      wd->data_type != CUDNN_DATA_FLOAT)
+    return false;
+  if (xd->format != CUDNN_TENSOR_NCHW || yd->format != CUDNN_TENSOR_NCHW)
+    return false;
+  /* dilation 放开：im2col 内核支持 dilation，融合内核也带 dilw 参数；
+   * hifigan 的 ResBlock1（dilation 3/5）以前被这条挡在 GEMM 之外，落到标量直接卷积。 */
+  if (conv->group_count != 1 || conv->dilation[0] <= 0 || conv->dilation[1] <= 0 ||
+      conv->mode != CUDNN_CROSS_CORRELATION)
+    return false;
+  const int n = xd->n, c = xd->c, h = xd->h, w = xd->w;
+  if (n <= 0 || c <= 0 || h <= 0 || w <= 0)
+    return false;
+  if (xd->w_stride != 1 || xd->h_stride != w || xd->c_stride != h * w ||
+      xd->n_stride != c * h * w)
+    return false;
+  const int on = yd->n, ok = yd->c, oh = yd->h, ow = yd->w;
+  if (on != n || ok <= 0 || oh <= 0 || ow <= 0)
+    return false;
+  if (yd->w_stride != 1 || yd->h_stride != ow || yd->c_stride != oh * ow ||
+      yd->n_stride != ok * oh * ow)
+    return false;
+  const int nf = wd->dimensions[0], cf = wd->dimensions[1];
+  const int fh = wd->dimensions[2], fw = wd->dimensions[3];
+  if (nf != ok || cf != c || fh <= 0 || fw <= 0)
+    return false;
+  const int64_t K = (int64_t)c * fh * fw;
+  const int64_t M = (int64_t)oh * ow;
+  if (K <= 0 || M <= 0 || K > INT32_MAX || M > INT32_MAX || nf > INT32_MAX)
+    return false;
+  return true;
+}
+
+static cudnnStatus_t conv_gemm_forward(cudnnHandle_t handle,
+                                       const cudnnTensorDescriptor_t xd,
+                                       const cudnnFilterDescriptor_t wd,
+                                       const cudnnTensorDescriptor_t yd,
+                                       const cudnnConvolutionDescriptor_t conv,
+                                       const void *x, const void *w, void *y,
+                                       const void *alpha_ptr,
+                                       const void *beta_ptr) {
+  const int n = xd->n, c = xd->c;
+  const int nf = wd->dimensions[0], fh = wd->dimensions[2], fw = wd->dimensions[3];
+  const int64_t K = (int64_t)c * fh * fw;
+  const int64_t M = (int64_t)yd->h * yd->w;
+  const size_t col_elements = (size_t)n * (size_t)M * (size_t)K;
+  if (col_elements > SIZE_MAX / sizeof(float))
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  const size_t col_bytes = col_elements * sizeof(float);
+
+  /* 融合路径：h == 1、stride 1、无 dilation 的 1D 卷积直接在内核里做 im2col 取数，
+   * 省掉 (M,K) col 缓冲的写出+读回。hifigan 的 k=11 卷积就是这条（M 44 万、K 704，
+   * col 缓冲 1.24 GB，纯搬运比计算更贵）。关掉：NVK_CUDNN_CONV_IGEMM=0。 */
+  {
+    const char *ig_off = getenv("NVK_CUDNN_CONV_IGEMM");
+    /* 单输出通道（N == 1）走沿 K 归约的内核：GEMM tile 在 N=1 时浪费 63/64 的算力。 */
+    if (handle->conv1d_igemm_n1 && n == 1 && fh == 1 && nf == 1 &&
+        xd->h == 1 && yd->h == 1 && !(ig_off && ig_off[0] == '0')) {
+      const float alpha = *(const float *)alpha_ptr;
+      const float beta = *(const float *)beta_ptr;
+      const int M_i = (int)M, K_i = (int)K;
+      const int ksize = fw, padw = conv->pre_padding[1];
+      const int dilw = conv->dilation[1] > 0 ? conv->dilation[1] : 1;
+      const int xlen = xd->w;
+      if ((ksize - 1) * dilw <= (320 - 256) && conv->stride[1] == 1 && padw >= 0) {
+        float beta_v = beta;
+        const void *n1b[11] = {&x, &w, &y, &M_i, &K_i, &ksize, &padw, &dilw, &xlen,
+                               &alpha, &beta_v};
+        CUresult r1 = cuLaunchKernel(handle->conv1d_igemm_n1,
+                                     ((unsigned int)M_i + 255u) / 256u, 1, 1,
+                                     16, 16, 1, 0, (CUstream)handle->stream,
+                                     (void **)n1b, NULL);
+        if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG"))
+          fprintf(stderr, "conv igemm_n1: launch %d (M %d K %d k %d pad %d dil %d xlen %d)\n",
+                  (int)r1, M_i, K_i, ksize, padw, dilw, xlen);
+        if (r1 == CUDA_SUCCESS)
+          return CUDNN_STATUS_SUCCESS;
+      }
+    }
+    /* N >= 128 走 128x128 tile（8x8 每线程），FMA/LDS 比更高。NVK_CUDNN_CONV_W=0 关闭。 */
+    const char *igw_off = getenv("NVK_CUDNN_CONV_W");
+    if (handle->conv1d_igemm_w && n == 1 && fh == 1 && nf >= (getenv("NVK_CUDNN_CONV_W_MIN") ? atoi(getenv("NVK_CUDNN_CONV_W_MIN")) : (1 << 28)) &&
+        xd->h == 1 && yd->h == 1 && conv->stride[1] == 1 && conv->pre_padding[1] >= 0 &&
+        !(ig_off && ig_off[0] == '0') && !(igw_off && igw_off[0] == '0')) {
+      const float alpha = *(const float *)alpha_ptr;
+      const float beta = *(const float *)beta_ptr;
+      const int M_i = (int)M, N_i = nf, K_i = (int)K;
+      const int ksize = fw, padw = conv->pre_padding[1];
+      const int dilw = conv->dilation[1] > 0 ? conv->dilation[1] : 1;
+      const int xlen = xd->w;
+      const void *wp[12] = {&x, &w, &y, &M_i, &N_i, &K_i,
+                            &ksize, &padw, &dilw, &xlen, &alpha, &beta};
+      CUresult rw = cuLaunchKernel(handle->conv1d_igemm_w,
+                                   ((unsigned int)M_i + 127u) / 128u,
+                                   ((unsigned int)N_i + 127u) / 128u, 1,
+                                   16, 16, 1, 0, (CUstream)handle->stream,
+                                   (void **)wp, NULL);
+      if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG"))
+        fprintf(stderr, "conv igemm_w: launch %d (M %d N %d K %d k %d pad %d dil %d)\n",
+                (int)rw, M_i, N_i, K_i, ksize, padw, dilw);
+      if (rw == CUDA_SUCCESS)
+        return CUDNN_STATUS_SUCCESS;
+    }
+    /* 128x128 / 512 线程 / 单缓冲版：A tile 在每个 N=128 的卷积里只读一遍。
+     * 默认关闭，NVK_CUDNN_CONV_BIG=1 打开（实测对比用）。 */
+    {
+      const char *big_on = getenv("NVK_CUDNN_CONV_BIG");
+      if (handle->conv1d_igemm_big && big_on && big_on[0] == '1' && n == 1 && fh == 1 &&
+          conv->stride[0] == 1 && conv->stride[1] == 1 &&
+          conv->pre_padding[0] == 0 && conv->pre_padding[1] < INT32_MAX &&
+          xd->h == 1 && yd->h == 1 && !(ig_off && ig_off[0] == '0')) {
+        const float alpha = *(const float *)alpha_ptr;
+        const float beta = *(const float *)beta_ptr;
+        const int M_i = (int)M, N_i = nf, K_i = (int)K;
+        const int ksize = fw, padw = conv->pre_padding[1];
+        const int dilw = conv->dilation[1] > 0 ? conv->dilation[1] : 1;
+        const int xlen = xd->w;
+        const void *bp[12] = {&x, &w, &y, &M_i, &N_i, &K_i,
+                              &ksize, &padw, &dilw, &xlen, &alpha, &beta};
+        CUresult rb = cuLaunchKernel(handle->conv1d_igemm_big,
+                                     ((unsigned int)M_i + 127u) / 128u,
+                                     ((unsigned int)N_i + 127u) / 128u, 1,
+                                     32, 16, 1, 0, (CUstream)handle->stream,
+                                     (void **)bp, NULL);
+        if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG"))
+          fprintf(stderr, "conv igemm_big: launch %d (M %d N %d K %d k %d pad %d dil %d)\n",
+                  (int)rb, M_i, N_i, K_i, ksize, padw, dilw);
+        if (rb == CUDA_SUCCESS)
+          return CUDNN_STATUS_SUCCESS;
+      }
+    }
+    /* ksize 特化版（k = 3/5/7/11 覆盖 net_g 与 hifigan 全部卷积）：除模变乘移，
+     * 与通用版取数/累加顺序完全一致。NVK_CUDNN_CONV_KS=0 关闭。 */
+    {
+      const char *ks_off = getenv("NVK_CUDNN_CONV_KS");
+      static const int ksv[4] = {3, 5, 7, 11};
+      int slot = -1;
+      if (!(ks_off && ks_off[0] == '0') && n == 1 && fh == 1 &&
+          conv->stride[0] == 1 && conv->stride[1] == 1 &&
+          conv->pre_padding[0] == 0 && conv->pre_padding[1] < INT32_MAX &&
+          xd->h == 1 && yd->h == 1 && !(ig_off && ig_off[0] == '0')) {
+        for (int t = 0; t < 4; ++t)
+          if (fw == ksv[t]) slot = t;
+      }
+      if (slot >= 0 && handle->conv1d_db_ks[slot]) {
+        const float alpha = *(const float *)alpha_ptr;
+        const float beta = *(const float *)beta_ptr;
+        const int M_i = (int)M, N_i = nf, K_i = (int)K;
+        const int padw = conv->pre_padding[1];
+        const int dilw = conv->dilation[1] > 0 ? conv->dilation[1] : 1;
+        const int xlen = xd->w;
+        const void *kp[11] = {&x, &w, &y, &M_i, &N_i, &K_i,
+                              &padw, &dilw, &xlen, &alpha, &beta};
+        CUresult rk = cuLaunchKernel(handle->conv1d_db_ks[slot],
+                                     ((unsigned int)M_i + 127u) / 128u,
+                                     ((unsigned int)N_i + 63u) / 64u, 1,
+                                     16, 16, 1, 0, (CUstream)handle->stream,
+                                     (void **)kp, NULL);
+        if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG"))
+          fprintf(stderr, "conv igemm_ks%d: launch %d (M %d N %d K %d pad %d dil %d)\n",
+                  ksv[slot], (int)rk, M_i, N_i, K_i, padw, dilw);
+        if (rk == CUDA_SUCCESS)
+          return CUDNN_STATUS_SUCCESS;
+      }
+    }
+    /* 双缓冲版：与普通 1D 同 tile/同累加顺序，逐位一致。NVK_CUDNN_CONV_DB=0 关闭。 */
+    {
+      const char *db_off = getenv("NVK_CUDNN_CONV_DB");
+      if (handle->conv1d_igemm_db && n == 1 && fh == 1 &&
+          conv->stride[0] == 1 && conv->stride[1] == 1 &&
+          conv->pre_padding[0] == 0 && conv->pre_padding[1] < INT32_MAX &&
+          xd->h == 1 && yd->h == 1 &&
+          !(ig_off && ig_off[0] == '0') && !(db_off && db_off[0] == '0')) {
+        const float alpha = *(const float *)alpha_ptr;
+        const float beta = *(const float *)beta_ptr;
+        const int M_i = (int)M, N_i = nf, K_i = (int)K;
+        const int ksize = fw, padw = conv->pre_padding[1];
+        const int dilw = conv->dilation[1] > 0 ? conv->dilation[1] : 1;
+        const int xlen = xd->w;
+        const void *dp[12] = {&x, &w, &y, &M_i, &N_i, &K_i,
+                              &ksize, &padw, &dilw, &xlen, &alpha, &beta};
+        CUresult rd = cuLaunchKernel(handle->conv1d_igemm_db,
+                                     ((unsigned int)M_i + 127u) / 128u,
+                                     ((unsigned int)N_i + 63u) / 64u, 1,
+                                     16, 16, 1, 0, (CUstream)handle->stream,
+                                     (void **)dp, NULL);
+        if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG"))
+          fprintf(stderr, "conv igemm_db: launch %d (M %d N %d K %d k %d pad %d dil %d)\n",
+                  (int)rd, M_i, N_i, K_i, ksize, padw, dilw);
+        if (rd == CUDA_SUCCESS)
+          return CUDNN_STATUS_SUCCESS;
+      }
+    }
+    const int igemm_ok = handle->conv1d_igemm && n == 1 && fh == 1 &&
+                         conv->stride[0] == 1 && conv->stride[1] == 1 &&
+                         conv->pre_padding[0] == 0 && conv->pre_padding[1] < INT32_MAX &&
+                         xd->h == 1 && yd->h == 1 && !(ig_off && ig_off[0] == '0');
+    if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG") && !igemm_ok)
+      fprintf(stderr, "conv igemm skip: fn %p n %d fh %d s %d %d pad %d %d h %d %d\n",
+              (void *)handle->conv1d_igemm, n, fh, conv->stride[0], conv->stride[1],
+              conv->pre_padding[0], conv->pre_padding[1], xd->h, yd->h);
+    if (igemm_ok) {
+      const float alpha = *(const float *)alpha_ptr;
+      const float beta = *(const float *)beta_ptr;
+      const int M_i = (int)M, N_i = nf, K_i = (int)K;
+      const int ksize = fw, padw = conv->pre_padding[1];
+      const int dilw = conv->dilation[1] > 0 ? conv->dilation[1] : 1;
+      const int xlen = xd->w;
+      const void *ig_params[12] = {&x, &w, &y, &M_i, &N_i, &K_i,
+                                   &ksize, &padw, &dilw, &xlen, &alpha, &beta};
+      CUresult ig = cuLaunchKernel(
+          handle->conv1d_igemm,
+          ((unsigned int)M_i + 127u) / 128u, ((unsigned int)N_i + 63u) / 64u, 1,
+          16, 16, 1, 0, (CUstream)handle->stream, (void **)ig_params, NULL);
+      if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG"))
+        fprintf(stderr, "conv igemm: launch %d (M %d N %d K %d k %d pad %d dil %d)\n",
+                (int)ig, M_i, N_i, K_i, ksize, padw, dilw);
+      if (ig == CUDA_SUCCESS)
+        return CUDNN_STATUS_SUCCESS;
+    }
+  }
+  CUdeviceptr col = 0;
+  cudnnStatus_t status = conv_gemm_scratch(handle, col_bytes, &col);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+  /* 2D 版本：rmvpe 的 Conv2d 栈（h = 128）在这种 im2col 上要写 1 GB 级的 col 缓冲，
+   * 同样把取数搬进内核。关掉：NVK_CUDNN_CONV_IGEMM=0。 */
+  {
+    const char *ig_off = getenv("NVK_CUDNN_CONV_IGEMM");
+    if (handle->conv2d_igemm && n == 1 && !(ig_off && ig_off[0] == '0') &&
+        conv->group_count == 1 && conv->mode == CUDNN_CROSS_CORRELATION &&
+        xd->data_type == CUDNN_DATA_FLOAT && yd->data_type == CUDNN_DATA_FLOAT &&
+        wd->data_type == CUDNN_DATA_FLOAT && M * K <= (int64_t)INT32_MAX) {
+      const int fh_i = wd->dimensions[2], fw_i = wd->dimensions[3];
+      const int sh_i = conv->stride[0], sw_i = conv->stride[1];
+      const int ph_i = conv->pre_padding[0], pw_i = conv->pre_padding[1];
+      const int oh_i = yd->h, ow_i = yd->w;
+      const int Mi2 = oh_i * ow_i, Ni2 = nf, Ki2 = (int)K;
+      const int ksz = fh_i * fw_i;
+      const float fa = *(const float *)alpha_ptr, fb = *(const float *)beta_ptr;
+      const int H_i = xd->h, W_i = xd->w;
+      const int dh_i = conv->dilation[0], dw_i = conv->dilation[1];
+      const void *dp[22] = {&x, &w, &y, &Mi2, &Ni2, &Ki2, &ksz, &pw_i,
+                            &H_i, &W_i, &oh_i, &ow_i, &fh_i, &fw_i,
+                            &sh_i, &sw_i, &ph_i, &pw_i, &dh_i, &dw_i, &fa, &fb};
+      /* 小 M（diffusion 的 UNet，M≈252）：128x64 tile 只出 2 个 row block，
+       * 40 个 SM 跑不满，改用 64x64 tile（同 kk 升序，逐位一致）。NVK_CUDNN_CONV_IGEMM_S=0 关闭。 */
+      const char *s2_off = getenv("NVK_CUDNN_CONV_IGEMM_S");
+      CUresult r2;
+      if (handle->conv2d_igemm_s && !(s2_off && s2_off[0] == '0') && Mi2 <= 512) {
+        r2 = cuLaunchKernel(handle->conv2d_igemm_s,
+                            ((unsigned int)Mi2 + 63u) / 64u,
+                            ((unsigned int)Ni2 + 63u) / 64u, 1,
+                            16, 16, 1, 0, (CUstream)handle->stream,
+                            (void **)dp, NULL);
+        if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG"))
+          fprintf(stderr, "conv igemm2s: launch %d (M %d N %d K %d fh %d fw %d s %d %d p %d %d d %d %d)\n",
+                  (int)r2, Mi2, Ni2, Ki2, fh_i, fw_i, sh_i, sw_i, ph_i, pw_i, dh_i, dw_i);
+        if (r2 == CUDA_SUCCESS)
+          return CUDNN_STATUS_SUCCESS;
+      }
+      r2 = cuLaunchKernel(handle->conv2d_igemm,
+                                   ((unsigned int)Mi2 + 127u) / 128u,
+                                   ((unsigned int)Ni2 + 63u) / 64u, 1,
+                                   16, 16, 1, 0, (CUstream)handle->stream,
+                                   (void **)dp, NULL);
+      if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG"))
+        fprintf(stderr, "conv igemm2: launch %d (M %d N %d K %d fh %d fw %d s %d %d p %d %d d %d %d)\n",
+                (int)r2, Mi2, Ni2, Ki2, fh_i, fw_i, sh_i, sw_i, ph_i, pw_i, dh_i, dw_i);
+      if (r2 == CUDA_SUCCESS)
+        return CUDNN_STATUS_SUCCESS;
+    }
+  }
+  struct timespec t0, t1, t2;
+  if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG"))
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+  status = cudnnIm2Col(handle, xd, x, wd, conv, (void *)(uintptr_t)col);
+  if (status != CUDNN_STATUS_SUCCESS) {
+    if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG"))
+      fprintf(stderr, "conv gemm: im2col failed status %d\n", (int)status);
+    return status;
+  }
+  if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG"))
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+
+  /* 每句柄的 cublas 句柄（nvk_cudnn_prepare_matmul 已按当前 stream 设好）；
+   * 原来是进程级 static 句柄，多线程各自 cuDNN 句柄并发 conv 时互相改
+   * stream，SGEMM 会提交到别的线程的流上。 */
+  cublasHandle_t blas = NULL;
+  status = nvk_cudnn_prepare_matmul(handle, &blas);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
+
+  const float alpha = *(const float *)alpha_ptr;
+  const float beta = *(const float *)beta_ptr;
+  for (int batch = 0; batch < n; ++batch) {
+    const float *col_batch =
+        (const float *)(uintptr_t)col + (size_t)batch * (size_t)M * (size_t)K;
+    float *y_batch = (float *)y + (size_t)batch * (size_t)nf * (size_t)M;
+    /* col 内存是 (M,K) 行主序 = (K,M) 列主序，w 内存是 (nf,K) 行主序 =
+     * (K,nf) 列主序，y 内存是 (nf,M) 行主序 = (M,nf) 列主序。 */
+    if (cublasSgemm_v2(blas, CUBLAS_OP_T, CUBLAS_OP_N, (int)M, nf, (int)K,
+                       &alpha, col_batch, (int)K, (const float *)w, (int)K,
+                       &beta, y_batch, (int)M) != CUBLAS_STATUS_SUCCESS)
+      return CUDNN_STATUS_INTERNAL_ERROR;
+  }
+  if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG")) {
+    cuStreamSynchronize((CUstream)handle->stream);
+    clock_gettime(CLOCK_MONOTONIC, &t2);
+    fprintf(stderr, "conv gemm: im2col %.3f ms total %.3f ms (M %lld K %lld nf %d)\n",
+            (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6,
+            (t2.tv_sec - t0.tv_sec) * 1e3 + (t2.tv_nsec - t0.tv_nsec) / 1e6,
+            (long long)M, (long long)K, nf);
+  }
+  return CUDNN_STATUS_SUCCESS;
+}
+
 static cudnnStatus_t execute_convolution(
     cudnnHandle_t handle, cudnnTensorDescriptor_t xd, cudnnFilterDescriptor_t wd,
     cudnnTensorDescriptor_t yd, cudnnConvolutionDescriptor_t conv,
@@ -3257,6 +3667,79 @@ static cudnnStatus_t execute_convolution(
   const uint64_t count = convolution_destination_count(xd, wd, yd, direction);
   if (!convolution_count_fits(count))
     return CUDNN_STATUS_NOT_SUPPORTED;
+  if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG")) {
+    fprintf(stderr,
+            "conv dbg: x rank %d %dx%dx%dx%d strides %d %d %d %d | y %d %dx%dx%dx%d "
+            "strides %d %d %d %d | w rank %d %dx%dx%dx%d | mode %d group %d dil %d %d "
+            "pad %d %d stride %d %d | dir %d mixed %d applicable %d\n",
+            xd->rank, xd->n, xd->c, xd->h, xd->w, xd->n_stride, xd->c_stride,
+            xd->h_stride, xd->w_stride, yd->rank, yd->n, yd->c, yd->h, yd->w,
+            yd->n_stride, yd->c_stride, yd->h_stride, yd->w_stride, wd->rank,
+            wd->dimensions[0], wd->dimensions[1], wd->dimensions[2],
+            wd->dimensions[3], conv->mode, conv->group_count, conv->dilation[0],
+            conv->dilation[1], conv->pre_padding[0], conv->pre_padding[1],
+            conv->stride[0], conv->stride[1], (int)direction, (int)mixed,
+            (int)conv_gemm_applicable(xd, wd, yd, conv));
+  }
+  if (direction == NVK_CUDNN_CONV_FORWARD &&
+      conv_gemm_applicable(xd, wd, yd, conv)) {
+    cudnnStatus_t fast = conv_gemm_forward(handle, xd, wd, yd, conv, x, w,
+                                           (void *)y, alpha, beta);
+    if (fast == CUDNN_STATUS_SUCCESS)
+      return fast;
+  }
+  if (direction == NVK_CUDNN_CONV_INPUT_GRADIENT && handle->conv1d_igemm_dx) {
+    /* ConvTranspose1d：dx[ci][i] = Σ_{co,kw} w[co][ci][kw] * dy[co][i*s - p0 + kw]，
+     * 直接在内核里按 stride 取 dy，省掉 col2im 那套缓冲。关掉：NVK_CUDNN_CONV_IGEMM=0。
+     * 内核假定：三个描述符都是 4D 紧凑 NCHW float、整块未折叠 stride 的标量 kernel
+     * 布局 —— 必须逐个校验（半精度/bf16、NHWC、带 padding 的非紧凑 c_stride、
+     * filter 通道数不匹配都要回退通用路径，不能让内核按错布局算）。 */
+    const char *ig_off = getenv("NVK_CUDNN_CONV_IGEMM");
+    const int kwsize = wd->dimensions[3];
+    const int ok = !(ig_off && ig_off[0] == '0') && xd->n == 1 && yd->n == 1 &&
+                   xd->h == 1 && yd->h == 1 && wd->dimensions[2] == 1 &&
+                   conv->group_count == 1 && conv->dilation[0] == 1 &&
+                   conv->dilation[1] == 1 && conv->mode == CUDNN_CROSS_CORRELATION &&
+                   conv->stride[0] == 1 && xd->data_type == CUDNN_DATA_FLOAT &&
+                   yd->data_type == CUDNN_DATA_FLOAT &&
+                   wd->data_type == CUDNN_DATA_FLOAT &&
+                   xd->rank == 4 && yd->rank == 4 && wd->rank == 4 &&
+                   xd->format == CUDNN_TENSOR_NCHW &&
+                   yd->format == CUDNN_TENSOR_NCHW &&
+                   wd->format == CUDNN_TENSOR_NCHW &&
+                   xd->w_stride == 1 && yd->w_stride == 1 &&
+                   xd->c_stride == xd->w && yd->c_stride == yd->w &&
+                   wd->dimensions[0] == yd->c && wd->dimensions[1] == xd->c;
+    if (ok) {
+      const float fa = *(const float *)alpha, fb = *(const float *)beta;
+      /* cudnnConvolutionBackwardData 传进来：xd/x 是 dx（目标），yd/y 是 dy（源），
+       * wd/w 是 filter；所以内核参数 A 取 y（dy）、输出取 x（dx），M/N 从 xd（dx）取：
+       * dx[ci][i] = Σ_{co,kw} w[co][ci][kw] * dy[co][i*stride - pad + kw]，
+       * xd->w = dx 宽度（M）、xd->c = dx 通道（N）、yd->c = dy 通道、yd->w = dy 宽度。 */
+      const int Mi = xd->w, Ni = xd->c, Ki = (int)((long)yd->c * kwsize);
+      const int st = conv->stride[1], p0 = conv->pre_padding[1];
+      const int ndy = yd->c, ndypos = yd->w;
+      const void *dp[13] = {&y, &w, &x, &Mi, &Ni, &Ki, &kwsize, &p0,
+                            &st, &ndy, &ndypos, &fa, &fb};
+      CUresult r = cuLaunchKernel(handle->conv1d_igemm_dx,
+                                  ((unsigned int)Mi + 127u) / 128u,
+                                  ((unsigned int)Ni + 63u) / 64u, 1,
+                                  16, 16, 1, 0, (CUstream)handle->stream,
+                                  (void **)dp, NULL);
+      if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG")) {
+        float hx[3] = {0}, hy[3] = {0};
+        cuMemcpyDtoH_v2(hx, (CUdeviceptr)(uintptr_t)x, sizeof(hx));
+        cuMemcpyDtoH_v2(hy, (CUdeviceptr)(uintptr_t)y, sizeof(hy));
+        fprintf(stderr, "conv igdx ptr x %p y %p | x0 %g %g %g | y0 %g %g %g\n",
+                x, y, hx[0], hx[1], hx[2], hy[0], hy[1], hy[2]);
+        fprintf(stderr, "conv igdx: r %d a %.3f b %.3f dxc %d dxw %d dyc %d dyw %d w %dx%dx%dx%d pad %d st %d\n",
+                (int)r, fa, fb, xd->c, xd->w, yd->c, yd->w, wd->dimensions[0],
+                wd->dimensions[1], wd->dimensions[2], wd->dimensions[3], p0, st);
+      }
+      if (r == CUDA_SUCCESS)
+        return CUDNN_STATUS_SUCCESS;
+    }
+  }
   return launch_conv_kernel(handle, x, w, y, xd, wd, yd, conv, alpha, beta,
                             direction, count);
 }

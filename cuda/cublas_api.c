@@ -116,6 +116,8 @@ struct cublasContext {
     CUfunction gemm_tiled;   /* optional: shared-memory tiled entry, same cubin */
     CUfunction gemm_tiled_batched;  /* optional: same tile, blockIdx.z picks the matrix */
     CUfunction gemm_tiled_bat64;    /* optional: 64x64 tile for m,n <= 64 (band attention) */
+    CUfunction gemm_tiled_m64;      /* optional: 64x64 tile, single GEMM with m <= 64 and wide n */
+    CUfunction gemm_tiled_tall;     /* optional: 256x64 tile, 8x8 acc, n <= 64 (hifigan convs) */
     CUfunction gemm_hmma;    /* optional: f16 tensor-core entry, from the cublaslt cubin */
     CUfunction gemm_hmma_batched;  /* one launch for a whole strided batch */
     CUfunction gemm_hmma64;  /* optional: 128x64 variant of the same letter */
@@ -1776,6 +1778,17 @@ cublasCreate_v2(cublasHandle_t *handle_out)
         if (cuModuleGetFunction(&tiled_bat64, handle->module,
                                 GEMM_TILED_KERNEL_NAME "_bat64") == CUDA_SUCCESS)
             handle->gemm_tiled_bat64 = tiled_bat64;
+        /* Optional: 64-row tile for a single GEMM whose m fits in 64 but n is wide
+         * (the vocoder's small-channel convolutions), where the 128-row tile
+         * spends half its FMAs past the last row. */
+        CUfunction tiled_m64 = NULL;
+        if (cuModuleGetFunction(&tiled_m64, handle->module,
+                                GEMM_TILED_KERNEL_NAME "_m64") == CUDA_SUCCESS)
+            handle->gemm_tiled_m64 = tiled_m64;
+        CUfunction tiled_tall = NULL;
+        if (cuModuleGetFunction(&tiled_tall, handle->module,
+                                GEMM_TILED_KERNEL_NAME "_tall") == CUDA_SUCCESS)
+            handle->gemm_tiled_tall = tiled_tall;
     }
     if (driver_result != CUDA_SUCCESS) {
         if (handle->module)
@@ -2496,6 +2509,27 @@ submit_gemm(const struct gemm_plan *plan,
             threads, 1, 1, 0, (CUstream)plan->handle->stream,
             parameters, NULL));
     }
+    if (plan->handle->gemm_tiled_m64 && plan->n > 64 &&
+        plan->m > 0 && plan->m <= 64 && kernel_k >= 16 &&
+        (uint64_t)plan->m * (uint64_t)plan->n * (uint64_t)kernel_k >= 262144u &&
+        getenv("NVK_CUBLAS_M64TILE") == NULL) {
+        return map_driver_error(cuLaunchKernel(
+            plan->handle->gemm_tiled_m64,
+            ((unsigned int)plan->m + 63u) / 64u,
+            ((unsigned int)plan->n + 63u) / 64u, 1,
+            16, 8, 1, 0, (CUstream)plan->handle->stream, parameters, NULL));
+    }
+    if (plan->handle->gemm_tiled_tall && plan->n <= 64 && plan->n > 0 &&
+        plan->m >= 256 && kernel_k >= 16 &&
+        (uint64_t)plan->m * (uint64_t)plan->n * (uint64_t)kernel_k >= 262144u &&
+        plan->m <= (int)(65535 * 256) &&
+        getenv("NVK_CUBLAS_TALL") != NULL) {
+        return map_driver_error(cuLaunchKernel(
+            plan->handle->gemm_tiled_tall,
+            ((unsigned int)plan->m + 255u) / 256u,
+            ((unsigned int)plan->n + 63u) / 64u, 1,
+            8, 32, 1, 0, (CUstream)plan->handle->stream, parameters, NULL));
+    }
     if (plan->handle->gemm_tiled && kernel_k >= 16 &&
         (uint64_t)plan->m * (uint64_t)plan->n * (uint64_t)kernel_k >= 262144u &&
         plan->m <= (int)(65535 * GEMM_TILED_TILE_M) &&
@@ -2550,8 +2584,13 @@ batch_device_pointer(CUdeviceptr base,
     uint64_t byte_offset;
     uint64_t index = (uint64_t)batch_index;
 
-    if (!pointer_out || stride == 0 || batch_index < 0 || element_size == 0)
+    if (!pointer_out || batch_index < 0 || element_size == 0)
         return false;
+    /* stride == 0 是合法的广播语义：所有 batch 都指向同一块矩阵。 */
+    if (stride == 0) {
+        *pointer_out = base;
+        return true;
+    }
     if (stride < 0)
         stride_elements = (uint64_t)(-(stride + 1)) + 1u;
     else
@@ -2695,7 +2734,11 @@ gemm_strided_batched_ex(cublasHandle_t candidate,
                           &scope);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
-    if (batch_count < 0 || stride_a == 0 || stride_b == 0 || stride_c == 0)
+    /* cuBLAS 允许 A/B 的 batch 步长为 0，表示"所有 batch 复用同一块矩阵"
+     * （PyTorch 的 batch 广播就是这么传的：bmm(x[b,h,l,d], y[1,1,d,m])）。
+     * 之前这里把 0 当成非法值，直接返回 INVALID_VALUE，凡是带广播 batch 的
+     * matmul/einsum 都会失败。C 的步长为 0 仍然拒绝（多 batch 写同一块结果）。 */
+    if (batch_count < 0 || stride_a < 0 || stride_b < 0 || stride_c == 0)
         return CUBLAS_STATUS_INVALID_VALUE;
     if (batch_count == 0 || plan.no_op)
         return CUBLAS_STATUS_SUCCESS;
@@ -2912,7 +2955,7 @@ cublasGemmEx(cublasHandle_t handle,
 {
     cublasComputeType_t compute;
     if (!gemm_ex_compute_type(compute_type, &compute))
-        return CUBLAS_STATUS_NOT_SUPPORTED;
+        return CUBLAS_STATUS_INVALID_VALUE;
     return gemm_ex(handle, transa, transb, m, n, k,
                    alpha, a, a_type, lda, b, b_type, ldb,
                    beta, c, c_type, ldc, compute, algorithm);
@@ -2985,7 +3028,7 @@ cublasGemmStridedBatchedEx(cublasHandle_t handle,
 {
     cublasComputeType_t compute;
     if (!gemm_ex_compute_type(compute_type, &compute))
-        return CUBLAS_STATUS_NOT_SUPPORTED;
+        return CUBLAS_STATUS_INVALID_VALUE;
     return gemm_strided_batched_ex(handle, transa, transb, m, n, k,
                                    alpha, a, a_type, lda, stride_a,
                                    b, b_type, ldb, stride_b,
@@ -3042,10 +3085,10 @@ dgemm_batch_range(CUdeviceptr base,
     uint64_t offset_elements;
     size_t offset_bytes;
 
-    if (!range_start || !range_bytes || batch_count <= 0 || matrix_bytes == 0 ||
-        (batch_count > 1 && stride == 0))
+    if (!range_start || !range_bytes || batch_count <= 0 || matrix_bytes == 0)
         return false;
-    if (batch_count == 1) {
+    /* stride == 0：所有 batch 指向同一块矩阵（广播），范围就是这一块。 */
+    if (batch_count == 1 || stride == 0) {
         *range_start = base;
         *range_bytes = matrix_bytes;
         return true;
@@ -3105,7 +3148,11 @@ prepare_dgemm(cublasHandle_t candidate,
         (transb != CUBLAS_OP_N && transb != CUBLAS_OP_T && transb != CUBLAS_OP_C) ||
         m < 0 || n < 0 || k < 0 || batch_count < 0)
         return CUBLAS_STATUS_INVALID_VALUE;
-    if (strided && (stride_a == 0 || stride_b == 0 || stride_c == 0))
+    /* cuBLAS 语义：A/B 的 batch 步长为 0 表示所有 batch 复用同一块矩阵（广播，
+     * PyTorch 的 expand 视图 bmm 就是这样传的，fp32/fp64/complex 都走 strided
+     * batched）；C 的步长 0 仍拒绝（多 batch 写同一块结果）。负步长继续由
+     * dgemm_batch_range 支持。 */
+    if (strided && stride_c == 0)
         return CUBLAS_STATUS_INVALID_VALUE;
 
     memset(plan, 0, sizeof(*plan));
@@ -3399,10 +3446,10 @@ complex_batch_range(CUdeviceptr base,
     size_t offset_bytes;
 
     if (!range_start || !range_bytes || batch_count <= 0 ||
-        element_size == 0 || matrix_bytes == 0 ||
-        (batch_count > 1 && stride == 0))
+        element_size == 0 || matrix_bytes == 0)
         return false;
-    if (batch_count == 1) {
+    /* stride == 0：同 dgemm_batch_range，广播复用同一块矩阵。 */
+    if (batch_count == 1 || stride == 0) {
         *range_start = base;
         *range_bytes = matrix_bytes;
         return true;
@@ -3461,7 +3508,9 @@ prepare_complex_gemm(cublasHandle_t candidate,
         (transb != CUBLAS_OP_N && transb != CUBLAS_OP_T && transb != CUBLAS_OP_C) ||
         m < 0 || n < 0 || k < 0 || batch_count < 0)
         return CUBLAS_STATUS_INVALID_VALUE;
-    if (strided && (stride_a == 0 || stride_b == 0 || stride_c == 0))
+    /* 同 prepare_dgemm：A/B 步长 0 是广播语义，C 的 0 仍拒绝；负步长（测试
+     * cublas_complex_gemm_gpu 覆盖）保持允许。 */
+    if (strided && stride_c == 0)
         return CUBLAS_STATUS_INVALID_VALUE;
 
     memset(plan, 0, sizeof(*plan));
@@ -4913,11 +4962,14 @@ gemv_strided_batched_impl(cublasHandle_t candidate,
 
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
+    /* A / x 的 batch 步长为 0 合法：所有 batch 复用同一矩阵/向量（广播语义，
+     * 与 gemm 的 A/B stride 0 一致）；y 的步长为 0 会让多个 batch 写同一块
+     * 输出（gemv_strided_outputs_overlap 之前也会除零），仍然拒绝。 */
     if (!dispatch || element_size == 0 ||
         (trans != CUBLAS_OP_N && trans != CUBLAS_OP_T && trans != CUBLAS_OP_C) ||
         m < 0 || n < 0 || lda < (m > 1 ? m : 1) ||
         incx == 0 || incy == 0 || !alpha || !beta || batch_count < 0 ||
-        stride_a == 0 || stride_x == 0 || stride_y == 0)
+        stride_y == 0)
         return CUBLAS_STATUS_INVALID_VALUE;
 
     if (batch_count == 0)
@@ -5631,7 +5683,7 @@ cublasGemmBatchedEx(cublasHandle_t candidate,
     cublas_handle_scope scope __attribute__((cleanup(release_handle_scope))) = {0};
 
     if (!gemm_ex_compute_type(compute_type, &compute))
-        return CUBLAS_STATUS_NOT_SUPPORTED;
+        return CUBLAS_STATUS_INVALID_VALUE;
     status = prepare_gemm(candidate, transa, transb, m, n, k,
                           alpha, a_type, lda, b_type, ldb,
                           beta, c_type, ldc, compute, algorithm, &plan,

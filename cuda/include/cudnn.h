@@ -575,11 +575,13 @@ typedef enum {
   CUDNN_FWD_MODE_TRAINING = 1
 } cudnnForwardMode_t;
 
-/* Legacy RNN weight queries and forward execution. The current execution
- * subset accepts FP32, one-layer, unidirectional, unprojected LSTM inference
- * and training, plus vanilla TANH inference, with the standard algorithm and
- * double bias. Unsupported configurations return CUDNN_STATUS_NOT_SUPPORTED
- * before writing device outputs. */
+/* Legacy RNN weight queries and forward execution. The execution subset
+ * accepts FP32, unprojected LSTM/GRU/RELU/TANH with any layer count and
+ * uni/bidirectional directions, double bias, and the standard, persistent
+ * static and persistent-static-small-H algorithms, plus single-layer
+ * unidirectional TANH persistent-dynamic inference. Unsupported
+ * configurations return CUDNN_STATUS_NOT_SUPPORTED before writing device
+ * outputs. */
 CUDNNAPI cudnnStatus_t CUDNNWINAPI
 cudnnGetRNNWeightSpaceSize(cudnnHandle_t handle,
                            cudnnRNNDescriptor_t rnn_desc,
@@ -610,9 +612,10 @@ cudnnRNNForward(cudnnHandle_t handle, cudnnRNNDescriptor_t rnn_desc,
                 size_t work_space_size, void *work_space,
                 size_t reserve_space_size, void *reserve_space);
 
-/* cuDNN 9.28.1 RNN backward v8 ABI. The supported FP32 single-layer
- * unidirectional LSTM path requires BackwardData before BackwardWeights;
- * backward-data writes gate deltas into the training reserve. */
+/* cuDNN 9.28.1 RNN backward v8 ABI. The FP32 unprojected LSTM/GRU/RELU/TANH
+ * paths support arbitrary layer counts and uni/bidirectional directions;
+ * BackwardData must run before BackwardWeights, and backward-data writes gate
+ * deltas into the training reserve. */
 typedef enum {
   CUDNN_WGRAD_MODE_ADD = 0,
   CUDNN_WGRAD_MODE_SET = 1

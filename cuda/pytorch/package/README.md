@@ -40,7 +40,7 @@ torch 与 CUDA 库 ABI 耦合紧：torch 必须链接到构建它那一轮 `driv
 - 本包 `VERSION` 记录该轮 `libcuda_nvk` 的期望 SHA256（`stage-pytorch.sh` 从 targets 读），
   发版前与 userland 包内 `lib/libcuda_nvk.dylib` 的实际 SHA 对照
 
-`kernels/`（94 个 sm_75 cubin）同样随 userland 包走：库按
+`kernels/`（95 个 sm_75 cubin）同样随 userland 包走：库按
 `<库所在目录>/../share/nvk-cuda/kernels/<子目录>/<名>.sm_75.cubin` 查找（安装布局下即
 `/Library/SkyOneCode/cuda-sm75/lib/../share/nvk-cuda/kernels`），缺了不报错、静默降级。
 

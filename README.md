@@ -4,11 +4,11 @@
 
 | | |
 |---|---|
-| CUDA 用户态 | 13 个 CUDA 兼容库（Runtime / Driver / cuBLAS / cuBLASLt / cuFFT / cuRAND / cuDNN / cuSPARSE / cuSOLVER / cuPTI / NVRTC / NVVM / nvJitLink）+ 94 个 sm_75 设备内核，含运行时 CUDA C 编译（NVRTC）与 PTX JIT 加载 |
+| CUDA 用户态 | 13 个 CUDA 兼容库（Runtime / Driver / cuBLAS / cuBLASLt / cuFFT / cuRAND / cuDNN / cuSPARSE / cuSOLVER / cuPTI / NVRTC / NVVM / nvJitLink）+ 95 个 sm_75 设备内核，含运行时 CUDA C 编译（NVRTC）与 PTX JIT 加载 |
 | 推理 | llama.cpp b12921 + sm_75 CUDA 后端（`libggml-cuda`），四件工具：llama-infer / llama-server / llama-cli / llama-bench |
 | 深度学习 | PyTorch 2.8 全量构建：linalg 验收 **22/22**（含 slogdet / pinv）、跨 dtype elementwise **11/11**、NVRTC jiterator 链路全通（构建配方见 [`cuda/pytorch/`](cuda/pytorch/README.md)） |
 | 实测 | Qwen3-8B Q4_K_M `-ngl 99`：提示处理 **804** tokens/s、生成 **33** tokens/s（llama-bench pp512 / tg128） |
-| 自检 | GPU 冒烟 vector_add / cublaslt / gemm_ex / batched 全过（4/12/62/6） |
+| 自检 | GPU 冒烟 vector_add / cublaslt / gemm_ex / batched 全过（4/12/67/6） |
 
 ## 与上游（GeekAudio）的差异
 
@@ -49,7 +49,7 @@ llama-server -m /path/to/model.gguf --port 8080   # 本地 API
 
 | 显卡 | CUDA 目标 | 支持状态 |
 | --- | --- | --- |
-| RTX 20 系（Turing，sm_75） | `sm_75` | **本树目标**：13 库 + 94 内核真机全量验证（llama.cpp 与 PyTorch 双应用） |
+| RTX 20 系（Turing，sm_75） | `sm_75` | **本树目标**：13 库 + 95 内核真机全量验证（llama.cpp 与 PyTorch 双应用） |
 | RTX 3080 / 4060 Ti / 50 系 等 | `sm_86` / `sm_89` / `sm_120` | 上游 profile，见 [原版 README](docs/UPSTREAM-README.md) 的支持表 |
 
 其他 GGUF 模型、量化格式与上下文长度需按配置验证，Ollama 需单独验证 CUDA 后端。
