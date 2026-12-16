@@ -1,5 +1,5 @@
 /*
- * RTX numerical regression for the official cuDNN 9.28.1 medium FFT causal
+ * RTX numerical regression for the official cuDNN 9.29.0 medium FFT causal
  * forward ABI. Shape B=2,D=3,L=256,K=128 exercises two overlap-add tiles,
  * channel/batch strides, first/last samples, and stream selection.
  */
@@ -109,8 +109,8 @@ static void run_regression(void) {
   copy_to_device(device_weight, weight, WEIGHT_COUNT);
   copy_to_device(device_cold_weight, cold_weight, kColdWeightCount);
 
-  if (cudnnGetVersion() != 92801)
-    fail("cuDNN version", "fixture requires version 9.28.1");
+  if (cudnnGetVersion() != 92900)
+    fail("cuDNN version", "fixture requires version 9.29.0");
   CUDNN(cudnnFFTCausalConv1dForward(stream0, device_x, device_weight,
                                     device_y0, BATCH, DIM, SEQ_LEN,
                                     KERNEL_SIZE, CUDNN_DATA_FLOAT));

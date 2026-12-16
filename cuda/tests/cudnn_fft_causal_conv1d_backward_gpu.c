@@ -118,8 +118,8 @@ static void run_regression(void) {
   copy_to_device(device_dx, actual_dx, ELEMENTS);
   copy_to_device(device_dweight, actual_dw, WEIGHTS);
 
-  if (cudnnGetVersion() != 92801)
-    fail("cuDNN version", "fixture requires version 9.28.1");
+  if (cudnnGetVersion() != 92900)
+    fail("cuDNN version", "fixture requires version 9.29.0");
   cudaGraph_t cold_graph = NULL;
   CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
   expect_cudnn(cudnnFFTCausalConv1dBackward(

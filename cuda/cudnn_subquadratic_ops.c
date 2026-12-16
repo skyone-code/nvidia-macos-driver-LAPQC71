@@ -18,7 +18,7 @@
 
 #define NVK_CUDNN_CAUSAL_KERNEL_ENV "NVK_CUDNN_CAUSAL_CONV1D_CUBIN"
 #define NVK_CUDNN_CAUSAL_MAX_ELEMENTS UINT64_C(0x80000000)
-#define NVK_CUDNN_CAUSAL_VERSION ((size_t)92801)
+#define NVK_CUDNN_CAUSAL_VERSION ((size_t)92900)
 
 struct causal_module_cache {
   CUcontext context;

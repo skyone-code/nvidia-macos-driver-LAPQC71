@@ -145,7 +145,7 @@ def check_bf16_backend_selection():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("torch_prefix", type=pathlib.Path)
-    parser.add_argument("--cudnn-version", type=int, default=92801)
+    parser.add_argument("--cudnn-version", type=int, default=92900)
     data_types = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
     parser.add_argument("--dtype", choices=data_types, default="fp32",
                         help="Data tensor type. Parameters and statistics use FP32.")

@@ -10,7 +10,7 @@
 #include <unistd.h>
 
 #define NVK_CUDNN_LAST_ERROR_CAPACITY 1024u
-#define NVK_CUDNN_CALLBACK_ABI_VERSION 92801u
+#define NVK_CUDNN_CALLBACK_ABI_VERSION 92900u
 
 static _Thread_local char nvk_cudnn_last_error[NVK_CUDNN_LAST_ERROR_CAPACITY];
 static _Thread_local int nvk_cudnn_callback_active;

@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-static size_t mock_cudnn_version = 92801;
+static size_t mock_cudnn_version = 92900;
 static cudnnStatus_t last_recorded_status = CUDNN_STATUS_SUCCESS;
 static unsigned record_count;
 
@@ -20,7 +20,7 @@ void nvk_cudnn_error_record(cudnnStatus_t status, const char *operation,
 int main(void) {
   if (cudnnSubquadraticOpsVersionCheck() != CUDNN_STATUS_SUCCESS ||
       last_recorded_status != CUDNN_STATUS_SUCCESS || record_count != 1) {
-    fputs("cuDNN 9.28.1 version check failed\n", stderr);
+    fputs("cuDNN 9.29.0 version check failed\n", stderr);
     return EXIT_FAILURE;
   }
 
@@ -33,6 +33,6 @@ int main(void) {
     return EXIT_FAILURE;
   }
 
-  puts("causal convolution version check passed (9.28.1 and mismatch)");
+  puts("causal convolution version check passed (9.29.0 and mismatch)");
   return EXIT_SUCCESS;
 }

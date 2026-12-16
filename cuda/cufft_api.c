@@ -20,7 +20,7 @@
 
 #define CUFFT_KERNEL_ENV "NVK_CUFFT_CUBIN"
 #define CUFFT_BLOCK_SIZE 128u
-#define CUFFT_MAX_FALLBACK_LENGTH 512u
+#define CUFFT_MAX_FALLBACK_LENGTH 4096u
 
 /* Public wrappers serialize all plan/context registry access. Rename the
  * implementation entrypoints before their definitions so internal API
@@ -348,10 +348,11 @@ static bool layout_span_elements(int batch, int distance, int count,
 {
     if (batch <= 0 || distance <= 0 || count <= 0 || stride <= 0)
         return false;
+    /* cuFFT layouts may interleave batches (for example row-major column
+     * transforms where istride > idist), so distance need not cover a whole
+     * batch span. The bounding span is always the farthest element touched. */
     uint64_t row_span = (uint64_t)(unsigned int)(count - 1) *
                         (uint64_t)(unsigned int)stride + 1u;
-    if (batch > 1 && (uint64_t)(unsigned int)distance < row_span)
-        return false;
     uint64_t last_batch = (uint64_t)(unsigned int)(batch - 1) *
                           (uint64_t)(unsigned int)distance;
     if (last_batch > UINT64_MAX - row_span)

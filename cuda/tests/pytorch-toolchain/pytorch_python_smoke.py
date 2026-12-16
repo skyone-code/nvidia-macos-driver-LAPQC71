@@ -561,7 +561,7 @@ def check_classic_blas_workers():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("torch_prefix", type=pathlib.Path)
-    parser.add_argument("--cudnn-version", type=int, default=92801)
+    parser.add_argument("--cudnn-version", type=int, default=92900)
     checks = {
         "vectors": check_vectors,
         "autograd": check_autograd,

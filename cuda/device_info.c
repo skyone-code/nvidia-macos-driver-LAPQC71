@@ -268,6 +268,38 @@ cuDeviceGetAttribute(int *value, CUdevice_attribute attribute, CUdevice device)
         *value = (int)optin_limit;
         return CUDA_SUCCESS;
     }
+    case CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR: {
+        const unsigned sm = geforce_sm(&properties);
+        if (!sm)
+            return CUDA_ERROR_NOT_SUPPORTED;
+        *value = sm == 75 ? 1024 : 1536;
+        return CUDA_SUCCESS;
+    }
+    case CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR: {
+        const unsigned sm = geforce_sm(&properties);
+        if (!sm)
+            return CUDA_ERROR_NOT_SUPPORTED;
+        *value = sm == 75 ? 16 : sm == 80 ? 32 : sm == 86 ? 16 : sm == 89 ? 24 : 32;
+        return CUDA_SUCCESS;
+    }
+    case CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK:
+    case CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR:
+        if (!geforce_sm(&properties))
+            return CUDA_ERROR_NOT_SUPPORTED;
+        *value = 65536;
+        return CUDA_SUCCESS;
+    case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: {
+        const unsigned sm = geforce_sm(&properties);
+        if (!sm)
+            return CUDA_ERROR_NOT_SUPPORTED;
+        *value = sm == 75 ? 64 * 1024 : sm == 80 ? 164 * 1024 : 100 * 1024;
+        return CUDA_SUCCESS;
+    }
+    case CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK:
+        if (!geforce_sm(&properties))
+            return CUDA_ERROR_NOT_SUPPORTED;
+        *value = 0;
+        return CUDA_SUCCESS;
     case CU_DEVICE_ATTRIBUTE_WARP_SIZE:
         *value = 32;
         return CUDA_SUCCESS;

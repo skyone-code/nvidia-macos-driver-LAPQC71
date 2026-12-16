@@ -89,7 +89,7 @@ int main(void)
   CHECK(capture.calls == 1u);
   CHECK(capture.status == CUDNN_STATUS_BAD_PARAM_NULL_POINTER);
   CHECK(capture.reentrant_status == CUDNN_STATUS_BAD_PARAM_NULL_POINTER);
-  CHECK(capture.version == 92801u);
+  CHECK(capture.version == 92900u);
   CHECK(capture.time_sec > 0u);
   CHECK(capture.time_usec < 1000000u);
   CHECK(capture.pid > 0u);

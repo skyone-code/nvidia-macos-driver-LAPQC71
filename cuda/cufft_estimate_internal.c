@@ -5,7 +5,7 @@
 #include <limits.h>
 #include <string.h>
 
-#define CUFFT_MAX_FALLBACK_LENGTH 512
+#define CUFFT_MAX_FALLBACK_LENGTH 4096u
 
 static bool is_double_precision(cufftType type)
 {
@@ -158,8 +158,7 @@ static bool layout_span_elements(int batch, int distance, int count,
         return false;
     const uint64_t row_span = (uint64_t)(unsigned int)(count - 1) *
                               (uint64_t)(unsigned int)stride + 1u;
-    if (batch > 1 && (uint64_t)(unsigned int)distance < row_span)
-        return false;
+    /* Interleaved batches (istride > idist) are valid cuFFT layouts. */
     const uint64_t last_batch = (uint64_t)(unsigned int)(batch - 1) *
                                 (uint64_t)(unsigned int)distance;
     if (last_batch > UINT64_MAX - row_span)

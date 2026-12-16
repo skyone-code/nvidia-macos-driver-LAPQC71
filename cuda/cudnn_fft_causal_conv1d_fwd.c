@@ -19,7 +19,7 @@
 
 #define NVK_CUDNN_FFT_CAUSAL_CUBIN_ENV "NVK_CUDNN_FFT_CAUSAL_CONV1D_CUBIN"
 #define NVK_CUDNN_FFT_CAUSAL_MAX_ELEMENTS UINT64_C(0x80000000)
-#define NVK_CUDNN_FFT_CAUSAL_VERSION ((size_t)92801)
+#define NVK_CUDNN_FFT_CAUSAL_VERSION ((size_t)92900)
 
 struct fft_causal_module_cache {
   CUcontext context;

@@ -53,16 +53,16 @@ static int test_rank_three_tensor(void) {
 
 int main(void) {
   int value = -1;
-  CHECK(cudnnGetVersion() == 92801, "cuDNN ABI version");
+  CHECK(cudnnGetVersion() == 92900, "cuDNN ABI version");
   CHECK(cudnnGetMaxDeviceVersion() == 860, "native sm_86 limit");
   CHECK(cudnnGetProperty(MAJOR_VERSION, &value) == CUDNN_STATUS_SUCCESS &&
             value == 9,
         "major version property");
   CHECK(cudnnGetProperty(MINOR_VERSION, &value) == CUDNN_STATUS_SUCCESS &&
-            value == 28,
+            value == 29,
         "minor version property");
   CHECK(cudnnGetProperty(PATCH_LEVEL, &value) == CUDNN_STATUS_SUCCESS &&
-            value == 1,
+            value == 0,
         "patch version property");
   value = 77;
   CHECK(cudnnGetProperty((libraryPropertyType)3, &value) ==
