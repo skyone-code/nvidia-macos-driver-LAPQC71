@@ -162,6 +162,19 @@ typedef enum cublasLtMatmulPreferenceAttributes_t {
     CUBLASLT_MATMUL_PREF_IMPL_MASK = 12
 } cublasLtMatmulPreferenceAttributes_t;
 
+typedef enum cublasLtMatmulAlgoConfigAttributes_t {
+    CUBLASLT_ALGO_CONFIG_ID = 0,
+    CUBLASLT_ALGO_CONFIG_TILE_ID = 1,
+    CUBLASLT_ALGO_CONFIG_SPLITK_NUM = 2,
+    CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME = 3,
+    CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING = 4,
+    CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION = 5,
+    CUBLASLT_ALGO_CONFIG_STAGES_ID = 6,
+    CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID = 7,
+    CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID = 8,
+    CUBLASLT_ALGO_CONFIG_CLUSTER_SCHEDULING_POLICY = 9
+} cublasLtMatmulAlgoConfigAttributes_t;
+
 typedef struct cublasLtMatmulHeuristicResult_t {
     cublasLtMatmulAlgo_t algo;
     size_t workspaceSize;
@@ -225,6 +238,21 @@ cublasStatus_t CUBLASWINAPI cublasLtMatmulAlgoGetHeuristic(cublasLtHandle_t ligh
                                                             int requestedAlgoCount,
                                                             cublasLtMatmulHeuristicResult_t heuristicResultsArray[],
                                                             int *returnAlgoCount);
+
+cublasStatus_t CUBLASWINAPI cublasLtMatmulAlgoCheck(cublasLtHandle_t lightHandle,
+                                                    cublasLtMatmulDesc_t operationDesc,
+                                                    cublasLtMatrixLayout_t Adesc,
+                                                    cublasLtMatrixLayout_t Bdesc,
+                                                    cublasLtMatrixLayout_t Cdesc,
+                                                    cublasLtMatrixLayout_t Ddesc,
+                                                    const cublasLtMatmulAlgo_t *algo,
+                                                    cublasLtMatmulHeuristicResult_t *result);
+
+cublasStatus_t CUBLASWINAPI cublasLtMatmulAlgoConfigSetAttribute(
+    cublasLtMatmulAlgo_t *algo,
+    cublasLtMatmulAlgoConfigAttributes_t attribute,
+    const void *buf,
+    size_t sizeInBytes);
 
 cublasStatus_t CUBLASWINAPI cublasLtMatmul(cublasLtHandle_t lightHandle,
                                            cublasLtMatmulDesc_t computeDesc,

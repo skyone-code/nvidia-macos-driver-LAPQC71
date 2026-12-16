@@ -271,6 +271,8 @@ hmma_tile_body_wide(const nvk_cublaslt_gemm_params &params)
         ? params.bias + (uint64_t)batch * params.bias_batch_stride : d;
     const uint32_t e_ctype = e_want_c ? params.c_type : params.d_type;
     const uint32_t e_btype = e_has_bias ? params.bias_type : params.d_type;
+    const int e_full = (row0 + 128u <= params.m) &&
+                       (col0 + 128u <= params.n);
 
 #define HMMA_STORE(ROW, COL, ACC)                                             \
     do {                                                                      \
@@ -279,9 +281,9 @@ hmma_tile_body_wide(const nvk_cublaslt_gemm_params &params)
         const int e_ok = e_row < params.m && e_col < params.n;                \
         const uint64_t e_cs = e_ok ? e_row * params.c_row_stride +            \
                                      e_col * params.c_col_stride : 0u;       \
-        const float e_prev = nvk_gemm_load(e_cbase, e_cs, e_ctype);           \
-        const float e_in = e_alpha * (ACC);                                   \
-        float e_v = e_want_c ? (e_beta * e_prev + e_in) : e_in;               \
+        float e_v = e_alpha * (ACC);                                          \
+        if (e_want_c)                                                         \
+            e_v += e_beta * nvk_gemm_load(e_cbase, e_cs, e_ctype);            \
         if (e_has_bias)                                                       \
             e_v += nvk_gemm_load(e_bbase, e_ok ? e_row : 0u, e_btype);        \
         if (e_want_relu) e_v = e_v < 0.0f ? 0.0f : e_v;                       \
@@ -291,39 +293,96 @@ hmma_tile_body_wide(const nvk_cublaslt_gemm_params &params)
                             params.d_type, e_v);                                \
     } while (0)
 
-    HMMA_STORE(warp_m + 0u + frag_row, warp_n + 0u + frag_col, acc00_0);
-    HMMA_STORE(warp_m + 0u + frag_row, warp_n + 0u + frag_col + 1u, acc00_1);
-    HMMA_STORE(warp_m + 0u + frag_row + 8u, warp_n + 0u + frag_col, acc00_2);
-    HMMA_STORE(warp_m + 0u + frag_row + 8u, warp_n + 0u + frag_col + 1u, acc00_3);
-    HMMA_STORE(warp_m + 0u + frag_row, warp_n + 8u + frag_col, acc01_0);
-    HMMA_STORE(warp_m + 0u + frag_row, warp_n + 8u + frag_col + 1u, acc01_1);
-    HMMA_STORE(warp_m + 0u + frag_row + 8u, warp_n + 8u + frag_col, acc01_2);
-    HMMA_STORE(warp_m + 0u + frag_row + 8u, warp_n + 8u + frag_col + 1u, acc01_3);
-    HMMA_STORE(warp_m + 0u + frag_row, warp_n + 16u + frag_col, acc02_0);
-    HMMA_STORE(warp_m + 0u + frag_row, warp_n + 16u + frag_col + 1u, acc02_1);
-    HMMA_STORE(warp_m + 0u + frag_row + 8u, warp_n + 16u + frag_col, acc02_2);
-    HMMA_STORE(warp_m + 0u + frag_row + 8u, warp_n + 16u + frag_col + 1u, acc02_3);
-    HMMA_STORE(warp_m + 0u + frag_row, warp_n + 24u + frag_col, acc03_0);
-    HMMA_STORE(warp_m + 0u + frag_row, warp_n + 24u + frag_col + 1u, acc03_1);
-    HMMA_STORE(warp_m + 0u + frag_row + 8u, warp_n + 24u + frag_col, acc03_2);
-    HMMA_STORE(warp_m + 0u + frag_row + 8u, warp_n + 24u + frag_col + 1u, acc03_3);
-    HMMA_STORE(warp_m + 16u + frag_row, warp_n + 0u + frag_col, acc10_0);
-    HMMA_STORE(warp_m + 16u + frag_row, warp_n + 0u + frag_col + 1u, acc10_1);
-    HMMA_STORE(warp_m + 16u + frag_row + 8u, warp_n + 0u + frag_col, acc10_2);
-    HMMA_STORE(warp_m + 16u + frag_row + 8u, warp_n + 0u + frag_col + 1u, acc10_3);
-    HMMA_STORE(warp_m + 16u + frag_row, warp_n + 8u + frag_col, acc11_0);
-    HMMA_STORE(warp_m + 16u + frag_row, warp_n + 8u + frag_col + 1u, acc11_1);
-    HMMA_STORE(warp_m + 16u + frag_row + 8u, warp_n + 8u + frag_col, acc11_2);
-    HMMA_STORE(warp_m + 16u + frag_row + 8u, warp_n + 8u + frag_col + 1u, acc11_3);
-    HMMA_STORE(warp_m + 16u + frag_row, warp_n + 16u + frag_col, acc12_0);
-    HMMA_STORE(warp_m + 16u + frag_row, warp_n + 16u + frag_col + 1u, acc12_1);
-    HMMA_STORE(warp_m + 16u + frag_row + 8u, warp_n + 16u + frag_col, acc12_2);
-    HMMA_STORE(warp_m + 16u + frag_row + 8u, warp_n + 16u + frag_col + 1u, acc12_3);
-    HMMA_STORE(warp_m + 16u + frag_row, warp_n + 24u + frag_col, acc13_0);
-    HMMA_STORE(warp_m + 16u + frag_row, warp_n + 24u + frag_col + 1u, acc13_1);
-    HMMA_STORE(warp_m + 16u + frag_row + 8u, warp_n + 24u + frag_col, acc13_2);
-    HMMA_STORE(warp_m + 16u + frag_row + 8u, warp_n + 24u + frag_col + 1u, acc13_3);
+#define HMMA_STORE_FULL(ROW, COL, ACC, BIAS)                                  \
+    do {                                                                      \
+        const uint64_t e_row = (uint64_t)(row0 + (ROW));                      \
+        const uint64_t e_col = (uint64_t)(col0 + (COL));                      \
+        float e_v = e_alpha * (ACC);                                          \
+        if (e_want_c)                                                         \
+            e_v += e_beta * nvk_gemm_load(                                    \
+                e_cbase, e_row * params.c_row_stride +                         \
+                         e_col * params.c_col_stride, e_ctype);                \
+        if (e_has_bias) e_v += (BIAS);                                        \
+        nvk_gemm_store(d, e_row * params.d_row_stride +                        \
+                           e_col * params.d_col_stride, params.d_type, e_v);   \
+    } while (0)
+
+    if (e_full && !e_want_relu) {
+        float e_bias[4];
+        if (e_has_bias) {
+            e_bias[0] = nvk_gemm_load(e_bbase, (uint64_t)(row0 + warp_m + frag_row + 0u), e_btype);
+            e_bias[1] = nvk_gemm_load(e_bbase, (uint64_t)(row0 + warp_m + frag_row + 8u), e_btype);
+            e_bias[2] = nvk_gemm_load(e_bbase, (uint64_t)(row0 + warp_m + frag_row + 16u), e_btype);
+            e_bias[3] = nvk_gemm_load(e_bbase, (uint64_t)(row0 + warp_m + frag_row + 24u), e_btype);
+        }
+        HMMA_STORE_FULL(warp_m + 0u + frag_row, warp_n + 0u + frag_col, acc00_0, e_bias[0]);
+        HMMA_STORE_FULL(warp_m + 0u + frag_row, warp_n + 0u + frag_col + 1u, acc00_1, e_bias[0]);
+        HMMA_STORE_FULL(warp_m + 0u + frag_row + 8u, warp_n + 0u + frag_col, acc00_2, e_bias[1]);
+        HMMA_STORE_FULL(warp_m + 0u + frag_row + 8u, warp_n + 0u + frag_col + 1u, acc00_3, e_bias[1]);
+        HMMA_STORE_FULL(warp_m + 0u + frag_row, warp_n + 8u + frag_col, acc01_0, e_bias[0]);
+        HMMA_STORE_FULL(warp_m + 0u + frag_row, warp_n + 8u + frag_col + 1u, acc01_1, e_bias[0]);
+        HMMA_STORE_FULL(warp_m + 0u + frag_row + 8u, warp_n + 8u + frag_col, acc01_2, e_bias[1]);
+        HMMA_STORE_FULL(warp_m + 0u + frag_row + 8u, warp_n + 8u + frag_col + 1u, acc01_3, e_bias[1]);
+        HMMA_STORE_FULL(warp_m + 0u + frag_row, warp_n + 16u + frag_col, acc02_0, e_bias[0]);
+        HMMA_STORE_FULL(warp_m + 0u + frag_row, warp_n + 16u + frag_col + 1u, acc02_1, e_bias[0]);
+        HMMA_STORE_FULL(warp_m + 0u + frag_row + 8u, warp_n + 16u + frag_col, acc02_2, e_bias[1]);
+        HMMA_STORE_FULL(warp_m + 0u + frag_row + 8u, warp_n + 16u + frag_col + 1u, acc02_3, e_bias[1]);
+        HMMA_STORE_FULL(warp_m + 0u + frag_row, warp_n + 24u + frag_col, acc03_0, e_bias[0]);
+        HMMA_STORE_FULL(warp_m + 0u + frag_row, warp_n + 24u + frag_col + 1u, acc03_1, e_bias[0]);
+        HMMA_STORE_FULL(warp_m + 0u + frag_row + 8u, warp_n + 24u + frag_col, acc03_2, e_bias[1]);
+        HMMA_STORE_FULL(warp_m + 0u + frag_row + 8u, warp_n + 24u + frag_col + 1u, acc03_3, e_bias[1]);
+        HMMA_STORE_FULL(warp_m + 16u + frag_row, warp_n + 0u + frag_col, acc10_0, e_bias[2]);
+        HMMA_STORE_FULL(warp_m + 16u + frag_row, warp_n + 0u + frag_col + 1u, acc10_1, e_bias[2]);
+        HMMA_STORE_FULL(warp_m + 16u + frag_row + 8u, warp_n + 0u + frag_col, acc10_2, e_bias[3]);
+        HMMA_STORE_FULL(warp_m + 16u + frag_row + 8u, warp_n + 0u + frag_col + 1u, acc10_3, e_bias[3]);
+        HMMA_STORE_FULL(warp_m + 16u + frag_row, warp_n + 8u + frag_col, acc11_0, e_bias[2]);
+        HMMA_STORE_FULL(warp_m + 16u + frag_row, warp_n + 8u + frag_col + 1u, acc11_1, e_bias[2]);
+        HMMA_STORE_FULL(warp_m + 16u + frag_row + 8u, warp_n + 8u + frag_col, acc11_2, e_bias[3]);
+        HMMA_STORE_FULL(warp_m + 16u + frag_row + 8u, warp_n + 8u + frag_col + 1u, acc11_3, e_bias[3]);
+        HMMA_STORE_FULL(warp_m + 16u + frag_row, warp_n + 16u + frag_col, acc12_0, e_bias[2]);
+        HMMA_STORE_FULL(warp_m + 16u + frag_row, warp_n + 16u + frag_col + 1u, acc12_1, e_bias[2]);
+        HMMA_STORE_FULL(warp_m + 16u + frag_row + 8u, warp_n + 16u + frag_col, acc12_2, e_bias[3]);
+        HMMA_STORE_FULL(warp_m + 16u + frag_row + 8u, warp_n + 16u + frag_col + 1u, acc12_3, e_bias[3]);
+        HMMA_STORE_FULL(warp_m + 16u + frag_row, warp_n + 24u + frag_col, acc13_0, e_bias[2]);
+        HMMA_STORE_FULL(warp_m + 16u + frag_row, warp_n + 24u + frag_col + 1u, acc13_1, e_bias[2]);
+        HMMA_STORE_FULL(warp_m + 16u + frag_row + 8u, warp_n + 24u + frag_col, acc13_2, e_bias[3]);
+        HMMA_STORE_FULL(warp_m + 16u + frag_row + 8u, warp_n + 24u + frag_col + 1u, acc13_3, e_bias[3]);
+    } else {
+        HMMA_STORE(warp_m + 0u + frag_row, warp_n + 0u + frag_col, acc00_0);
+        HMMA_STORE(warp_m + 0u + frag_row, warp_n + 0u + frag_col + 1u, acc00_1);
+        HMMA_STORE(warp_m + 0u + frag_row + 8u, warp_n + 0u + frag_col, acc00_2);
+        HMMA_STORE(warp_m + 0u + frag_row + 8u, warp_n + 0u + frag_col + 1u, acc00_3);
+        HMMA_STORE(warp_m + 0u + frag_row, warp_n + 8u + frag_col, acc01_0);
+        HMMA_STORE(warp_m + 0u + frag_row, warp_n + 8u + frag_col + 1u, acc01_1);
+        HMMA_STORE(warp_m + 0u + frag_row + 8u, warp_n + 8u + frag_col, acc01_2);
+        HMMA_STORE(warp_m + 0u + frag_row + 8u, warp_n + 8u + frag_col + 1u, acc01_3);
+        HMMA_STORE(warp_m + 0u + frag_row, warp_n + 16u + frag_col, acc02_0);
+        HMMA_STORE(warp_m + 0u + frag_row, warp_n + 16u + frag_col + 1u, acc02_1);
+        HMMA_STORE(warp_m + 0u + frag_row + 8u, warp_n + 16u + frag_col, acc02_2);
+        HMMA_STORE(warp_m + 0u + frag_row + 8u, warp_n + 16u + frag_col + 1u, acc02_3);
+        HMMA_STORE(warp_m + 0u + frag_row, warp_n + 24u + frag_col, acc03_0);
+        HMMA_STORE(warp_m + 0u + frag_row, warp_n + 24u + frag_col + 1u, acc03_1);
+        HMMA_STORE(warp_m + 0u + frag_row + 8u, warp_n + 24u + frag_col, acc03_2);
+        HMMA_STORE(warp_m + 0u + frag_row + 8u, warp_n + 24u + frag_col + 1u, acc03_3);
+        HMMA_STORE(warp_m + 16u + frag_row, warp_n + 0u + frag_col, acc10_0);
+        HMMA_STORE(warp_m + 16u + frag_row, warp_n + 0u + frag_col + 1u, acc10_1);
+        HMMA_STORE(warp_m + 16u + frag_row + 8u, warp_n + 0u + frag_col, acc10_2);
+        HMMA_STORE(warp_m + 16u + frag_row + 8u, warp_n + 0u + frag_col + 1u, acc10_3);
+        HMMA_STORE(warp_m + 16u + frag_row, warp_n + 8u + frag_col, acc11_0);
+        HMMA_STORE(warp_m + 16u + frag_row, warp_n + 8u + frag_col + 1u, acc11_1);
+        HMMA_STORE(warp_m + 16u + frag_row + 8u, warp_n + 8u + frag_col, acc11_2);
+        HMMA_STORE(warp_m + 16u + frag_row + 8u, warp_n + 8u + frag_col + 1u, acc11_3);
+        HMMA_STORE(warp_m + 16u + frag_row, warp_n + 16u + frag_col, acc12_0);
+        HMMA_STORE(warp_m + 16u + frag_row, warp_n + 16u + frag_col + 1u, acc12_1);
+        HMMA_STORE(warp_m + 16u + frag_row + 8u, warp_n + 16u + frag_col, acc12_2);
+        HMMA_STORE(warp_m + 16u + frag_row + 8u, warp_n + 16u + frag_col + 1u, acc12_3);
+        HMMA_STORE(warp_m + 16u + frag_row, warp_n + 24u + frag_col, acc13_0);
+        HMMA_STORE(warp_m + 16u + frag_row, warp_n + 24u + frag_col + 1u, acc13_1);
+        HMMA_STORE(warp_m + 16u + frag_row + 8u, warp_n + 24u + frag_col, acc13_2);
+        HMMA_STORE(warp_m + 16u + frag_row + 8u, warp_n + 24u + frag_col + 1u, acc13_3);
+    }
 #undef HMMA_STORE
+#undef HMMA_STORE_FULL
 }
 
 extern "C" __global__ void __attribute__((launch_bounds(512, 2)))

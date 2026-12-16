@@ -496,6 +496,34 @@ static int run_case(cublasLtHandle_t handle, cudaStream_t stream, void *workspac
         goto cleanup;
     }
 
+    {
+        cublasLtMatmulHeuristicResult_t checked;
+        memset(&checked, 0, sizeof(checked));
+        if (!check_blas(cublasLtMatmulAlgoCheck(handle, op, a_layout, b_layout,
+                                                c_layout, d_layout,
+                                                &results[0].algo, &checked),
+                        "algo check") ||
+            checked.state != CUBLAS_STATUS_SUCCESS ||
+            checked.workspaceSize != 0 || checked.algo.data[0] != results[0].algo.data[0] ||
+            checked.algo.data[1] != results[0].algo.data[1]) {
+            fprintf(stderr, "%s: cublasLtMatmulAlgoCheck rejected the heuristic algo\n", c->name);
+            goto cleanup;
+        }
+        cublasLtMatmulAlgo_t pinned = results[0].algo;
+        int tile = 128;
+        if (cublasLtMatmulAlgoConfigSetAttribute(&pinned, CUBLASLT_ALGO_CONFIG_TILE_ID,
+                                                 &tile, sizeof(tile)) != CUBLAS_STATUS_NOT_SUPPORTED) {
+            fprintf(stderr, "%s: algo config TILE_ID unexpectedly accepted\n", c->name);
+            goto cleanup;
+        }
+        int algo_id = 1;
+        if (cublasLtMatmulAlgoConfigSetAttribute(&pinned, CUBLASLT_ALGO_CONFIG_ID,
+                                                 &algo_id, sizeof(algo_id)) != CUBLAS_STATUS_INVALID_VALUE) {
+            fprintf(stderr, "%s: algo config ID was not rejected as read-only\n", c->name);
+            goto cleanup;
+        }
+    }
+
     if (!check_blas(cublasLtMatmul(handle, op, &alpha,
                                    (char *)device_a + GUARD_ELEMENTS * element_size(c->input_type), a_layout,
                                    (char *)device_b + GUARD_ELEMENTS * element_size(c->input_type), b_layout,

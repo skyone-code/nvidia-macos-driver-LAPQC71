@@ -986,6 +986,64 @@ cublasLtMatmulAlgoGetHeuristic(cublasLtHandle_t lightHandle,
 }
 
 cublasStatus_t CUBLASWINAPI
+cublasLtMatmulAlgoConfigSetAttribute(
+    cublasLtMatmulAlgo_t *algo,
+    cublasLtMatmulAlgoConfigAttributes_t attribute,
+    const void *buf,
+    size_t sizeInBytes)
+{
+  /* NVK exposes one fixed algorithm (magic + id, no per-launch tuning), so
+   * there is no tile/stages/split-K configuration to write. The heuristic
+   * result is already the best effort; callers such as tela's try_pin_config
+   * treat a non-success here as "keep the original candidate". */
+  (void)sizeInBytes;
+  if (!algo || !buf)
+    return CUBLAS_STATUS_INVALID_VALUE;
+  if (!algorithm_is_supported(algo))
+    return CUBLAS_STATUS_INVALID_VALUE;
+  if (attribute == CUBLASLT_ALGO_CONFIG_ID)
+    return CUBLAS_STATUS_INVALID_VALUE; /* read-only per cuBLASLt */
+  return CUBLAS_STATUS_NOT_SUPPORTED;
+}
+
+cublasStatus_t CUBLASWINAPI
+cublasLtMatmulAlgoCheck(cublasLtHandle_t lightHandle,
+                        cublasLtMatmulDesc_t operationDesc,
+                        cublasLtMatrixLayout_t Adesc,
+                        cublasLtMatrixLayout_t Bdesc,
+                        cublasLtMatrixLayout_t Cdesc,
+                        cublasLtMatrixLayout_t Ddesc,
+                        const cublasLtMatmulAlgo_t *algo,
+                        cublasLtMatmulHeuristicResult_t *result)
+{
+  nvk_cublaslt_matmul_snapshot snapshot;
+  struct LtGemmPlan plan;
+  struct cublasLtContext *state_lease
+      __attribute__((cleanup(release_handle_lease_cleanup))) = NULL;
+  cublasStatus_t status;
+
+  if (!algo || !result)
+    return CUBLAS_STATUS_INVALID_VALUE;
+  memset(result, 0, sizeof(*result));
+  if (!algorithm_is_supported(algo)) {
+    /* Check completed: this algorithm is not one this library can run. */
+    result->state = CUBLAS_STATUS_NOT_SUPPORTED;
+    return CUBLAS_STATUS_SUCCESS;
+  }
+  /* Mirror cublasLtMatmul's own validation: handle, descriptors, layouts and
+   * the shape must all be one the planner accepts. */
+  status = prepare_snapshot(lightHandle, operationDesc, Adesc, Bdesc, Cdesc,
+                            Ddesc, NULL, &snapshot, &plan, &state_lease);
+  if (status != CUBLAS_STATUS_SUCCESS)
+    return status;
+  result->algo = *algo;
+  result->workspaceSize = 0;
+  result->state = CUBLAS_STATUS_SUCCESS;
+  result->wavesCount = 0.0f;
+  return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t CUBLASWINAPI
 cublasLtMatmul(cublasLtHandle_t lightHandle,
                cublasLtMatmulDesc_t computeDesc,
                const void *alpha,

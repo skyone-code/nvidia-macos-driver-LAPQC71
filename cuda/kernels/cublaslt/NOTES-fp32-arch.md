@@ -655,3 +655,69 @@ git 未动，全部改动留在工作区；生成器新旧两条装载路径都�
 - 生成器：`HMMA_VARIANT=wide|n64`、`HMMA_SMEM_TARGET`（声明内补行）、
   `HMMA_LDMATRIX`（1=ldmatrix，默认部署 0）
 - git 未动
+
+
+## 第十六轮（2026-12-17）：MSST 视角的 HMMA epilogue 修复（beta=0 空读 C + 偏置预加载 + 满块快路径）
+
+### 背景
+- MSST Stage1 无 profiler breakdown：单 forward 692 ms，线性层合计约 355 ms（51%）。
+- 同类 FLOP 下 `m=1536,n=96120,k=384`（对应 Linear 384→1536）约 8.2 ms / 13.8 TF，
+  而 `m=384,n=96120,k=1536`（Linear 1536→384）约 6.8 ms / 16.7 TF。差值主要在 epilogue
+  （输出元素数 4 倍）与 tile prologue/drain 次数（K 只有后者的 1/4）。
+
+### 找到的浪费
+1. `gen_hmma_reg.py` 生成的 `HMMA_STORE` 无条件执行
+   `e_prev = nvk_gemm_load(e_cbase, e_cs, e_ctype)`；当 `beta == 0` 时虽然
+   `e_cbase` 被替换成 `d` 且结果被 `e_want_c ? ... : e_in` 丢弃，**但每次输出仍然真的从
+   d 读一次**（Linear1 每次调用多读 147M 个 half）。
+2. `bias` 在每个输出元素上重复 `nvk_gemm_load`；每个线程的 32 个输出只对应 4 个不同的
+   bias 行（frag_row + {0,8,16,24}），却读了 32 次。
+3. 满块（绝大多数 block）也在每个元素上重复 `e_ok` 边界判断与地址条件。
+
+### 改动（只动通用 HMMA epilogue，不改模型/分块/精度）
+- `gen_hmma_reg.py`：
+  - 仅当 `e_want_c`（即 `beta != 0`）时才 load C；`beta == 0` 不再空读 d。
+  - 新增满块快路径：`e_full = (row0+tile_m<=m && col0+tile_n<=n)` 且 `!relu` 时，
+    跳过逐元素边界判断，并在 epilogue 开头一次性预加载本线程负责的 4 个 bias 行
+    （`e_bias[2*MT]`），32 个输出复用这 4 个值。
+  - 边界块、relu、其他 epilogue 保留原 `HMMA_STORE` 回退（同样修掉 beta=0 空读）。
+- 无数学变化：输出逐元素与原实现一致（MSST 三级输出音频数组 bit-identical）。
+
+### 试过但回退的变体（避免重走）
+- e2：按 `beta/bias` 拆 4 套专用 fp16 epilogue 展开（4×32 组 store）：classic mm 稍快，
+  但 cublasLt bias 路径 7.2 ms，比统一快路径 6.7 ms 慢约 0.5 ms；回退。
+- e3：快路径直接写 `((uint16_t*)d)[idx] = nvk_gemm_float_to_f16(...)` 去掉
+  `nvk_gemm_store` 类型分支：classic mm1 7.5–7.7 ms，反而慢约 0.8 ms；回退。
+- `gen_tiled.py` 的 f32 路径同样无条件先 load C（beta=0 空读）：顺手改掉后 f32 微基准
+  512/1024/96120 形状无可见收益（差异在噪声内），不纳入本轮提交，保持最小 diff。
+
+### 单算子微基准（同一 stage、交替运行多次中位数，ms）
+| 形状（cublas 视角 m×n×k）/ 路径 | 改前 | 改后 | 提速 |
+|---|---:|---:|---:|
+| 1536×96120×384 classic mm（beta=0） | 7.80–8.20 | 6.87 | ~14–16% |
+| 96120×384→1536 `F.linear`（cublasLt bias epilogue） | 8.13–8.37 | 6.63–6.75 | ~17–19% |
+| 384×96120×1536 classic mm | 6.85–6.98 | 6.60–6.69 | ~4% |
+| 96120×1536→384 `F.linear` | 6.74–7.01 | 6.40–6.46 | ~5–8% |
+
+- 数值验证：与 CPU float32 参考对比，覆盖 8 组形状（含非 128 对齐边界、`beta=1 addmm`、
+  Linear bias），max rel ≈ 2.4e-4–4.1e-4，与原 fp16 路径同级；全部通过。
+- 构建：`gen_hmma_reg.py` → `build_ptx.sh` → `build_cubin.sh`；cubin SHA-256
+  `e5db632f26ffacb236a7ccda9350f7b7ca24bae2df8c34dbe533b6433fe4b4e4`（旧 `8be1dbe3...`）。
+  通过 `NVK_CUDA_USERLAND` 指向临时 stage（只替换 cubin，系统 `/Library/SkyOneCode` 未动）测试。
+
+### MSST 三链端到端（同输入/模型/预设1）
+- 纯推理 Elapsed：旧栈 `286.82 s` → 新 HMMA epilogue `270.27 s`（**-16.55 s，-5.8%**）。
+  - Stage1: 89.59 → 86.59 s（-3.00 s）
+  - Stage2: 106.54 → 100.33 s（-6.21 s）
+  - Stage3: 90.69 → 83.35 s（-7.34 s）
+- 质量：三层输出音频与旧栈备份 `output_stack_20261216` 逐样本完全相等（max/mean/rms diff = 0，
+  `np.array_equal == True`）；仅 WAV 文件级 hash 因元数据/写入方式不同。
+- 日志：`/tmp/macos_msst_bench_gemm_e1.log`；质量脚本 `/tmp/compare_gemm_e1_quality.py`；
+  微基准 `/tmp/bench_gemm_ab.py`、`/tmp/verify_gemm_shapes.py`。
+
+### 现状
+- 四包通用仓工作区改动（未 commit）：
+  `cuda/kernels/cublaslt/gen_hmma_reg.py`、`gemm_hmma.cu`、`gemm.sm_75.ptx`、
+  `gemm.sm_75.cubin`，以及 `targets/sm_75/share/nvk-cuda/kernels/cublaslt/gemm.sm_75.cubin`。
+- 未触碰仓内他人未提交的 `cublasLt_matmul.c` / `include/cublasLt.h` / tests 改动；
+  未覆盖 `/Library/SkyOneCode`，待项目管理侧提交、重新打包并安装。
