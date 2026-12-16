@@ -291,6 +291,25 @@ enum RawSubwordLane {
 }
 
 impl Emitter {
+    /// Two raw-offset roots name the same base pointer when they are aliases of one value: an opaque-pointer
+    /// `bitcast ptr %p to ptr` keeps the source's value id, so a GEP rooted at the alloca and one rooted at its
+    /// alias carry different root names for the same base. Raw roots are compared by name to decide whether two
+    /// pointers share a base (emit_raw_pointer_icmp), and the name a byte-array root picks among aliases was the
+    /// first one in map order, so a GEP of the same local could be rooted at `%0` while its sibling was rooted at
+    /// `%in` and the compare fell through to the null-only path (#694).
+    pub(in crate::native::emitter) fn raw_roots_same(&self, a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        let word = |n: &str| {
+            self.values
+                .get(n)
+                .or_else(|| self.global_values.get(n))
+                .map(|(id, _)| *id)
+        };
+        matches!((word(a), word(b)), (Some(x), Some(y)) if x == y)
+    }
+
     pub(super) fn require_capability(&mut self, capability: Capability) {
         if self.module.capabilities.iter().any(|inst| {
             matches!(

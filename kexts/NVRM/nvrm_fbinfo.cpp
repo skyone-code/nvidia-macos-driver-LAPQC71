@@ -8,6 +8,7 @@
 #include "nvrm_utilization.h"
 #include "nvrm_telemetry.h"
 #include "nvrm_telemetry_rusd.h"
+#include "nvrm_lograte.h"
 #include <IOKit/IOLib.h>
 
 extern "C" {
@@ -29,10 +30,29 @@ void NV_API_CALL rm_kernel_rmapi_op(nvidia_stack_t *sp, void *ops_cmd);
 
 #define FBILOG(fmt, ...) kprintf("NVRM-fbinfo: " fmt "\n", ##__VA_ARGS__)
 
+// State-change diagnostics must also reach the unified log: kprintf alone is invisible
+// there, and the dmesg ring is flooded by event posts, which is exactly how a telemetry
+// outage became undiagnosable. Fires only when the rusd answer changes or the polled mask
+// is re-armed, so a strict per-site cap keeps it safe under firmware oscillation.
+#define FBIRLOG(fmt, ...) do { \
+    static struct NvLogRate _fbirRate; \
+    uint64_t _fbirNs = 0; \
+    uint32_t _fbirDropped = 0; \
+    absolutetime_to_nanoseconds(mach_continuous_time(), &_fbirNs); \
+    if (nvLogRateAllow(&_fbirRate, _fbirNs / 1000000ull, 2, &_fbirDropped)) { \
+        if (_fbirDropped) IOLog("NVRM-fbinfo: %u log lines dropped by the rate cap\n", _fbirDropped); \
+        IOLog("NVRM-fbinfo: " fmt "\n", ##__VA_ARGS__); \
+    } \
+} while (0)
+
 // How old a sample from the shared block may be and still be published. The RM polls at
 // 500 ms by default and the firmware's own timer runs on that order, so five seconds
 // means "the firmware stopped updating" rather than "we caught it between samples".
 static const unsigned long long kNvRusdToleranceNs = 5000000000ULL;
+
+// The sampler runs at 1 Hz, so ten empty samples in a row (~10 s) mean the firmware
+// stopped writing the shared block, not a GPU at idle: re-arm the polled-data mask.
+static const unsigned kRusdRearmAfterEmpty = 10;
 
 // The groups worth polling. Clocks, throttle, utilization and pstate come from PERF,
 // the power fields from POWER, the sensors from THERMAL, the error counters from
@@ -344,6 +364,11 @@ struct NvrmTelemetryState {
     NV2080_CTRL_BUS_GET_INFO_V2_PARAMS bus;
     bool rusdAsked;
     bool busLogged;
+    // Consecutive samples with no usable rusd group. The polled-data mask is requested
+    // once per client, but the firmware can drop it (GSP events, long heavy compute), and
+    // a latched rusdAsked then kept telemetry dead until the next boot with no way back.
+    // After kRusdRearmAfterEmpty empty samples the mask is re-armed on the next query.
+    unsigned rusdEmptyStreak;
 };
 
 static void telemetryClose(NvrmTelemetryState *state)
@@ -716,7 +741,7 @@ extern "C" bool nvrm_query_telemetry(unsigned int gpuId, void **opaque, struct N
         feats.permanentPolledDataMask = kNvRusdWantMask;
         const NvV32 fst = fbiControl(state->hClient, state->hSub,
                                      NV2080_CTRL_CMD_GPU_RUSD_SET_FEATURES, &feats, sizeof feats);
-        if (fst != 0) FBILOG("rusd: SET_FEATURES -> 0x%x (polling stays as it is)", (unsigned)fst);
+        if (fst != 0) FBIRLOG("rusd: SET_FEATURES -> 0x%x (polling stays as it is)", (unsigned)fst);
     }
 
     rusdGot = nvrm_rusd_read(&rusd, mach_continuous_time(), kNvRusdToleranceNs);
@@ -724,7 +749,7 @@ extern "C" bool nvrm_query_telemetry(unsigned int gpuId, void **opaque, struct N
         static int loggedGot = -1;
         if (rusdGot != loggedGot) {
             loggedGot = rusdGot;
-            FBILOG("rusd: groups 0x%x, polled mask 0x%x, power %u mW, limit %u mW, "
+            FBIRLOG("rusd: groups 0x%x, polled mask 0x%x, power %u mW, limit %u mW, "
                    "clk gfx %u MHz mem %u MHz, pstate %u, throttle 0x%x",
                    (unsigned)rusdGot, rusd.polledMask, rusd.powerMw, rusd.powerLimitMw,
                    rusd.clockGraphicsMhz, rusd.clockMemoryMhz, rusd.pstate, rusd.throttleMask);
@@ -836,6 +861,20 @@ extern "C" bool nvrm_query_telemetry(unsigned int gpuId, void **opaque, struct N
     telReadVram(state, out);
 
     out->timestamp = mach_continuous_time();
+    // Self-heal: an empty sample keeps the client alive (the fail path below is only for
+    // allocation failures), so a firmware that dropped the polled-data mask would never
+    // be asked again. Count empty samples and re-arm the mask when the streak gets long.
+    if (out->valid == 0) {
+        state->rusdEmptyStreak++;
+        if (state->rusdEmptyStreak >= kRusdRearmAfterEmpty) {
+            FBIRLOG("rusd: %u consecutive empty samples - re-arming the polled-data mask",
+                    state->rusdEmptyStreak);
+            state->rusdAsked = false;
+            state->rusdEmptyStreak = 0;
+        }
+    } else {
+        state->rusdEmptyStreak = 0;
+    }
     return out->valid != 0;
 
 fail:

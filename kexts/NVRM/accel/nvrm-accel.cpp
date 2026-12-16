@@ -167,6 +167,14 @@ NVGPU_READ(nvgpu_clock_mhz,       gNvGpuClockMhz,       "graphics clock, MHz");
 NVGPU_READ(nvgpu_mem_clock_mhz,   gNvGpuMemClockMhz,    "memory clock, MHz");
 NVGPU_READ(nvgpu_temp_c,          gNvGpuTempC,          "GPU core temperature, degrees C");
 NVGPU_READ(nvgpu_pstate,          gNvGpuPstate,         "P-State (1 = P0 highest, 256 = P8 idle)");
+// Outage observability: an idle GPU and a dead telemetry chain look identical from the
+// -1 mirrors alone. ok counts samples that carried at least one usable group; fail
+// counts everything else (gate refused, RM control failed, empty sample).
+static volatile unsigned gNvTelemetryOk = 0, gNvTelemetryFail = 0;
+SYSCTL_UINT(_debug, OID_AUTO, nvrm_telemetry_ok, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, (unsigned *)&gNvTelemetryOk, 0,
+            "telemetry samples that returned a usable group (cumulative since load)");
+SYSCTL_UINT(_debug, OID_AUTO, nvrm_telemetry_fail, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, (unsigned *)&gNvTelemetryFail, 0,
+            "telemetry samples that returned nothing (cumulative since load)");
 // 4 NVIDIA heads (nvfbheads=4) + 1 for an Intel built-in panel (NMIntelFB, IOFBDependentIndex 4): WindowServer composites
 // that panel on the NVIDIA card and the display-pipe copy path below writes each frame into the Intel scan-out surface.
 static const unsigned kNvMaxFB = 5;
@@ -1200,6 +1208,8 @@ public:
                 fn->release();
             }
         }
+        if (status == kIOReturnSuccess) OSIncrementAtomic((SInt32 *)&gNvTelemetryOk);
+        else OSIncrementAtomic((SInt32 *)&gNvTelemetryFail);
         IOLockLock(fUtilLock);
         if (status == kIOReturnSuccess && sample.version == NVRM_TELEMETRY_ABI_VERSION &&
             sample.timestamp && sample.valid) {
@@ -2366,6 +2376,8 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvgpu_mem_clock_mhz);
     sysctl_register_oid(&sysctl__debug_nvgpu_temp_c);
     sysctl_register_oid(&sysctl__debug_nvgpu_pstate);
+    sysctl_register_oid(&sysctl__debug_nvrm_telemetry_ok);
+    sysctl_register_oid(&sysctl__debug_nvrm_telemetry_fail);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_alloc);       sysctl_register_oid(&sysctl__debug_nvaccel_vm_alloc_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_dealloc);     sysctl_register_oid(&sysctl__debug_nvaccel_vm_dealloc_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_refused);

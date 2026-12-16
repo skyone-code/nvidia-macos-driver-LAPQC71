@@ -998,7 +998,8 @@ impl Emitter {
                 self.materialize_device_address(&rhs_raw, instructions)?,
             ),
             (false, false)
-                if lhs_raw.root == rhs_raw.root && lhs_raw.addrspace == rhs_raw.addrspace =>
+                if self.raw_roots_same(&lhs_raw.root, &rhs_raw.root)
+                    && lhs_raw.addrspace == rhs_raw.addrspace =>
             {
                 (
                     self.emit_raw_byte_index(&lhs_raw, 0, instructions)?,

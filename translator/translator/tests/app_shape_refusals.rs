@@ -54,3 +54,17 @@ fn a_threadgroup_vector_array_indexed_as_scalars_splits_into_vector_and_lane() {
     let asm = translate(WGPTR1, Stage::Kernel).expect("translate");
     assert!(asm.contains("OpUDiv") && asm.contains("OpUMod"), "the scalar index splits into vector and lane:\n{asm}");
 }
+
+const PTRLOOPCLEAR: &str = include_str!("fixtures/app_shapes/ptr_loop_clear.ll");
+
+/// "pointer icmp is only supported against null: eq ptr %arrayinit.next, %arrayinit.end" (#694) -- a fragment
+/// function zeroed the padding tail of a local struct with an arrayinit loop whose exit test compares two
+/// pointers into that local (`%in`). One pointer came through the loop phi (rooted at `%in`), the other from
+/// a constant GEP (rooted at the opaque-pointer bitcast alias `%0` of the same alloca, because the byte-view
+/// root was whichever alias the map yielded first); the roots share a value id, so the compare is an equality
+/// of two byte indexes from one base.
+#[test]
+fn a_byte_clear_loop_compares_two_pointers_of_the_same_local_array() {
+    let asm = translate(PTRLOOPCLEAR, Stage::Fragment).expect("translate");
+    assert!(asm.contains("OpIEqual"), "the loop exit test compares the two byte indexes:\n{asm}");
+}
