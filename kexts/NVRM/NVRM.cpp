@@ -2174,6 +2174,10 @@ IOReturn NVRM::go(uint32_t pass)
             LOG("event locks created for the control device and the GPU");
             rm_write_registry_string(NULL, NULL, "RmMsg", ":", 1);
             rm_write_registry_dword(NULL, NULL, "ResmanDebugLevel", 0);
+            // Linux's kernel module registers RmLogonRC=1 by default (nv-reg.h). Without it the KernelRc bLogEvents
+            // gate stays off in CPU-RM and GSP-RM, so a GPU fault only surfaces as a user-space wait timeout and the
+            // kernel log carries no NVRM: Xid line.
+            rm_write_registry_dword(NULL, NULL, "RmLogonRC", 1);
             // Tell a wedged GSP from a slow one: with classification on, an RPC that times out while the GSP heartbeat is
             // dead fails the GPU at the first timeout instead of the third (see nvrmGspTimeoutFatal). A live heartbeat keeps
             // the RM's own count. Set before nvregdwords so RmGspTimeoutClassification=0 there still wins.
@@ -2186,7 +2190,7 @@ IOReturn NVRM::go(uint32_t pass)
                     LOG("registry options from nvregdwords: %s", regdw);
                 }
             }
-            LOG("registry: RmMsg=\":\" ResmanDebugLevel=0 (verbose RM)");
+            LOG("registry: RmMsg=\":\" ResmanDebugLevel=0 RmLogonRC=1 (verbose RM, Xid reporting on)");
             if (!PE_parse_boot_argn("-nvrmnopm", nopmArg, sizeof nopmArg)) {
                 // Keep every video memory allocation over system sleep, not only RM's own: WindowServer's GPU
                 // channels (NVK through NVAccel) keep push buffers and semaphores in VRAM, and without them the

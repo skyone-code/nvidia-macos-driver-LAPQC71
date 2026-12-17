@@ -16,6 +16,9 @@ while [ "$#" != 0 ]; do
 done
 KEXTS="NVRM NVAccel NVRMFB NVRMAGDC"
 EXT=/Library/Extensions; GB=/Library/GPUBundles; FW=/Library/NullMoth/nvfw; FWOLD=/Users/Shared/nvfw
+# Apple's auxiliary kexts (AppleMobileDevice, com.apple.nke.rvi) live here, outside $EXT, yet this Mac's auxiliary
+# collection carries them; kmutil create needs each named with -p to put it in a collection built from $EXT.
+APPLE_EXT=/Library/Apple/System/Library/Extensions
 KC=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
 K=/System/Library/Kernels/kernel
 # macOS 13+ kmutil refuses to build any kernel collection without a Kernel Debug Kit matching the build unless it is told
@@ -40,14 +43,15 @@ release_install_lock() {
   fi
 }
 
-# kexts_lost OLD-COLLECTION NEW-INSPECT-TEXT: the path of every kext in $EXT whose bundle id the old collection held and
-# the new one lacks. From a repository alone kmutil leaves out kexts with Apple identifiers (measured on macOS 26.7.1),
-# which is what the older-card kits install: without this, an install or removal here took that card's driver away.
+# kexts_lost OLD-COLLECTION NEW-INSPECT-TEXT: the path of every kext in $EXT or Apple's extension folder whose bundle
+# id the old collection held and the new one lacks. From a repository alone kmutil leaves out kexts with Apple identifiers
+# (measured on macOS 26.7.1: AppleMobileDevice and RemoteVirtualInterface), which is what the older-card kits install:
+# without this, an install or removal here took that card's driver away.
 kexts_lost() {
   local old x id
   [ -f "$1" ] || return 0
   old=$(kmutil inspect -a x86_64 -A "$1" 2>/dev/null) || return 0
-  for x in "$EXT"/*.kext; do
+  for x in "$EXT"/*.kext "$APPLE_EXT"/*.kext; do
     [ -f "$x/Contents/Info.plist" ] || continue
     id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$x/Contents/Info.plist" 2>/dev/null) || continue
     [ -n "$id" ] || continue
@@ -650,6 +654,13 @@ LOST=$(kexts_lost "$KC" "$INS")
 if [ -n "$LOST" ]; then
   # second build with every kext of the folder named explicitly; used only when it holds everything the first one did
   PARGS=(); for x in "$EXT"/*.kext; do [ -d "$x" ] && PARGS+=(-p "$x"); done
+  # A lost kext outside $EXT (Apple's extension folder) is not in that loop: name it explicitly, or the retry drops it too.
+  while IFS= read -r x; do
+    [ -n "$x" ] || continue
+    case "$x" in "$EXT"/*) ;; *) PARGS+=(-p "$x");; esac
+  done <<LOSTPARGS
+$LOST
+LOSTPARGS
   rm -f "$NEWKC.all"
   if kmutil create -n aux --volume-root / ${KARG[@]+"${KARG[@]}"} -B $KB -S $KS --repository "$EXT" ${PARGS[@]+"${PARGS[@]}"} -A "$NEWKC.all" -z >"$T/kmutil3.log" 2>&1 \
      && [ -s "$NEWKC.all" ] && INS2=$(kmutil inspect -a x86_64 -A "$NEWKC.all" 2>/dev/null); then
