@@ -119,6 +119,16 @@ struct rnn_cells_module_cache {
   CUfunction init;
   CUfunction step;
   CUfunction lengths;
+  CUfunction init_f16;
+  CUfunction step_f16;
+  CUfunction lengths_f16;
+  CUfunction unpack;
+  CUfunction pack;
+  CUfunction unpack_f16;
+  CUfunction pack_f16;
+  bool f16_ready;
+  bool packed_ready;
+  bool packed_f16_ready;
   uint32_t max_grid_x;
   uint32_t max_threads_per_block;
   struct rnn_cells_module_cache *next;
@@ -437,6 +447,14 @@ static bool rnn_is_legacy_config(const struct rnn_descriptor_info *rnn) {
           rnn->direction_mode == CUDNN_UNIDIRECTIONAL);
 }
 
+/* Packed sequences always run through the cells kernels; the legacy
+ * single-layer FP32 kernels only handle the unpacked layout. */
+static bool rnn_forward_uses_cells(const struct rnn_descriptor_info *rnn,
+                                   cudnnRNNDataLayout_t layout) {
+  return !rnn_is_legacy_config(rnn) || rnn->data_type != CUDNN_DATA_FLOAT ||
+         layout != CUDNN_RNN_DATA_LAYOUT_SEQ_MAJOR_UNPACKED;
+}
+
 static bool rnn_cells_mode_supported(cudnnRNNMode_t mode) {
   return mode == CUDNN_LSTM || mode == CUDNN_GRU || mode == CUDNN_RNN_RELU ||
          mode == CUDNN_RNN_TANH;
@@ -444,6 +462,14 @@ static bool rnn_cells_mode_supported(cudnnRNNMode_t mode) {
 
 static uint32_t rnn_direction_count(cudnnDirectionMode_t mode) {
   return mode == CUDNN_BIDIRECTIONAL ? 2u : 1u;
+}
+
+static bool rnn_data_type_supported(cudnnDataType_t data_type) {
+  return data_type == CUDNN_DATA_FLOAT || data_type == CUDNN_DATA_HALF;
+}
+
+static size_t rnn_element_size(cudnnDataType_t data_type) {
+  return data_type == CUDNN_DATA_HALF ? 2u : sizeof(float);
 }
 
 static bool rnn_find_cells_kernel_path(char *path, size_t capacity) {
@@ -569,6 +595,44 @@ static cudnnStatus_t rnn_cells_ensure_kernels(
     pthread_mutex_unlock(&g_rnn_cells_module_lock);
     return status;
   }
+  /* FP16 flavour lives in the same cubin; a pre-f16 cubin leaves it off. */
+  entry->f16_ready =
+      cuModuleGetFunction(&entry->init_f16, entry->module,
+                          NVK_CUDNN_RNN_CELLS_F16_KERNEL_INIT) == CUDA_SUCCESS &&
+      cuModuleGetFunction(&entry->step_f16, entry->module,
+                          NVK_CUDNN_RNN_CELLS_F16_KERNEL_STEP) == CUDA_SUCCESS &&
+      cuModuleGetFunction(&entry->lengths_f16, entry->module,
+                          NVK_CUDNN_RNN_CELLS_F16_KERNEL_LENGTHS) ==
+          CUDA_SUCCESS;
+  /* Packed sequence staging kernels are optional: a pre-packed cubin keeps
+   * working for the unpacked layout. */
+  entry->packed_ready =
+      cuModuleGetFunction(&entry->unpack, entry->module,
+                          NVK_CUDNN_RNN_CELLS_F32_KERNEL_UNPACK) ==
+          CUDA_SUCCESS &&
+      cuModuleGetFunction(&entry->pack, entry->module,
+                          NVK_CUDNN_RNN_CELLS_F32_KERNEL_PACK) ==
+          CUDA_SUCCESS &&
+      rnn_validate_kernel_abi(
+          entry->unpack,
+          sizeof(nvk_cudnn_rnn_cells_pack_f32_params)) == CUDNN_STATUS_SUCCESS &&
+      rnn_validate_kernel_abi(
+          entry->pack,
+          sizeof(nvk_cudnn_rnn_cells_pack_f32_params)) == CUDNN_STATUS_SUCCESS;
+  entry->packed_f16_ready =
+      entry->f16_ready &&
+      cuModuleGetFunction(&entry->unpack_f16, entry->module,
+                          NVK_CUDNN_RNN_CELLS_F16_KERNEL_UNPACK) ==
+          CUDA_SUCCESS &&
+      cuModuleGetFunction(&entry->pack_f16, entry->module,
+                          NVK_CUDNN_RNN_CELLS_F16_KERNEL_PACK) ==
+          CUDA_SUCCESS &&
+      rnn_validate_kernel_abi(
+          entry->unpack_f16,
+          sizeof(nvk_cudnn_rnn_cells_pack_f32_params)) == CUDNN_STATUS_SUCCESS &&
+      rnn_validate_kernel_abi(
+          entry->pack_f16,
+          sizeof(nvk_cudnn_rnn_cells_pack_f32_params)) == CUDNN_STATUS_SUCCESS;
 
   CUdevice device = 0;
   int max_grid_x = 0;
@@ -1268,15 +1332,18 @@ static cudnnStatus_t rnn_validate_configuration(
       (info->direction_mode != CUDNN_UNIDIRECTIONAL &&
        info->direction_mode != CUDNN_BIDIRECTIONAL) ||
       info->input_mode != CUDNN_LINEAR_INPUT ||
-      info->data_type != CUDNN_DATA_FLOAT ||
+      !rnn_data_type_supported(info->data_type) ||
       info->math_precision != CUDNN_DATA_FLOAT ||
       (info->math_type != CUDNN_DEFAULT_MATH &&
-       info->math_type != CUDNN_FMA_MATH) ||
+       info->math_type != CUDNN_FMA_MATH &&
+       !(info->data_type == CUDNN_DATA_HALF &&
+         info->math_type == CUDNN_TENSOR_OP_MATH)) ||
       info->input_size <= 0 || info->hidden_size <= 0 ||
       (info->projection_size != 0 &&
        info->projection_size != info->hidden_size) ||
       info->num_layers < 1 || info->dropout_desc == NULL ||
-      info->aux_flags != CUDNN_RNN_PADDED_IO_ENABLED ||
+      (info->aux_flags != CUDNN_RNN_PADDED_IO_ENABLED &&
+       info->aux_flags != CUDNN_RNN_PADDED_IO_DISABLED) ||
       info->clip_mode != CUDNN_RNN_CLIP_NONE)
     return CUDNN_STATUS_NOT_SUPPORTED;
   return CUDNN_STATUS_SUCCESS;
@@ -1334,16 +1401,57 @@ static bool rnn_checked_mul_u64(uint64_t left, uint64_t right,
   return true;
 }
 
+static float rnn_padding_fill_to_float(cudnnDataType_t data_type,
+                                       const void *raw) {
+  if (data_type == CUDNN_DATA_HALF) {
+    uint16_t value = 0;
+    memcpy(&value, raw, sizeof(value));
+    const uint32_t sign = (uint32_t)(value & 0x8000u) << 16;
+    const uint32_t exponent = (value >> 10) & 0x1fu;
+    uint32_t mantissa = value & 0x3ffu;
+    uint32_t bits = 0;
+    if (exponent == 0) {
+      if (!mantissa) {
+        bits = sign;
+      } else {
+        int adjusted = -14;
+        while (!(mantissa & 0x400u)) {
+          mantissa <<= 1;
+          --adjusted;
+        }
+        mantissa &= 0x3ffu;
+        bits = sign | ((uint32_t)(adjusted + 127) << 23) | (mantissa << 13);
+      }
+    } else if (exponent == 31) {
+      bits = sign | 0x7f800000u | (mantissa << 13);
+    } else {
+      bits = sign | ((exponent - 15u + 127u) << 23) | (mantissa << 13);
+    }
+    float result = 0.0f;
+    memcpy(&result, &bits, sizeof(result));
+    return result;
+  }
+  if (data_type == CUDNN_DATA_DOUBLE) {
+    double value = 0.0;
+    memcpy(&value, raw, sizeof(value));
+    return (float)value;
+  }
+  float value = 0.0f;
+  memcpy(&value, raw, sizeof(value));
+  return value;
+}
+
 static cudnnStatus_t rnn_data_descriptor_info(
     cudnnRNNDataDescriptor_t descriptor, bool copy_lengths,
     struct rnn_data_info *info) {
   if (!descriptor || !info)
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
   memset(info, 0, sizeof(*info));
+  uint8_t padding_raw[sizeof(double)] = {0};
   cudnnStatus_t status = cudnnGetRNNDataDescriptor(
       descriptor, &info->data_type, &info->layout,
       &info->max_sequence_length, &info->batch_size, &info->vector_size,
-      0, NULL, &info->padding_fill);
+      0, NULL, padding_raw);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   if (copy_lengths) {
@@ -1354,12 +1462,14 @@ static cudnnStatus_t rnn_data_descriptor_info(
     status = cudnnGetRNNDataDescriptor(
         descriptor, &info->data_type, &info->layout,
         &info->max_sequence_length, &info->batch_size, &info->vector_size,
-        info->batch_size, info->sequence_lengths, &info->padding_fill);
+        info->batch_size, info->sequence_lengths, padding_raw);
     if (status != CUDNN_STATUS_SUCCESS) {
       free(info->sequence_lengths);
       info->sequence_lengths = NULL;
+      return status;
     }
   }
+  info->padding_fill = rnn_padding_fill_to_float(info->data_type, padding_raw);
   return status;
 }
 
@@ -1377,14 +1487,15 @@ static cudnnStatus_t rnn_weight_space_size(
   if (!rnn_cells_mode_supported(info->cell_mode))
     return CUDNN_STATUS_NOT_SUPPORTED;
   uint64_t elements = 0;
+  const size_t element_size = rnn_element_size(info->data_type);
   if (nvk_cudnn_rnn_cells_weight_space_elements(
           (uint32_t)info->cell_mode, (uint32_t)info->input_size,
           (uint32_t)info->hidden_size, (uint32_t)info->num_layers,
           rnn_direction_count(info->direction_mode), &elements) != 0 ||
       elements == 0 || elements > NVK_CUDNN_RNN_MAX_ELEMENTS ||
-      elements > SIZE_MAX / sizeof(float))
+      elements > SIZE_MAX / element_size)
     return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
-  *size_out = (size_t)elements * sizeof(float);
+  *size_out = (size_t)elements * element_size;
   return CUDNN_STATUS_SUCCESS;
 }
 
@@ -1393,7 +1504,8 @@ static cudnnStatus_t rnn_workspace_size(
     const struct rnn_data_info *x, size_t *size_out) {
   if (!rnn || !x || !size_out)
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
-  if (x->data_type != CUDNN_DATA_FLOAT ||
+  if (x->data_type != rnn->data_type ||
+      !rnn_data_type_supported(x->data_type) ||
       x->layout != CUDNN_RNN_DATA_LAYOUT_SEQ_MAJOR_UNPACKED ||
       x->vector_size != rnn->input_size || x->max_sequence_length <= 0 ||
       x->batch_size <= 0 || x->max_sequence_length > 65535)
@@ -1421,15 +1533,22 @@ static cudnnStatus_t rnn_forward_storage(
   if (!rnn || !x || !workspace || !reserve)
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
   memset(reserve, 0, sizeof(*reserve));
-  if (x->data_type != CUDNN_DATA_FLOAT ||
-      x->layout != CUDNN_RNN_DATA_LAYOUT_SEQ_MAJOR_UNPACKED ||
+  if (x->data_type != rnn->data_type ||
+      !rnn_data_type_supported(x->data_type) ||
+      (x->layout != CUDNN_RNN_DATA_LAYOUT_SEQ_MAJOR_UNPACKED &&
+       x->layout != CUDNN_RNN_DATA_LAYOUT_SEQ_MAJOR_PACKED) ||
       x->vector_size != rnn->input_size || x->max_sequence_length <= 0 ||
       x->batch_size <= 0 || x->max_sequence_length > 65535 ||
       (mode != CUDNN_FWD_MODE_INFERENCE &&
        mode != CUDNN_FWD_MODE_TRAINING))
     return CUDNN_STATUS_NOT_SUPPORTED;
+  /* PADDED_IO_DISABLED accompanies the packed layout in PyTorch; the
+   * unpacked path still expects the padded-IO flag enabled. */
+  if (x->layout == CUDNN_RNN_DATA_LAYOUT_SEQ_MAJOR_UNPACKED &&
+      rnn->aux_flags != CUDNN_RNN_PADDED_IO_ENABLED)
+    return CUDNN_STATUS_NOT_SUPPORTED;
 
-  if (rnn_is_legacy_config(rnn)) {
+  if (!rnn_forward_uses_cells(rnn, x->layout)) {
     cudnnStatus_t status = rnn_workspace_size(rnn, x, workspace);
     if (status != CUDNN_STATUS_SUCCESS)
       return status;
@@ -1473,7 +1592,19 @@ static cudnnStatus_t rnn_forward_storage(
       ws.total_bytes > SIZE_MAX ||
       ws.total_bytes / sizeof(float) > NVK_CUDNN_RNN_MAX_ELEMENTS)
     return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
-  *workspace = (size_t)ws.total_bytes;
+  uint64_t total_workspace = ws.total_bytes;
+  if (x->layout == CUDNN_RNN_DATA_LAYOUT_SEQ_MAJOR_PACKED) {
+    uint64_t extra = 0;
+    if (nvk_cudnn_rnn_cells_packed_workspace_layout(
+            T, B, I, H, dirs, (uint32_t)rnn_element_size(rnn->data_type),
+            NULL, NULL, NULL, &extra) != 0 ||
+        extra > SIZE_MAX - total_workspace ||
+        (total_workspace + extra) / sizeof(float) >
+            NVK_CUDNN_RNN_MAX_ELEMENTS)
+      return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+    total_workspace += extra;
+  }
+  *workspace = (size_t)total_workspace;
   if (mode == CUDNN_FWD_MODE_INFERENCE)
     return CUDNN_STATUS_SUCCESS;
   nvk_cudnn_rnn_cells_training_reserve_v1 rlayout;
@@ -1498,7 +1629,8 @@ static cudnnStatus_t rnn_get_stream(cudnnHandle_t handle,
 
 static cudnnStatus_t rnn_tensor_state_info(
     cudnnTensorDescriptor_t descriptor, int batch_size, int hidden_size,
-    int state_layers, struct rnn_state_info *info) {
+    int state_layers, cudnnDataType_t expected_data_type,
+    struct rnn_state_info *info) {
   if (!descriptor || !info)
     return CUDNN_STATUS_BAD_PARAM_NULL_POINTER;
   if (batch_size <= 0 || hidden_size <= 0 || state_layers <= 0)
@@ -1511,7 +1643,7 @@ static cudnnStatus_t rnn_tensor_state_info(
       descriptor, 5, &data_type, &rank, dimensions, strides);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
-  if (data_type != CUDNN_DATA_FLOAT)
+  if (!rnn_data_type_supported(data_type) || data_type != expected_data_type)
     return CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE;
   if (rank < 3 || rank > 5)
     return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
@@ -1537,15 +1669,16 @@ static cudnnStatus_t rnn_tensor_state_info(
       (uint64_t)(state_layers - 1) * layer_stride +
       (uint64_t)(uint32_t)(batch_size - 1) * (uint32_t)strides[1] +
       (uint64_t)(uint32_t)(hidden_size - 1) * (uint32_t)strides[2] + 1u;
+  const size_t state_element_size = rnn_element_size(data_type);
   if (span_elements > NVK_CUDNN_RNN_MAX_ELEMENTS ||
-      span_elements > SIZE_MAX / sizeof(float) ||
+      span_elements > SIZE_MAX / state_element_size ||
       layer_stride > (uint64_t)UINT32_MAX)
     return CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
   info->batch_stride = (uint32_t)strides[1];
   info->hidden_stride = (uint32_t)strides[2];
   info->layer_stride = (uint32_t)layer_stride;
   info->layer_count = (uint32_t)state_layers;
-  info->span_bytes = (size_t)span_elements * sizeof(float);
+  info->span_bytes = (size_t)span_elements * state_element_size;
   return CUDNN_STATUS_SUCCESS;
 }
 
@@ -1685,7 +1818,7 @@ cudnnGetRNNWeightParams(cudnnHandle_t handle,
         (int)(input_linear ? feature : hidden)};
     const int strides[3] = {
         (int)(hidden * (uint64_t)dimensions[2]), dimensions[2], 1};
-    status = cudnnSetTensorNdDescriptor(matrix_desc, CUDNN_DATA_FLOAT, 3,
+    status = cudnnSetTensorNdDescriptor(matrix_desc, rnn.data_type, 3,
                                         dimensions, strides);
     if (status != CUDNN_STATUS_SUCCESS)
       goto done;
@@ -1693,24 +1826,26 @@ cudnnGetRNNWeightParams(cudnnHandle_t handle,
   if (bias_desc) {
     const int dimensions[3] = {1, 1, rnn.hidden_size};
     const int strides[3] = {rnn.hidden_size, rnn.hidden_size, 1};
-    status = cudnnSetTensorNdDescriptor(bias_desc, CUDNN_DATA_FLOAT, 3,
+    status = cudnnSetTensorNdDescriptor(bias_desc, rnn.data_type, 3,
                                         dimensions, strides);
     if (status != CUDNN_STATUS_SUCCESS)
       goto done;
   }
+  const size_t weight_element_size = rnn_element_size(rnn.data_type);
   if (matrix) {
     const uint64_t matrix_element_offset =
         layer_offset +
         (input_linear ? (uint64_t)linear_layer_id * hidden * feature
                       : ih_elements + gate_index * hidden * hidden);
     *matrix = (void *)((uintptr_t)weight_space +
-                       (uintptr_t)(matrix_element_offset * sizeof(float)));
+                       (uintptr_t)(matrix_element_offset *
+                                   weight_element_size));
   }
   if (bias) {
     const uint64_t bias_element_offset =
         layer_offset + bias_offset + (uint64_t)linear_layer_id * hidden;
     *bias = (void *)((uintptr_t)weight_space +
-                     (uintptr_t)(bias_element_offset * sizeof(float)));
+                     (uintptr_t)(bias_element_offset * weight_element_size));
   }
   status = CUDNN_STATUS_SUCCESS;
 done:
@@ -1821,7 +1956,8 @@ static cudnnStatus_t rnn_forward_tanh(
       return status;
   }
   status = rnn_tensor_state_info(h_desc, x_info->batch_size,
-                                 rnn->hidden_size, 1, &h_state);
+                                 rnn->hidden_size, 1, CUDNN_DATA_FLOAT,
+                                 &h_state);
   if (status != CUDNN_STATUS_SUCCESS)
     return status;
   status = rnn_weight_space_size(rnn, &required_weight_size);
@@ -2131,14 +2267,21 @@ static cudnnStatus_t rnn_forward_cells(
   status = rnn_get_stream(handle, &stream);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
-  if (x_info->data_type != CUDNN_DATA_FLOAT ||
-      y_info->data_type != CUDNN_DATA_FLOAT ||
-      x_info->layout != CUDNN_RNN_DATA_LAYOUT_SEQ_MAJOR_UNPACKED ||
+  if (x_info->data_type != rnn->data_type ||
+      y_info->data_type != rnn->data_type ||
+      !rnn_data_type_supported(rnn->data_type) ||
+      (x_info->layout != CUDNN_RNN_DATA_LAYOUT_SEQ_MAJOR_UNPACKED &&
+       x_info->layout != CUDNN_RNN_DATA_LAYOUT_SEQ_MAJOR_PACKED) ||
       y_info->layout != x_info->layout ||
       x_info->max_sequence_length != y_info->max_sequence_length ||
       x_info->batch_size != y_info->batch_size ||
       x_info->vector_size != rnn->input_size ||
       y_info->vector_size != rnn->hidden_size * (int32_t)dirs) {
+    status = CUDNN_STATUS_NOT_SUPPORTED;
+    goto done;
+  }
+  const bool packed = x_info->layout == CUDNN_RNN_DATA_LAYOUT_SEQ_MAJOR_PACKED;
+  if (packed && device_sequence_lengths) {
     status = CUDNN_STATUS_NOT_SUPPORTED;
     goto done;
   }
@@ -2155,7 +2298,7 @@ static cudnnStatus_t rnn_forward_cells(
     goto done;
   }
   status = rnn_tensor_state_info(h_desc, x_info->batch_size, rnn->hidden_size,
-                                 (int)pseudo_layers, &h_state);
+                                 (int)pseudo_layers, rnn->data_type, &h_state);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   if (has_cells) {
@@ -2165,7 +2308,7 @@ static cudnnStatus_t rnn_forward_cells(
     }
     status = rnn_tensor_state_info(c_desc, x_info->batch_size,
                                    rnn->hidden_size, (int)pseudo_layers,
-                                   &c_state);
+                                   rnn->data_type, &c_state);
     if (status != CUDNN_STATUS_SUCCESS)
       goto done;
   }
@@ -2193,6 +2336,7 @@ static cudnnStatus_t rnn_forward_cells(
     goto done;
   }
 
+  const size_t data_element_size = rnn_element_size(rnn->data_type);
   const uint64_t t_count = (uint64_t)x_info->max_sequence_length;
   const uint64_t b_count = (uint64_t)x_info->batch_size;
   const uint64_t i_count = (uint64_t)rnn->input_size;
@@ -2209,14 +2353,29 @@ static cudnnStatus_t rnn_forward_cells(
       input_elements > NVK_CUDNN_RNN_MAX_ELEMENTS ||
       output_elements > NVK_CUDNN_RNN_MAX_ELEMENTS ||
       state_elements > NVK_CUDNN_RNN_MAX_ELEMENTS ||
-      input_elements > SIZE_MAX / sizeof(float) ||
-      output_elements > SIZE_MAX / sizeof(float) ||
-      state_elements > SIZE_MAX / sizeof(float)) {
+      input_elements > SIZE_MAX / data_element_size ||
+      output_elements > SIZE_MAX / data_element_size ||
+      state_elements > SIZE_MAX / data_element_size) {
     status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
     goto done;
   }
-  const size_t input_bytes = (size_t)input_elements * sizeof(float);
-  const size_t output_bytes = (size_t)output_elements * sizeof(float);
+  size_t input_bytes = (size_t)input_elements * data_element_size;
+  size_t output_bytes = (size_t)output_elements * data_element_size;
+  if (packed) {
+    /* The packed buffers hold only sum(lengths) rows instead of T * B. */
+    uint64_t rows = 0;
+    for (int batch = 0; batch < x_info->batch_size; ++batch)
+      rows += (uint64_t)x_info->sequence_lengths[batch];
+    const uint64_t packed_input = rows * i_count * data_element_size;
+    const uint64_t packed_output =
+        rows * h_count * (uint64_t)dirs * data_element_size;
+    if (packed_input > SIZE_MAX || packed_output > SIZE_MAX) {
+      status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+      goto done;
+    }
+    input_bytes = (size_t)packed_input;
+    output_bytes = (size_t)packed_output;
+  }
   status = rnn_validate_device_pointer(x_pointer, input_bytes);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
@@ -2349,6 +2508,21 @@ static cudnnStatus_t rnn_forward_cells(
   status = rnn_cells_ensure_kernels(&kernels);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
+  const bool use_f16 = rnn->data_type == CUDNN_DATA_HALF;
+  if (use_f16 && !kernels->f16_ready) {
+    status = CUDNN_STATUS_NOT_SUPPORTED_RUNTIME_PREREQUISITE_MISSING;
+    goto done;
+  }
+  CUfunction kernel_lengths = use_f16 ? kernels->lengths_f16 : kernels->lengths;
+  CUfunction kernel_init = use_f16 ? kernels->init_f16 : kernels->init;
+  CUfunction kernel_step = use_f16 ? kernels->step_f16 : kernels->step;
+  if (packed &&
+      !(use_f16 ? kernels->packed_f16_ready : kernels->packed_ready)) {
+    status = CUDNN_STATUS_NOT_SUPPORTED_RUNTIME_PREREQUISITE_MISSING;
+    goto done;
+  }
+  CUfunction kernel_unpack = use_f16 ? kernels->unpack_f16 : kernels->unpack;
+  CUfunction kernel_pack = use_f16 ? kernels->pack_f16 : kernels->pack;
   const uint32_t T = (uint32_t)x_info->max_sequence_length;
   const uint32_t B = (uint32_t)x_info->batch_size;
   const uint32_t I = (uint32_t)rnn->input_size;
@@ -2371,8 +2545,8 @@ static cudnnStatus_t rnn_forward_cells(
   const uint64_t per_pseudo = (uint64_t)T * B * H;
   uint8_t *const work_bytes = (uint8_t *)work_space;
   uint8_t *const reserve_bytes = (uint8_t *)reserve_space;
-  float *const buffers =
-      layers > 1 ? (float *)(work_bytes + ws_layout.buffers_offset) : NULL;
+  uint8_t *const buffers =
+      layers > 1 ? work_bytes + ws_layout.buffers_offset : NULL;
   float *const cell_scratch =
       (float *)(work_bytes + ws_layout.cell_scratch_offset);
   int32_t *const device_lengths =
@@ -2384,7 +2558,7 @@ static cudnnStatus_t rnn_forward_cells(
     lengths.dst = (uint64_t)(uintptr_t)device_lengths;
     lengths.batch_size = B;
     lengths.max_sequence_length = T;
-    status = rnn_cells_launch(kernels, kernels->lengths, &lengths, B,
+    status = rnn_cells_launch(kernels, kernel_lengths, &lengths, B,
                               (CUstream)stream);
     if (status != CUDNN_STATUS_SUCCESS)
       goto done;
@@ -2397,7 +2571,71 @@ static cudnnStatus_t rnn_forward_cells(
     }
   }
 
-  const uint64_t buffer_stride = (uint64_t)T * B * H * dirs;
+  uint8_t *packed_x_stage = NULL;
+  uint8_t *packed_y_stage = NULL;
+  int32_t *packed_offsets = NULL;
+  if (packed) {
+    uint64_t x_stage_offset = 0, y_stage_offset = 0, offsets_offset = 0;
+    uint64_t stage_total = 0;
+    if (nvk_cudnn_rnn_cells_packed_workspace_layout(
+            T, B, I, H, dirs, (uint32_t)data_element_size, &x_stage_offset,
+            &y_stage_offset, &offsets_offset, &stage_total) != 0) {
+      status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+      goto done;
+    }
+    const uint64_t stage_base = ws_layout.total_bytes;
+    packed_x_stage = work_bytes + stage_base + x_stage_offset;
+    packed_y_stage = work_bytes + stage_base + y_stage_offset;
+    packed_offsets = (int32_t *)(work_bytes + stage_base + offsets_offset);
+    int32_t *host_offsets = (int32_t *)malloc((size_t)T * sizeof(int32_t));
+    if (!host_offsets) {
+      status = CUDNN_STATUS_ALLOC_FAILED;
+      goto done;
+    }
+    uint64_t running = 0;
+    for (uint32_t time_step = 0; time_step < T; ++time_step) {
+      if (running > (uint64_t)INT32_MAX) {
+        free(host_offsets);
+        status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+        goto done;
+      }
+      host_offsets[time_step] = (int32_t)running;
+      uint32_t active = 0;
+      for (uint32_t batch = 0; batch < B; ++batch) {
+        if (x_info->sequence_lengths[batch] > (int32_t)time_step)
+          ++active;
+      }
+      running += active;
+    }
+    if (running > (uint64_t)INT32_MAX) {
+      free(host_offsets);
+      status = CUDNN_STATUS_NOT_SUPPORTED_SHAPE;
+      goto done;
+    }
+    CUresult result = cuMemcpyHtoD_v2((CUdeviceptr)packed_offsets,
+                                      host_offsets,
+                                      (size_t)T * sizeof(int32_t));
+    free(host_offsets);
+    if (result != CUDA_SUCCESS) {
+      status = rnn_map_driver_error(result);
+      goto done;
+    }
+    nvk_cudnn_rnn_cells_pack_f32_params unpack_params = {0};
+    unpack_params.src = (uint64_t)(uintptr_t)x_pointer;
+    unpack_params.dst = (uint64_t)(uintptr_t)packed_x_stage;
+    unpack_params.lengths = (uint64_t)(uintptr_t)device_lengths;
+    unpack_params.offsets = (uint64_t)(uintptr_t)packed_offsets;
+    unpack_params.max_sequence_length = T;
+    unpack_params.batch_size = B;
+    unpack_params.vector_size = I;
+    status = rnn_cells_launch(kernels, kernel_unpack, &unpack_params,
+                              (uint64_t)T * B * I, (CUstream)stream);
+    if (status != CUDNN_STATUS_SUCCESS)
+      goto done;
+  }
+
+  const uint64_t buffer_stride =
+      (uint64_t)T * B * H * dirs * (uint64_t)data_element_size;
   for (uint32_t layer = 0; layer < layers; ++layer) {
     for (uint32_t dir = 0; dir < dirs; ++dir) {
       const uint32_t pseudo = layer * dirs + dir;
@@ -2409,9 +2647,11 @@ static cudnnStatus_t rnn_forward_cells(
         goto done;
       }
       const uint64_t hx_offset =
-          (uint64_t)pseudo * (uint64_t)h_state.layer_stride * sizeof(float);
+          (uint64_t)pseudo * (uint64_t)h_state.layer_stride *
+          (uint64_t)data_element_size;
       const uint64_t cx_offset =
-          (uint64_t)pseudo * (uint64_t)c_state.layer_stride * sizeof(float);
+          (uint64_t)pseudo * (uint64_t)c_state.layer_stride *
+          (uint64_t)data_element_size;
       nvk_cudnn_rnn_cells_init_f32_params init = {0};
       init.hx = hx_pointer
                     ? (uint64_t)((uintptr_t)hx_pointer + (uintptr_t)hx_offset)
@@ -2437,23 +2677,23 @@ static cudnnStatus_t rnn_forward_cells(
       init.hy_hidden_stride = h_state.hidden_stride;
       init.cy_batch_stride = has_cells ? c_state.batch_stride : 0u;
       init.cy_hidden_stride = has_cells ? c_state.hidden_stride : 0u;
-      status = rnn_cells_launch(kernels, kernels->init, &init,
+      status = rnn_cells_launch(kernels, kernel_init, &init,
                                 (uint64_t)B * H, (CUstream)stream);
       if (status != CUDNN_STATUS_SUCCESS)
         goto done;
 
       const uint32_t feature = layer == 0 ? I : H * dirs;
       const void *const layer_x =
-          layer == 0 ? x_pointer
+          layer == 0 ? (packed ? (const void *)packed_x_stage : x_pointer)
                      : (const void *)(buffers +
                                       (uint64_t)(layer - 1) * buffer_stride);
       void *const layer_y =
           layer + 1 == layers
-              ? y_pointer
+              ? (packed ? (void *)packed_y_stage : y_pointer)
               : (void *)(buffers + (uint64_t)layer * buffer_stride);
       const uint64_t layer_weights =
           (uint64_t)((uintptr_t)weight_space +
-                     (uintptr_t)(layer_weight_offset * sizeof(float)));
+                     (uintptr_t)(layer_weight_offset * data_element_size));
       const uint64_t hidden_values =
           training ? (uint64_t)((uintptr_t)reserve_bytes +
                                 (uintptr_t)reserve_layout.hidden_values_offset +
@@ -2505,12 +2745,26 @@ static cudnnStatus_t rnn_forward_cells(
         step.cy_hidden_stride = has_cells ? c_state.hidden_stride : 0u;
         step.padding_fill = y_info->padding_fill;
         step.reserved0 = 0;
-        status = rnn_cells_launch(kernels, kernels->step, &step,
+        status = rnn_cells_launch(kernels, kernel_step, &step,
                                   (uint64_t)B * H, (CUstream)stream);
         if (status != CUDNN_STATUS_SUCCESS)
           goto done;
       }
     }
+  }
+  if (packed) {
+    nvk_cudnn_rnn_cells_pack_f32_params pack_params = {0};
+    pack_params.src = (uint64_t)(uintptr_t)packed_y_stage;
+    pack_params.dst = (uint64_t)(uintptr_t)y_pointer;
+    pack_params.lengths = (uint64_t)(uintptr_t)device_lengths;
+    pack_params.offsets = (uint64_t)(uintptr_t)packed_offsets;
+    pack_params.max_sequence_length = T;
+    pack_params.batch_size = B;
+    pack_params.vector_size = H * dirs;
+    status = rnn_cells_launch(kernels, kernel_pack, &pack_params,
+                              (uint64_t)T * B * H * dirs, (CUstream)stream);
+    if (status != CUDNN_STATUS_SUCCESS)
+      goto done;
   }
   status = CUDNN_STATUS_SUCCESS;
 done:
@@ -2570,7 +2824,7 @@ cudnnRNNForward(cudnnHandle_t handle, cudnnRNNDescriptor_t rnn_desc,
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   y_info_ready = true;
-  if (!rnn_is_legacy_config(&rnn)) {
+  if (rnn_forward_uses_cells(&rnn, x_info.layout)) {
     status = rnn_forward_cells(
         handle, &rnn, forward_mode, device_sequence_lengths, &x_info,
         x_pointer, &y_info, y_pointer, h_desc, hx_pointer, hy_pointer, c_desc,
@@ -2604,11 +2858,13 @@ cudnnRNNForward(cudnnHandle_t handle, cudnnRNNDescriptor_t rnn_desc,
     }
   }
   status = rnn_tensor_state_info(h_desc, x_info.batch_size,
-                                 rnn.hidden_size, 1, &h_state);
+                                 rnn.hidden_size, 1, CUDNN_DATA_FLOAT,
+                                 &h_state);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   status = rnn_tensor_state_info(c_desc, x_info.batch_size,
-                                 rnn.hidden_size, 1, &c_state);
+                                 rnn.hidden_size, 1, CUDNN_DATA_FLOAT,
+                                 &c_state);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   status = rnn_weight_space_size(&rnn, &required_weight_size);
@@ -2943,7 +3199,7 @@ cudnnStatus_t nvk_cudnn_rnn_tanh_backward_data_v8(
     }
   }
   status = rnn_tensor_state_info(h_desc, x_info.batch_size, rnn.hidden_size,
-                                 1, &h_state);
+                                 1, CUDNN_DATA_FLOAT, &h_state);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   status = rnn_weight_space_size(&rnn, &required_weight_size);
@@ -3196,7 +3452,7 @@ cudnnStatus_t nvk_cudnn_rnn_tanh_backward_weights_v8(
     }
   }
   status = rnn_tensor_state_info(h_desc, x_info.batch_size, rnn.hidden_size,
-                                 1, &h_state);
+                                 1, CUDNN_DATA_FLOAT, &h_state);
   if (status != CUDNN_STATUS_SUCCESS)
     goto done;
   status = rnn_weight_space_size(&rnn, &required_weight_size);

@@ -169,7 +169,7 @@ DNN_HEADERS += kernels/cudnn/rnn_tanh_f32_abi.h
 DNN_HEADERS += include/nvrtc.h kernels/cudnn/rnn_dynamic_tanh_f32_abi.h
 DNN_HEADERS += cudnn_rnn_tanh_training_internal.h kernels/cudnn/rnn_tanh_training_f32_abi.h
 DNN_HEADERS += kernels/cudnn/rnn_lstm_training_f32_abi.h kernels/cudnn/rnn_lstm_backward_f32_abi.h
-DNN_HEADERS += kernels/cudnn/rnn_cells_f32_abi.h
+DNN_HEADERS += kernels/cudnn/rnn_cells_f32_abi.h kernels/cudnn/rnn_cells_impl.cuh
 DNN_HEADERS += cudnn_reorder_internal.h
 DNN_HEADERS += include/cudnn_subquadratic_ops.h kernels/cudnn/causal_conv1d_f32_abi.h
 DNN_HEADERS += cudnn_api_lock.h
@@ -1265,6 +1265,14 @@ $(OUT)/cudnn_transform_tensor_ex: $(DNN_TRANSFORM_TENSOR_KERNEL)
 
 $(DNN_BACKWARD_FFT_KERNEL): kernels/cudnn/conv2d_backward_fft_f32.cu kernels/cudnn/conv2d_backward_fft_f32_abi.h kernels/cudnn/rebuild-conv2d-backward-fft-f32.sh kernels/cublaslt/verify_cubin.py | $(OUT)/ptxjit
 	PTXJIT="$(abspath $(OUT)/ptxjit)" NVJITLINK="$(NVK_CUDA_NVJITLINK)" SM=$(KERNEL_SM) sh kernels/cudnn/rebuild-conv2d-backward-fft-f32.sh
+
+# cuDNN RNN cells：rnn_cells_f32.cu 两次包含 rnn_cells_impl.cuh（FP32/FP16 各一套入口，另含 packed 变长的
+# unpack/pack staging kernel）。走通用 .cu -> PTX -> cubin 构建器；改 impl 头必须触发重编。
+kernels/cudnn/rnn_cells_f32.sm_$(KERNEL_SM).ptx kernels/cudnn/rnn_cells_f32.sm_$(KERNEL_SM).cubin: \
+        kernels/cudnn/rnn_cells_f32.cu kernels/cudnn/rnn_cells_impl.cuh kernels/cudnn/rnn_cells_f32_abi.h \
+        kernels/rebuild-cubin.sh | $(OUT)/ptxjit
+	PTXJIT="$(abspath $(OUT)/ptxjit)" NVJITLINK="$(NVK_CUDA_NVJITLINK)" SM=$(KERNEL_SM) \
+	    ./kernels/rebuild-cubin.sh kernels/cudnn/rnn_cells_f32.cu -I kernels/cudnn
 
 $(OUT)/cudnn_conv2d_backward_fft_gpu: tests/cudnn_conv2d_backward_fft_gpu.c $(DNN_HEADERS) include/cuda_runtime_api.h $(OUT)/libcudnn.dylib $(OUT)/libcudart.dylib $(DNN_BACKWARD_KERNEL) $(DNN_BACKWARD_FFT_KERNEL)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -Wno-deprecated-declarations -Iinclude "$<" \

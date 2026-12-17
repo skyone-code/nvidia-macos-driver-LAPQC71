@@ -42,6 +42,36 @@
   "nvk_cudnn_rnn_cells_wgrad_hh_f32_v1"
 #define NVK_CUDNN_RNN_CELLS_F32_KERNEL_WGRAD_BIAS \
   "nvk_cudnn_rnn_cells_wgrad_bias_f32_v1"
+#define NVK_CUDNN_RNN_CELLS_F32_KERNEL_UNPACK \
+  "nvk_cudnn_rnn_cells_unpack_f32_v1"
+#define NVK_CUDNN_RNN_CELLS_F32_KERNEL_PACK \
+  "nvk_cudnn_rnn_cells_pack_f32_v1"
+
+/* FP16 external-element flavour: identical parameter ABI, half tensors. */
+#define NVK_CUDNN_RNN_CELLS_F16_KERNEL_INIT \
+  "nvk_cudnn_rnn_cells_init_f16_v1"
+#define NVK_CUDNN_RNN_CELLS_F16_KERNEL_STEP \
+  "nvk_cudnn_rnn_cells_step_f16_v1"
+#define NVK_CUDNN_RNN_CELLS_F16_KERNEL_LENGTHS \
+  "nvk_cudnn_rnn_cells_lengths_f16_v1"
+#define NVK_CUDNN_RNN_CELLS_F16_KERNEL_BACKWARD_DELTA \
+  "nvk_cudnn_rnn_cells_backward_delta_f16_v1"
+#define NVK_CUDNN_RNN_CELLS_F16_KERNEL_BACKWARD_RECURRENT \
+  "nvk_cudnn_rnn_cells_backward_recurrent_f16_v1"
+#define NVK_CUDNN_RNN_CELLS_F16_KERNEL_BACKWARD_INPUT \
+  "nvk_cudnn_rnn_cells_backward_input_f16_v1"
+#define NVK_CUDNN_RNN_CELLS_F16_KERNEL_BACKWARD_FINISH \
+  "nvk_cudnn_rnn_cells_backward_finish_f16_v1"
+#define NVK_CUDNN_RNN_CELLS_F16_KERNEL_WGRAD_IH \
+  "nvk_cudnn_rnn_cells_wgrad_ih_f16_v1"
+#define NVK_CUDNN_RNN_CELLS_F16_KERNEL_WGRAD_HH \
+  "nvk_cudnn_rnn_cells_wgrad_hh_f16_v1"
+#define NVK_CUDNN_RNN_CELLS_F16_KERNEL_WGRAD_BIAS \
+  "nvk_cudnn_rnn_cells_wgrad_bias_f16_v1"
+#define NVK_CUDNN_RNN_CELLS_F16_KERNEL_UNPACK \
+  "nvk_cudnn_rnn_cells_unpack_f16_v1"
+#define NVK_CUDNN_RNN_CELLS_F16_KERNEL_PACK \
+  "nvk_cudnn_rnn_cells_pack_f16_v1"
 
 #define NVK_CUDNN_RNN_CELLS_TRAINING_RESERVE_MAGIC UINT32_C(0x4e564343)
 #define NVK_CUDNN_RNN_CELLS_TRAINING_RESERVE_VERSION 1u
@@ -107,6 +137,21 @@ typedef struct nvk_cudnn_rnn_cells_lengths_f32_params {
   uint32_t reserved0;
   uint32_t reserved1;
 } nvk_cudnn_rnn_cells_lengths_f32_params;
+
+/* SEQ_MAJOR_PACKED <-> internal SEQ_MAJOR_UNPACKED staging.
+ * unpack: src = packed rows, dst = T*B*vector padded layout (invalid rows 0).
+ * pack:   src = T*B*vector layout, dst = packed rows (invalid rows skipped).
+ * offsets[t] holds the packed row index of timestep t (T int32 entries). */
+typedef struct nvk_cudnn_rnn_cells_pack_f32_params {
+  uint64_t src;
+  uint64_t dst;
+  uint64_t lengths;
+  uint64_t offsets;
+  uint32_t max_sequence_length;
+  uint32_t batch_size;
+  uint32_t vector_size;
+  uint32_t reserved0;
+} nvk_cudnn_rnn_cells_pack_f32_params;
 
 typedef struct nvk_cudnn_rnn_cells_backward_delta_f32_params {
   uint64_t dy;
@@ -515,6 +560,59 @@ static inline int nvk_cudnn_rnn_cells_workspace_layout(
   return 0;
 }
 
+/* Extra workspace appended after the regular cells workspace for packed
+ * sequence staging: [x stage | y stage | timestep offsets].  Offsets are
+ * relative to the staging base (the 16-byte aligned cells workspace size). */
+static inline int nvk_cudnn_rnn_cells_packed_workspace_layout(
+    uint32_t T, uint32_t B, uint32_t I, uint32_t H, uint32_t D,
+    uint32_t element_size, uint64_t *x_stage_offset, uint64_t *y_stage_offset,
+    uint64_t *offsets_offset, uint64_t *total_bytes) {
+  if ((D != 1u && D != 2u) || T == 0 || B == 0 || I == 0 || H == 0 ||
+      (element_size != 2u && element_size != 4u))
+    return -1;
+  const uint64_t t = T, b = B, i = I, h = H, d = D, es = element_size;
+  if (t > UINT64_MAX / b)
+    return -1;
+  const uint64_t tb = t * b;
+  if (tb > UINT64_MAX / i || tb > UINT64_MAX / h)
+    return -1;
+  const uint64_t tbi = tb * i;
+  const uint64_t tbh = tb * h;
+  if (tbi > UINT64_MAX / es || tbh > UINT64_MAX / d)
+    return -1;
+  const uint64_t tbhd = tbh * d;
+  if (tbhd > UINT64_MAX / es)
+    return -1;
+  const uint64_t x_raw = tbi * es;
+  const uint64_t y_raw = tbhd * es;
+  if (x_raw > UINT64_MAX - 16u || y_raw > UINT64_MAX - 16u)
+    return -1;
+  const uint64_t x_bytes = nvk_cudnn_rnn_cells_align_up(x_raw, 16u);
+  const uint64_t y_bytes = nvk_cudnn_rnn_cells_align_up(y_raw, 16u);
+  if (t > UINT64_MAX / sizeof(int32_t))
+    return -1;
+  const uint64_t offsets_raw = t * (uint64_t)sizeof(int32_t);
+  if (offsets_raw > UINT64_MAX - 16u)
+    return -1;
+  const uint64_t offsets_bytes =
+      nvk_cudnn_rnn_cells_align_up(offsets_raw, 16u);
+  if (x_bytes > UINT64_MAX - y_bytes ||
+      x_bytes + y_bytes > UINT64_MAX - offsets_bytes)
+    return -1;
+  const uint64_t total = x_bytes + y_bytes + offsets_bytes;
+  if (total > SIZE_MAX)
+    return -1;
+  if (x_stage_offset)
+    *x_stage_offset = 0;
+  if (y_stage_offset)
+    *y_stage_offset = x_bytes;
+  if (offsets_offset)
+    *offsets_offset = x_bytes + y_bytes;
+  if (total_bytes)
+    *total_bytes = total;
+  return 0;
+}
+
 #if defined(__cplusplus)
 #define NVK_CUDNN_RNN_CELLS_ASSERT_SIZE(type, expected) \
   static_assert(sizeof(type) == (expected), #type " ABI size")
@@ -526,6 +624,7 @@ static inline int nvk_cudnn_rnn_cells_workspace_layout(
 NVK_CUDNN_RNN_CELLS_ASSERT_SIZE(nvk_cudnn_rnn_cells_init_f32_params, 88);
 NVK_CUDNN_RNN_CELLS_ASSERT_SIZE(nvk_cudnn_rnn_cells_step_f32_params, 168);
 NVK_CUDNN_RNN_CELLS_ASSERT_SIZE(nvk_cudnn_rnn_cells_lengths_f32_params, 32);
+NVK_CUDNN_RNN_CELLS_ASSERT_SIZE(nvk_cudnn_rnn_cells_pack_f32_params, 48);
 NVK_CUDNN_RNN_CELLS_ASSERT_SIZE(
     nvk_cudnn_rnn_cells_backward_delta_f32_params, 160);
 NVK_CUDNN_RNN_CELLS_ASSERT_SIZE(

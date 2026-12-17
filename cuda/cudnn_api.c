@@ -3551,10 +3551,6 @@ static cudnnStatus_t conv_gemm_forward(cudnnHandle_t handle,
         return CUDNN_STATUS_SUCCESS;
     }
   }
-  CUdeviceptr col = 0;
-  cudnnStatus_t status = conv_gemm_scratch(handle, col_bytes, &col);
-  if (status != CUDNN_STATUS_SUCCESS)
-    return status;
   /* 2D 版本：rmvpe 的 Conv2d 栈（h = 128）在这种 im2col 上要写 1 GB 级的 col 缓冲，
    * 同样把取数搬进内核。关掉：NVK_CUDNN_CONV_IGEMM=0。 */
   {
@@ -3603,6 +3599,24 @@ static cudnnStatus_t conv_gemm_forward(cudnnHandle_t handle,
         return CUDNN_STATUS_SUCCESS;
     }
   }
+  /* 流捕获期间不能首次分配 col 缓冲或首次创建每句柄 cublas 句柄：底层的
+   * cuMemAlloc_v2 / cuModuleLoad 在捕获中会返回 STREAM_CAPTURE_UNSUPPORTED
+   * 并把整条捕获置为 invalidated（之后连普通 kernel launch 都报 901）。
+   * 捕获中遇到还没热起来的快路径就放弃，回退到 execute_convolution 的常规
+   * 卷积内核——它的模块在 cudnnCreate 时已加载，纯 launch 可以正常入图。 */
+  {
+    bool capturing = false;
+    if (runtime_error_capture_status((CUstream)handle->stream, &capturing) ==
+            CUDNN_STATUS_SUCCESS &&
+        capturing &&
+        (!handle->conv_scratch || handle->conv_scratch_bytes < col_bytes ||
+         !handle->matmul_handle))
+      return CUDNN_STATUS_NOT_SUPPORTED;
+  }
+  CUdeviceptr col = 0;
+  cudnnStatus_t status = conv_gemm_scratch(handle, col_bytes, &col);
+  if (status != CUDNN_STATUS_SUCCESS)
+    return status;
   struct timespec t0, t1, t2;
   if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG"))
     clock_gettime(CLOCK_MONOTONIC, &t0);

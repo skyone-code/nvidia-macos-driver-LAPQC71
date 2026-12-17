@@ -64,8 +64,9 @@ nvk_cublas_gemm_batched_ptrarray(
 #define NVK_LAUNCH_BOUNDS_256 __attribute__((launch_bounds(256)))
 /* 不用 __nvvm_barrier_sync：clang/nvJitLink 会把它降成对 __cuda_sm70_barrier_sync_0 帮助函数的 call，而本运行时的模块加载器
  * 只映射入口自己的 .text，跨函数 CAL 会打到未映射内存（GPU fault）。
- * 直接内联 bar.sync，ptxas 会原地展开。 */
-#define nvk_block_sync() __asm__ volatile("bar.sync 0;")
+ * 直接内联 bar.sync，ptxas 会原地展开。
+ * "memory" clobber 让编译器不把共享内存读写跨过屏障重排（同 conv2d/tinyblas/gemm_tiled）。 */
+#define nvk_block_sync() __asm__ volatile("bar.sync 0;" ::: "memory")
 #define NVK_TILE_M 64
 #define NVK_TILE_N 64
 #define NVK_TILE_K 16
