@@ -266,10 +266,13 @@ int main(void) {
     }
   }
 
+  workspace_size = 0;
+  reserve_space_size = 0;
   if (cudnnGetRNNTempSpaceSizes(handle, rnn_desc, CUDNN_FWD_MODE_INFERENCE,
                                 packed_desc, &workspace_size,
-                                &reserve_space_size) != CUDNN_STATUS_NOT_SUPPORTED) {
-    fputs("workspace query accepted packed sequence layout\n", stderr);
+                                &reserve_space_size) != CUDNN_STATUS_SUCCESS ||
+      workspace_size == 0 || reserve_space_size != 0) {
+    fputs("workspace query rejected packed sequence layout\n", stderr);
     goto cleanup;
   }
   CHECK_CUDNN(cudnnSetRNNDataDescriptor(
@@ -292,9 +295,9 @@ int main(void) {
       CUDNN_RNN_PADDED_IO_DISABLED));
   if (cudnnGetRNNWeightSpaceSize(handle, rnn_desc,
                                  &rejected_weight_space_size) !=
-          CUDNN_STATUS_NOT_SUPPORTED ||
-      rejected_weight_space_size != 123) {
-    fputs("weight query accepted disabled padded I/O\n", stderr);
+          CUDNN_STATUS_SUCCESS ||
+      rejected_weight_space_size != weight_space_size) {
+    fputs("weight query rejected disabled padded I/O\n", stderr);
     goto cleanup;
   }
   CHECK_CUDNN(cudnnSetRNNDescriptor_v8(

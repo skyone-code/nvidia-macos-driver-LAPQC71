@@ -112,13 +112,13 @@ int main()
                     expected = 16;
                     break;
                 case 128:
-                    expected = 12;
+                    expected = device_is_sm75 ? 8 : 12;
                     break;
                 case 256:
-                    expected = 6;
+                    expected = device_is_sm75 ? 4 : 6;
                     break;
                 case 512:
-                    expected = 3;
+                    expected = device_is_sm75 ? 2 : 3;
                     break;
                 case 1024:
                     expected = 1;

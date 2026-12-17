@@ -2,6 +2,7 @@
 """Verify B2B causal-forward PTX/cubin ABI and stack-free code shape."""
 
 import argparse
+import os
 import re
 import struct
 import sys
@@ -13,6 +14,7 @@ from verify_cubin import verify_cubin, verify_ptx  # noqa: E402
 
 ENTRY = "nvk_cudnn_b2b_causal_conv1d_forward_f32_v1"
 PARAM_SIZE = 72
+TARGET_SM = int(os.environ.get("SM", "86"))
 
 
 def fail(message):
@@ -21,7 +23,7 @@ def fail(message):
 
 def verify_no_stack_ptx(path):
     text = "\n".join(line.split("//", 1)[0] for line in Path(path).read_text().splitlines())
-    verify_ptx(path, ENTRY, PARAM_SIZE)
+    verify_ptx(path, ENTRY, PARAM_SIZE, sm=TARGET_SM)
     if re.search(r"(?m)^\s*\.local(?:\s|$)|\b(?:ld|st|cvta)\.local\b", text):
         fail("PTX contains local-memory or stack storage")
     print("PTX: no .local declarations or local-memory instructions")
@@ -90,7 +92,7 @@ def verify_no_stack_cubin(path):
             fail(f"unsupported metadata record format {record_format:#x}")
     if cursor != len(info) or param_records != [(0, 0, PARAM_SIZE)]:
         fail(f"bad kernel parameter ABI metadata: {param_records}")
-    verify_cubin(path, ENTRY, PARAM_SIZE)
+    verify_cubin(path, ENTRY, PARAM_SIZE, sm=TARGET_SM)
     print("ELF: no local-memory sections or nonzero frame/stack-size metadata")
 
 

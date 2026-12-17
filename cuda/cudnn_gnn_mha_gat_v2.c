@@ -174,7 +174,7 @@ static cudnnStatus_t gatv2_validate_context(cudaStream_t stream,
     return gatv2_map_driver_error(result);
   /* The checked artifact targets the build-time SM (NVK_CUDA_BUNDLED_SM); this subset is currently validated
    * only for compute capability 8.6 and later devices in the same major. */
-  if (major != 8 || minor < 6)
+  if (major != NVK_CUDA_BUNDLED_SM / 10 || minor < NVK_CUDA_BUNDLED_SM % 10)
     return CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH;
   *context = current;
   return CUDNN_STATUS_SUCCESS;

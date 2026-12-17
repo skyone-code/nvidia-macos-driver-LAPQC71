@@ -174,7 +174,7 @@ static cudnnStatus_t gnn_validate_context(cudaStream_t stream,
   /* The loaded implementation is a native cubin (built for NVK_CUDA_BUNDLED_SM), not PTX. Cubins are
    * forward compatible within the same compute-capability major, but not
    * backward compatible or portable across majors. */
-  if (major != 8 || minor < 6)
+  if (major != NVK_CUDA_BUNDLED_SM / 10 || minor < NVK_CUDA_BUNDLED_SM % 10)
     return CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH;
   *context = current;
   return CUDNN_STATUS_SUCCESS;

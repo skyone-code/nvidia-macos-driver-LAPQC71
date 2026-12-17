@@ -194,11 +194,11 @@ int main(int argc, char **argv)
             }
         }
     } else if (default_fixture) {
-        /* This checked-in ABI 7 vector cubin targets virtual and physical sm_86.
-         * It has no tkinfo ptxas record, so the Driver cache-mode query is
-         * unsupported and must leave the output value untouched. */
+        /* The checked-in vector cubin is built for the configured bundled SM
+         * (virtual and physical). It has no tkinfo ptxas record, so the Driver
+         * cache-mode query is unsupported and must leave the output untouched. */
         check_expected_ptx = 1;
-        expected_ptx = 86;
+        expected_ptx = NVK_CUDA_BUNDLED_SM;
         check_expected_cache = 1;
         expected_cache_unsupported = 1;
     }
@@ -267,12 +267,12 @@ int main(int argc, char **argv)
                                   function),
                "binary version"))
         goto done;
-    if ((default_fixture || check_expected_ptx) && binary_version != 86) {
-        fprintf(stderr, "binary version: expected 86, got %d\n", binary_version);
+    if ((default_fixture || check_expected_ptx) && binary_version != NVK_CUDA_BUNDLED_SM) {
+        fprintf(stderr, "binary version: expected %d, got %d\n", NVK_CUDA_BUNDLED_SM, binary_version);
         goto done;
     }
     printf("PASS binary version=%d%s\n", binary_version,
-           (default_fixture || check_expected_ptx) ? " (expected sm_86)" : "");
+           (default_fixture || check_expected_ptx) ? " (expected bundled sm)" : "");
 
     const int cache_sentinel = 0x5a5a;
     int cache_mode = cache_sentinel;

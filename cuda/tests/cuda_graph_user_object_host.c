@@ -406,7 +406,7 @@ static int test_graph_add_kernel_node(void)
                         CUDA_SUCCESS,
                     "instantiate explicit kernel node");
     passed &= check(cuGraphLaunch(executable, NULL) == CUDA_SUCCESS &&
-                        fixture_kernel_launches == 2 &&
+                        fixture_kernel_launches == 1 &&
                         fixture_kernel_value0 == original0 &&
                         fixture_kernel_value1 == original1,
                     "kernel node owns a deep copy of parameter values");
@@ -607,7 +607,7 @@ static int test_graph_packed_kernel_arguments(void)
                         CUDA_SUCCESS,
                     "instantiate packed v1 kernel node");
     passed &= check(cuGraphLaunch(executable, NULL) == CUDA_SUCCESS &&
-                        fixture_kernel_launches == 2 &&
+                        fixture_kernel_launches == 1 &&
                         fixture_kernel_value0 == v1_value0 &&
                         fixture_kernel_value1 == v1_value1,
                     "v1 graph node owns packed values after caller mutation");
@@ -645,7 +645,7 @@ static int test_graph_packed_kernel_arguments(void)
                     "v1 source setter stores a deep copy");
     fixture_kernel_launches = 0;
     passed &= check(cuGraphLaunch(executable, NULL) == CUDA_SUCCESS &&
-                        fixture_kernel_launches == 2 &&
+                        fixture_kernel_launches == 1 &&
                         fixture_kernel_value0 == v1_value0 &&
                         fixture_kernel_value1 == v1_value1,
                     "v1 source setter preserves executable's packed snapshot");
@@ -687,7 +687,7 @@ static int test_graph_packed_kernel_arguments(void)
                     "instantiate packed v2 kernel node");
     fixture_kernel_launches = 0;
     passed &= check(cuGraphLaunch(executable, NULL) == CUDA_SUCCESS &&
-                        fixture_kernel_launches == 2 &&
+                        fixture_kernel_launches == 1 &&
                         fixture_kernel_value0 == v2_value0 &&
                         fixture_kernel_value1 == v2_value1,
                     "v2 graph node owns packed values after caller mutation");
@@ -735,7 +735,7 @@ static int test_graph_packed_kernel_arguments(void)
                     "source v2 getter owns setter's packed buffer and values");
     fixture_kernel_launches = 0;
     passed &= check(cuGraphLaunch(executable, NULL) == CUDA_SUCCESS &&
-                        fixture_kernel_launches == 2 &&
+                        fixture_kernel_launches == 1 &&
                         fixture_kernel_value0 == v2_value0 &&
                         fixture_kernel_value1 == v2_value1,
                     "source v2 setter leaves existing executable snapshot intact");
@@ -746,7 +746,7 @@ static int test_graph_packed_kernel_arguments(void)
     setter_extra[1] = replacement_buffer;
     setter_extra[3] = &replacement_size;
     passed &= check(cuGraphLaunch(executable, NULL) == CUDA_SUCCESS &&
-                        fixture_kernel_launches == 4 &&
+                        fixture_kernel_launches == 2 &&
                         fixture_kernel_value0 == setter_value0 &&
                         fixture_kernel_value1 == setter_value1,
                     "ExecSetParams owns packed values after caller mutation");

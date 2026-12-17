@@ -207,7 +207,7 @@ static cudnnStatus_t gatv2b_validate_context(cudaStream_t stream,
                                   *device);
   if (result != CUDA_SUCCESS)
     return gatv2b_map_driver_error(result);
-  if (major != 8 || minor < 6)
+  if (major != NVK_CUDA_BUNDLED_SM / 10 || minor < NVK_CUDA_BUNDLED_SM % 10)
     return CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH;
   *context = current;
   return CUDNN_STATUS_SUCCESS;

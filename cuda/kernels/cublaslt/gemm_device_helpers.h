@@ -63,6 +63,11 @@ nvk_gemm_float_to_bf16(float value)
      * half, then truncate). */
     union { float f; uint32_t u; } conv;
     conv.f = value;
+    /* NaN (including the qNaN payload 0x7fffffff produced by div.rn.f32) must
+     * not take the rounding path: adding the bias carries into bit 16 and
+     * turns the value into +/-0 or Inf. Keep it a quiet NaN instead. */
+    if ((conv.u & 0x7fffffffu) > 0x7f800000u)
+        return (uint16_t)((conv.u >> 16) | 0x0040u);
     const uint32_t rounding_bias = ((conv.u >> 16) & 1u) + 0x7fffu;
     return (uint16_t)((conv.u + rounding_bias) >> 16);
 #else

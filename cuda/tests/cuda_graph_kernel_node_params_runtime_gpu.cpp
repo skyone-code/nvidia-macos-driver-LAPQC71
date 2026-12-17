@@ -11,7 +11,10 @@ namespace {
 
 constexpr uint32_t wrapper_magic = 0x466243b1u;
 constexpr uint32_t fatbin_magic = 0xba55ed50u;
-constexpr uint32_t target_sm = 86;
+#ifndef NVK_CUDA_BUNDLED_SM
+#define NVK_CUDA_BUNDLED_SM 86
+#endif
+constexpr uint32_t target_sm = NVK_CUDA_BUNDLED_SM;
 constexpr unsigned int threads = 64;
 
 void append_u16(std::vector<uint8_t> &bytes, uint16_t value)

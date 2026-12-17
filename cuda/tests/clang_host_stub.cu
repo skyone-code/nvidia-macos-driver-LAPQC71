@@ -46,7 +46,8 @@ int main()
     cudaFuncAttributes attr = {};
     const void *fn = reinterpret_cast<const void *>(&vector_add);
     if (!check(cudaFuncGetAttributes(&attr, fn), "registered function attributes") ||
-        attr.ptxVersion != 86 || attr.binaryVersion != 86 || attr.numRegs != 12 ||
+        attr.ptxVersion != NVK_CUDA_BUNDLED_SM ||
+        attr.binaryVersion != NVK_CUDA_BUNDLED_SM || attr.numRegs != 12 ||
         attr.constSizeBytes != 380 || attr.localSizeBytes || attr.sharedSizeBytes ||
         attr.maxThreadsPerBlock != 1024 || attr.maxDynamicSharedSizeBytes <= 0)
         return 1;

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <cuda.h>
+#include "../cubin_elf.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -132,10 +133,10 @@ static int verify_contextless_metadata(CUlibrary library, CUdevice device,
     DRIVER_CHECK(cuKernelGetAttribute(&binary_version,
                                       CU_FUNC_ATTRIBUTE_BINARY_VERSION,
                                       named, device));
-    if (binary_version != 86) {
+    if (binary_version != NVK_CUDA_BUNDLED_SM) {
         fprintf(stderr,
-                "FAIL %s: contextless kernel binary version is %d, expected sm_86 (86)\n",
-                g_case, binary_version);
+                "FAIL %s: contextless kernel binary version is %d, expected sm_%s\n",
+                g_case, binary_version, NVK_CUDA_BUNDLED_SM_STRING);
         goto cleanup;
     }
 

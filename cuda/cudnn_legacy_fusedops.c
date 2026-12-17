@@ -274,7 +274,7 @@ static cudnnStatus_t ensure_fused_kernel(CUcontext context,
     pthread_mutex_unlock(&g_fused_module_lock);
     return fused_map_driver_error(result);
   }
-  if (major != 8 || minor < 6) {
+  if (major != NVK_CUDA_BUNDLED_SM / 10 || minor < NVK_CUDA_BUNDLED_SM % 10) {
     pthread_mutex_unlock(&g_fused_module_lock);
     return CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH;
   }

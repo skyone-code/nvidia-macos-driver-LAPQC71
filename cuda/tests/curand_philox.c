@@ -150,9 +150,9 @@ int main(int argc, char **argv) {
                                     device));
   CHECK_CUDA(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
                                     device));
-  if (major != 8 || minor != 6) {
-    fprintf(stderr, "expected RTX 3080 sm_86 test device; got sm_%d%d\n",
-            major, minor);
+  if (major != NVK_CUDA_BUNDLED_SM / 10 || minor != NVK_CUDA_BUNDLED_SM % 10) {
+    fprintf(stderr, "expected bundled sm_%d test device; got sm_%d%d\n",
+            NVK_CUDA_BUNDLED_SM, major, minor);
     goto cleanup;
   }
 

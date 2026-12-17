@@ -714,9 +714,19 @@ static int test_errors(void)
         if (plan) (void)cufftDestroy(plan);
         return 0;
     }
+    /* Non-power-of-two lengths are served by the DFT fallback kernel. */
     result = cufftPlan1d(&plan, 513, CUFFT_C2C, 1);
+    if (result != CUFFT_SUCCESS) {
+        fprintf(stderr, "non-power-of-two n=513 returned %d, expected SUCCESS\n",
+                (int)result);
+        if (plan) (void)cufftDestroy(plan);
+        return 0;
+    }
+    (void)cufftDestroy(plan);
+    plan = 0;
+    result = cufftPlan1d(&plan, -1, CUFFT_C2C, 1);
     if (result != CUFFT_INVALID_SIZE) {
-        fprintf(stderr, "unsupported n=513 returned %d, expected INVALID_SIZE\n",
+        fprintf(stderr, "negative n returned %d, expected INVALID_SIZE\n",
                 (int)result);
         if (plan) (void)cufftDestroy(plan);
         return 0;

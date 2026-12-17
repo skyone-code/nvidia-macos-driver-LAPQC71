@@ -1,4 +1,5 @@
 #include <cuda.h>
+#include "../cubin_elf.h"
 #include <cuda_runtime_api.h>
 
 #include <pthread.h>
@@ -51,8 +52,10 @@ static int observe_device(struct device_observation *out)
         cuCtxGetCurrent(&current) != CUDA_SUCCESS || current != NULL)
         return 1;
     if (out->driver_count != 1 || out->runtime_count != 1 ||
-        out->properties.totalGlobalMem == 0 || out->properties.major != 8 ||
-        out->properties.minor != 6 || major != 8 || minor != 6 ||
+        out->properties.totalGlobalMem == 0 ||
+        out->properties.major != NVK_CUDA_BUNDLED_SM / 10 ||
+        out->properties.minor != NVK_CUDA_BUNDLED_SM % 10 ||
+        major != NVK_CUDA_BUNDLED_SM / 10 || minor != NVK_CUDA_BUNDLED_SM % 10 ||
         pci_device != device || runtime_sms != sm_count ||
         out->properties.multiProcessorCount != sm_count ||
         strcmp(name, out->properties.name) != 0 ||

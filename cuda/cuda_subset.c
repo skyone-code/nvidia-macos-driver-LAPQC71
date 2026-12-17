@@ -2040,6 +2040,45 @@ static bool host_pointer_intersects_device(CUcontext context,
     return false;
 }
 
+/* host_pointer_intersects_device() only compares CPU aliases because GPU VAs
+ * share the numeric window with process mappings. A caller that passes a
+ * device address as a host endpoint (e.g. HostToDevice with a cudaMalloc
+ * pointer as source) therefore reaches the staging path and dereferences an
+ * unmapped address. Only when the range numerically matches a live device
+ * range do we consult the page map: a real host mapping in the same window
+ * stays valid, an unmapped GPU VA is rejected before any CPU access. */
+static bool host_endpoint_is_unmapped_device_range(CUcontext context,
+                                                   const void *pointer,
+                                                   size_t bytes,
+                                                   vm_prot_t required_protection)
+{
+    uintptr_t begin = (uintptr_t)pointer;
+    uintptr_t end;
+    if (!pointer || bytes > UINTPTR_MAX - begin)
+        return false;
+    end = begin + bytes;
+    for (struct CudaAllocation *item = g_allocations; item; item = item->next) {
+        if (!item->live || item->context != context || !item->vk)
+            continue;
+        uintptr_t start = (uintptr_t)item->address;
+        if (start >= end || begin >= start + item->size)
+            continue;
+        if (!host_range_has_protection(pointer, bytes, required_protection))
+            return true;
+    }
+    for (struct CudaHostAllocation *item = g_host_allocations;
+         item; item = item->next) {
+        if (!item->vk || !host_allocation_context_matches(item, context))
+            continue;
+        uintptr_t start = (uintptr_t)cuda_vk_buffer_address(item->vk);
+        if (!start || start >= end || begin >= start + item->size)
+            continue;
+        if (!host_range_has_protection(pointer, bytes, required_protection))
+            return true;
+    }
+    return false;
+}
+
 /* The Vulkan user-mode driver (libvulkan_nouveau) gives up on a channel whose
  * semaphore stands still for NVRM_FLUSH_TIMEOUT_MS and reports
  * VK_ERROR_DEVICE_LOST - with its own log line admitting "the GPU was still
@@ -5319,6 +5358,12 @@ static CUresult copy_host_to_device(CUdeviceptr destination,
                 source, bytes);
         return CUDA_ERROR_INVALID_VALUE;
     }
+    if (host_endpoint_is_unmapped_device_range(context, source, bytes,
+                                               VM_PROT_READ)) {
+        fprintf(stderr, "cuda_subset: h2d reject unmapped device source=%p bytes=%zu\n",
+                source, bytes);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     host_allocation = find_host_range(source, bytes, &host_intersects);
     if (!host_allocation && host_intersects) {
         return CUDA_ERROR_INVALID_VALUE;
@@ -5422,6 +5467,9 @@ static CUresult copy_device_to_host(void *destination,
     if (result != CUDA_SUCCESS)
         return result;
     if (host_pointer_intersects_device(context, destination, bytes))
+        return CUDA_ERROR_INVALID_VALUE;
+    if (host_endpoint_is_unmapped_device_range(context, destination, bytes,
+                                               VM_PROT_WRITE))
         return CUDA_ERROR_INVALID_VALUE;
     host_allocation = find_host_range(destination, bytes, &host_intersects);
     if (!host_allocation && host_intersects)

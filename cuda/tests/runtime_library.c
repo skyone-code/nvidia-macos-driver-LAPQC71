@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <cuda_runtime_api.h>
+#include "../cubin_elf.h"
 
 #include <inttypes.h>
 #include <stdint.h>
@@ -218,7 +219,7 @@ static int check_kernel_metadata(cudaLibrary_t library, cudaKernel_t *kernel_out
     }
     RT(cudaFuncGetAttributes(&attributes, (const void *)named));
     if (attributes.maxThreadsPerBlock < (int)kThreadsPerBlock ||
-        attributes.binaryVersion != 86) {
+        attributes.binaryVersion != NVK_CUDA_BUNDLED_SM) {
         fprintf(stderr,
                 "FAIL %s: attributes report maxThreadsPerBlock=%d binaryVersion=%d\n",
                 g_case, attributes.maxThreadsPerBlock,

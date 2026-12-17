@@ -12,7 +12,7 @@
 enum {
     wrapper_magic = 0x466243b1u,
     fatbin_magic = 0xba55ed50u,
-    target_sm = 86,
+    target_sm = NVK_CUDA_BUNDLED_SM,
     threads_per_block = 64,
     element_count = 259,
     output_capacity = 263,

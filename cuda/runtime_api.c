@@ -352,6 +352,33 @@ cudaError_t nvkRuntimeValidateHostCopyEndpoint(
                                          require_pageable);
 }
 
+/* Explicit cudaMemcpyHostToHost skips pointer classification (a host mmap
+ * can numerically fall inside the GPU VA window and would be misclassified as
+ * device memory). It still must bound pinned endpoints to their allocation and
+ * verify the process page map has the required access before touching CPU
+ * memory: an overflowing pinned range or an unmapped address (including a
+ * device VA passed as a host endpoint) must fail with InvalidValue instead of
+ * reading past the allocation or crashing in memmove. */
+static cudaError_t validate_explicit_host_copy_endpoint(
+    const void *pointer, size_t bytes, bool destination)
+{
+    RuntimeCopyPointerInfo info;
+
+    if (!pointer)
+        return cudaErrorInvalidValue;
+    cudaError_t error = nvkRuntimeClassifyCopyPointer(pointer, &info);
+    if (error != cudaSuccess)
+        return error;
+    if (info.type == RUNTIME_COPY_HOST_PINNED) {
+        uintptr_t address = (uintptr_t)pointer;
+        if (address < info.range_start ||
+            address - info.range_start > info.range_size ||
+            bytes > info.range_size - (address - info.range_start))
+            return cudaErrorInvalidValue;
+    }
+    return nvkRuntimeValidateHostVMRange(pointer, bytes, destination, false);
+}
+
 bool nvkRuntimeCopyPointerIsDevice(const RuntimeCopyPointerInfo *info)
 {
     return info && info->type == RUNTIME_COPY_DEVICE;
@@ -763,6 +790,12 @@ static cudaError_t memcpy_default_stream(void *destination,
 
     if (kind == cudaMemcpyHostToHost) {
         CUstream stream = per_thread ? CU_STREAM_PER_THREAD : CU_STREAM_LEGACY;
+        error = validate_explicit_host_copy_endpoint(source, bytes, false);
+        if (error != cudaSuccess)
+            return remember_error(error);
+        error = validate_explicit_host_copy_endpoint(destination, bytes, true);
+        if (error != cudaSuccess)
+            return remember_error(error);
         error = from_driver(cuStreamSynchronize(stream));
         if (error != cudaSuccess)
             return remember_error(error);
@@ -1146,6 +1179,12 @@ cudaError_t CUDARTAPI cudaMemcpyAsync(void *destination,
     }
 
     if (kind == cudaMemcpyHostToHost) {
+        error = validate_explicit_host_copy_endpoint(source, bytes, false);
+        if (error != cudaSuccess)
+            return remember_error(error);
+        error = validate_explicit_host_copy_endpoint(destination, bytes, true);
+        if (error != cudaSuccess)
+            return remember_error(error);
         result = cuStreamSynchronize(stream);
         if (result != CUDA_SUCCESS)
             return remember_error(from_driver(result));

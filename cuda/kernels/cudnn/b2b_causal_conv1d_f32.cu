@@ -44,8 +44,12 @@ DEVICE void store(uint64_t address, uint64_t index, uint32_t type, T value) {
     /* Round-to-nearest-even f32 -> bf16 without the sm_80 conversion. */
     union { float f; uint32_t u; } split;
     split.f = (float)value;
-    const uint32_t rounded = split.u + 0x7fffu + ((split.u >> 16) & 1u);
-    bits = (uint16_t)(rounded >> 16);
+    if ((split.u & 0x7fffffffu) > 0x7f800000u)
+      bits = (uint16_t)((split.u >> 16) | 0x0040u);
+    else {
+      const uint32_t rounded = split.u + 0x7fffu + ((split.u >> 16) & 1u);
+      bits = (uint16_t)(rounded >> 16);
+    }
   }
 #endif
   ((uint16_t *)(uintptr_t)address)[index] = bits;
