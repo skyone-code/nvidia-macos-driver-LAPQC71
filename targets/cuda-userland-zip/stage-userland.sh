@@ -67,9 +67,11 @@ cubin_count=$(find "$stage/share/nvk-cuda/kernels" -name "*.sm_75.cubin" | wc -l
 echo "staged $cubin_count sm_75 cubins"
 
 step "VERSION provenance"
-drv_commit=$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown)
-# Mark a staged round that carries not-yet-committed source/library changes.
-if ! git -C "$repo" diff --quiet -- cuda targets/sm_75 2>/dev/null; then
+# The commit that last touched the CUDA sources or the sm_75 library set.
+# Build output (cuda/build-sm75) is tracked for historical reasons; its object
+# churn must not mark a clean source round as dirty or shadow the real commit.
+drv_commit=$(git -C "$repo" log -1 --format=%h -- cuda targets/sm_75 ':(exclude)cuda/build-sm75' 2>/dev/null || echo unknown)
+if ! git -C "$repo" diff --quiet -- cuda targets/sm_75 ':(exclude)cuda/build-sm75' 2>/dev/null; then
   drv_commit="$drv_commit-dirty"
 fi
 cat > "$stage/VERSION" <<EOF
