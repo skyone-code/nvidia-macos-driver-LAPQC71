@@ -19,7 +19,7 @@
 #include "class/cl90f1.h"
 #include "nv-unix-nvos-params-wrappers.h"
 
-enum { SEL_ESC = 1, SEL_BINDFD = 3, SEL_EVWAIT = 6 };
+enum { SEL_ESC = 1, SEL_BINDFD = 3, SEL_EVWAIT = 6, SEL_CAPS = 7, SEL_FORGET_TOKEN = 8 };
 
 static io_connect_t open_conn_fd(NvU32 type, int *fdOut)
 {
@@ -99,6 +99,12 @@ int rm_open(Rm *rm)
 void rm_close(Rm *rm)
 {
     if (rm->client) { NVOS00_PARAMETERS p = { .hRoot = rm->client, .hObjectParent = rm->client, .hObjectOld = rm->client }; rm_esc(rm, rm->ctl, NV_ESC_RM_FREE, &p, sizeof p); }
+    for (int i = 0; i < 2; i++) {
+        RmHub *h = &rm->hub[i];
+        if (h->conn) { IOServiceClose(h->conn); h->conn = 0; }
+        if (h->fd >= 0) { close(h->fd); h->fd = -1; }
+        if (h->lockInit) { pthread_mutex_destroy(&h->lock); h->lockInit = false; }
+    }
     if (rm->dev) IOServiceClose(rm->dev);
     if (rm->ctl) IOServiceClose(rm->ctl);
     if (rm->devFd > 0) close(rm->devFd);
@@ -114,12 +120,79 @@ NV_STATUS rm_va_init(Rm *rm)
     return rm_alloc(rm, rm->device, rm->vaspace, FERMI_VASPACE_A, &p);
 }
 
+// A hub connection for this node type with its lock held, or NULL to take the one-connection-per-mapping path (kext
+// without token mappings, or a hub that had to be retired). The kext keeps one pending mapping context per client, so
+// RM_MAP_MEMORY and the map run under the hub's lock.
+static RmHub *hub_begin(Rm *rm, int nodeType)
+{
+    const char *one = getenv("RM_ONE_CONN_PER_MAP");   // escape hatch: force the old one-connection-per-mapping path
+    if (one && one[0] == '1') return NULL;
+    RmHub *h = &rm->hub[nodeType ? 1 : 0];
+    if (h->retired) return NULL;
+    if (!h->lockInit) {
+        if (pthread_mutex_init(&h->lock, NULL)) { h->retired = true; return NULL; }
+        h->lockInit = true;
+    }
+    pthread_mutex_lock(&h->lock);
+    if (h->retired) { pthread_mutex_unlock(&h->lock); return NULL; }
+    if (!h->conn) {
+        int fd = -1;
+        io_connect_t c = open_conn_fd((NvU32)(nodeType ? 1 : 0), &fd);
+        uint64_t caps = 0; uint32_t n = 1;
+        if (!c || IOConnectCallScalarMethod(c, SEL_CAPS, NULL, 0, &caps, &n) != KERN_SUCCESS || !(caps & 1)) {
+            if (c) { IOServiceClose(c); if (fd >= 0) close(fd); }
+            h->retired = true; pthread_mutex_unlock(&h->lock);
+            if (rm->verbose) fprintf(stderr, "rm: kext has no token mappings, one connection per CPU mapping\n");
+            return NULL;
+        }
+        h->conn = c; h->fd = fd;
+    }
+    return h;   // caller holds h->lock
+}
+
 NV_STATUS rm_map_cpu(Rm *rm, NvHandle parent, NvHandle obj, NvU64 size, bool sysmem, RmConn *conn, void **cpu)
 {
     // macOS: RM_MAP_MEMORY on the control connection names a second connection (by its fd number), whose memory
     // type 0 then carries the mapping (as NVK's nvRmApiMapMemory). Video memory goes through the device node.
-    *cpu = NULL;
-    if (rm_conn_open(conn, sysmem ? 0 : 1)) return NV_ERR_GENERIC;
+    // With token mappings one hub connection carries every mapping of a node type (#771).
+    *cpu = NULL; conn->token = 0; conn->hubNode = 0;
+    const int nodeType = sysmem ? 0 : 1;
+    RmHub *h = hub_begin(rm, nodeType);
+    if (h) {
+        unsigned tok = 0x80000000u | (h->next++ & 0x7FFFFFFFu);
+        if (tok == 0x80000000u) tok = 0x80000000u | (h->next++ & 0x7FFFFFFFu);
+        nv_ioctl_nvos33_parameters_with_fd p = { .params = { .hClient = rm->client, .hDevice = parent, .hMemory = obj,
+                                                             .offset = 0, .length = size }, .fd = h->fd };
+        if (rm_esc(rm, rm->ctl, NV_ESC_RM_MAP_MEMORY, &p, sizeof p) || p.params.status) {
+            if (rm->verbose) fprintf(stderr, "rm: map 0x%08x -> 0x%x\n", obj, p.params.status);
+            NV_STATUS st = p.params.status ? p.params.status : NV_ERR_GENERIC;
+            pthread_mutex_unlock(&h->lock);
+            return st;
+        }
+        NvU32 caching = DRF_VAL(OS33, _FLAGS, _CACHING_TYPE, p.params.flags);
+        bool wc = !sysmem && (caching == NVOS33_FLAGS_CACHING_TYPE_WRITECOMBINED || getenv("RM_FORCE_WC"));
+        if (rm->verbose || getenv("RM_SHOW_CACHING")) fprintf(stderr, "rm: CPU map 0x%08x %s: RM caching type %u -> %s\n", obj, sysmem ? "sysmem" : "vidmem", caching, wc ? "write-combined" : "default");
+        mach_vm_address_t addr = 0; mach_vm_size_t len = 0;
+        IOOptionBits cache = wc ? kIOMapWriteCombineCache : 0;
+        if (getenv("RM_MAP_CACHE") && !sysmem) cache = (IOOptionBits)strtoul(getenv("RM_MAP_CACHE"), NULL, 0) << 8;   // research knob (BAR1 caching experiments): 1 inhibit, 2 writethru, 3 copyback, 4 write-combine
+        kern_return_t kr = IOConnectMapMemory64(h->conn, tok, mach_task_self(), &addr, &len, kIOMapAnywhere | cache);
+        if (kr == KERN_SUCCESS) {
+            conn->conn = h->conn; conn->fd = h->fd; conn->token = tok; conn->hubNode = (unsigned char)nodeType;
+            conn->addr = (void *)addr; conn->len = len; conn->stub = p.params.pLinearAddress; conn->hParent = parent; conn->hMem = obj;
+            pthread_mutex_unlock(&h->lock);
+            *cpu = (void *)addr;
+            return NV_OK;
+        }
+        // No mapping: forget the token if the kext made one, and clear the still-pending context by re-binding the
+        // fd (sBindFd clears it) so the hub serves the next map. A full token table or a moved context retires the
+        // hub; this mapping then takes a connection of its own.
+        if (rm->verbose) fprintf(stderr, "rm: IOConnectMapMemory64 (token 0x%08x) -> 0x%08x\n", tok, kr);
+        uint64_t in = tok; IOConnectCallScalarMethod(h->conn, SEL_FORGET_TOKEN, &in, 1, NULL, NULL);
+        in = (uint64_t)h->fd; IOConnectCallScalarMethod(h->conn, SEL_BINDFD, &in, 1, NULL, NULL);
+        if (kr == kIOReturnNoResources || kr == kIOReturnBusy) h->retired = true;
+        pthread_mutex_unlock(&h->lock);
+    }
+    if (rm_conn_open(conn, (NvU32)nodeType)) return NV_ERR_GENERIC;
     nv_ioctl_nvos33_parameters_with_fd p = { .params = { .hClient = rm->client, .hDevice = parent, .hMemory = obj,
                                                          .offset = 0, .length = size }, .fd = conn->fd };
     if (rm_esc(rm, rm->ctl, NV_ESC_RM_MAP_MEMORY, &p, sizeof p) || p.params.status) {
@@ -141,6 +214,22 @@ NV_STATUS rm_map_cpu(Rm *rm, NvHandle parent, NvHandle obj, NvU64 size, bool sys
 
 void rm_unmap_cpu(Rm *rm, RmConn *conn)
 {
+    if (conn->token) {
+        // Hub mapping: unmap by its token on the shared connection, then let the kext drop the descriptor (selector
+        // 8). The hub stays open for the rest of the session.
+        RmHub *h = &rm->hub[conn->hubNode ? 1 : 0];
+        if (conn->addr) {
+            kern_return_t kr = IOConnectUnmapMemory64(h->conn, conn->token, mach_task_self(), (mach_vm_address_t)(uintptr_t)conn->addr);
+            if (kr != KERN_SUCCESS && rm->verbose) fprintf(stderr, "rm: hub unmap token 0x%08x -> 0x%08x\n", conn->token, kr);
+            NVOS34_PARAMETERS p = { .hClient = rm->client, .hDevice = conn->hParent, .hMemory = conn->hMem, .pLinearAddress = conn->stub };
+            if ((rm_esc(rm, rm->ctl, NV_ESC_RM_UNMAP_MEMORY, &p, sizeof p) || p.status) && rm->verbose)
+                fprintf(stderr, "rm: unmap 0x%08x -> 0x%x\n", conn->hMem, p.status);
+            uint64_t in = conn->token; IOConnectCallScalarMethod(h->conn, SEL_FORGET_TOKEN, &in, 1, NULL, NULL);
+            conn->addr = NULL;
+        }
+        conn->token = 0; conn->hubNode = 0; conn->conn = 0; conn->fd = -1;
+        return;
+    }
     if (conn->addr) {
         IOConnectUnmapMemory64(conn->conn, 0, mach_task_self(), (mach_vm_address_t)(uintptr_t)conn->addr);
         NVOS34_PARAMETERS p = { .hClient = rm->client, .hDevice = conn->hParent, .hMemory = conn->hMem, .pLinearAddress = conn->stub };

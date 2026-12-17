@@ -2505,6 +2505,11 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
                         fb->removeProperty("NVRMDisplayEDIDIdentity");
                         fb->clearDisplayAudioProperties();
                         fb->fConnectFired = false;   // re-arm: the return is a fresh connection episode (v12.6)
+                        // A departed display's head used to stay lit (headOff ran only on display sleep): NVKMS kept
+                        // its GC6 blocker, so the GPU never went idle after an unplug (issue #704). A published
+                        // standby keeps its forced head on purpose.
+                        if (!OSAddAtomic(0, &fb->fStopping) && fb->fModeSet && !fb->fStandby && fb->headOff())
+                            FBLOG("hot-plug: head %u of the departed display turned off", fb->fHead);
                         if (nnotify < sizeof notify / sizeof notify[0]) { fb->retain(); notify[nnotify++] = fb; }
                     }
                 } else if (fb->fDpyLost || swapped) {
@@ -2555,6 +2560,8 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
             fb->removeProperty("NVRMDisplayEDIDIdentity");
             fb->clearDisplayAudioProperties();
             fb->fConnectFired = false;   // re-arm: the return is a fresh connection episode (v12.6)
+            if (!OSAddAtomic(0, &fb->fStopping) && fb->fModeSet && !fb->fStandby && fb->headOff())
+                FBLOG("hot-plug: head %u of the departed display turned off", fb->fHead);
             if (nnotify < sizeof notify / sizeof notify[0]) { fb->retain(); notify[nnotify++] = fb; }
         }
     }
@@ -3613,7 +3620,7 @@ void NVRMNVDAFramebuffer::vblFire(thread_call_param_t p0, thread_call_param_t)
     if (me->fModeSetTicks == 0) me->fHwVblTries = 0;
     // A published standby starts with head 0 as an unbound placeholder.
     // Require its own committed mode before using another head's latch count.
-    if (!me->fStandby && me->fOwnsHead && me->fModeSet && !me->fDpyLost &&
+    if (!me->fStandby && me->fOwnsHead && me->fModeSet && !me->fDpyLost && !me->fHeadSlept &&
         me->fHwVblWanted && !me->fHwVblCb && (sFlipLatched[me->fHead] > 0 || me->fModeSetTicks >= 60) &&
         (me->fHwVblTries == 0 || hwVblRetryDue(me->fHwVblTries, me->fVblTicks - me->fHwVblTickAtTry))) {
         me->fHwVblTries++; me->fHwVblTickAtTry = me->fVblTicks;
@@ -6180,6 +6187,13 @@ bool NVRMNVDAFramebuffer::headOff()
     hr->flags.activeChanged = hr->flags.displaysChanged = NV_TRUE;
     NvBool ok = submitConfig(cfg, rep, NV_TRUE);
     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
+    if (ok && fHwVblCb && fKms && fDev) {
+        // A hardware vblank callback outlives a head that was turned off: NVKMS keeps re-arming its 10 s
+        // GpuCpuTimeDiffRefreshTimer (one RM call each tick) and keeps the GPU out of GC6 (issue #704).
+        // Unregister here, as drm_crtc_vblank_off does on Linux, and re-arm for the next mode set.
+        fKms->unregisterVblankIntrCallback(fDev, fHead, fHwVblCb); fHwVblCb = nullptr;
+        fHwVblWanted = true; fHwVblTries = 0; fHwVblLast = 0;
+    }
     return ok ? true : false;
 }
 bool NVRMNVDAFramebuffer::setHeadPower(bool awake)

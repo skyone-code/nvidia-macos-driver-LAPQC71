@@ -515,6 +515,17 @@ static OSStatus set_output(DState *s, VTVideoDecoderSession session, CMVideoForm
             CFNumberRef w2 = CFNumberCreate(NULL, kCFNumberIntType, &s->w), h2 = CFNumberCreate(NULL, kCFNumberIntType, &s->h);
             CFDictionarySetValue(m, kCVPixelBufferWidthKey, w2); CFDictionarySetValue(m, kCVPixelBufferHeightKey, h2);
             CFRelease(w2); CFRelease(h2);
+            // A client that names only the pixel format (Chrome's GPU helper: { PixelFormatType = 420v }) got a pool
+            // whose buffers have no IOSurface: CVPixelBufferGetIOSurface() was NULL and Chrome hit NOTREACHED on the
+            // first returned frame (#772). Give the pool the same IOSurface/Metal keys the session attributes get
+            // above, unless the client asked for its own.
+            if (!CFDictionaryContainsKey(m, kCVPixelBufferIOSurfacePropertiesKey)) {
+                CFDictionaryRef ios0 = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+                CFDictionarySetValue(m, kCVPixelBufferIOSurfacePropertiesKey, ios0);
+                CFRelease(ios0);
+            }
+            if (!getenv("NVDEC_NOMETAL") && !CFDictionaryContainsKey(m, kCVPixelBufferMetalCompatibilityKey))
+                CFDictionarySetValue(m, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
             CVPixelBufferPoolRef pool = NULL;
             if (CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, m, &pool) == kCVReturnSuccess && pool) s->ownPool = pool;
             else if (pool) CVPixelBufferPoolRelease(pool);

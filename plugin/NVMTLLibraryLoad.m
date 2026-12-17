@@ -10,6 +10,7 @@
 #include <dirent.h>
 #import "NVMTLObjects.h"
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <stdatomic.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -841,10 +842,31 @@ static BOOL nvmtl_bitcode_reader_ready(void) {
     return ready;
 }
 #define NVMTL_AIR_UNROLL_PIPELINE "function(sroa,loop(loop-rotate),indvars,loop-unroll<O3>,sroa,simplifycfg,early-cse)"
+// A second libLLVM in the process (CoreML/MPS load GPUCompiler's) interposes the bundled pass manager's
+// internal calls: Photoshop 2027 crashed in llvm::AnalysisManager::getResultImpl on the first unroll pass
+// (issue #687), while decoding and printing survived (NVMTL_NO_AIR_UNROLL=1 was a working workaround). Only
+// the in-process pass pipeline is unsafe, so skip it when another libLLVM is loaded; air-runtime's own copy
+// is the one beside this plugin and is not counted.
+static BOOL nvmtl_foreign_libllvm_loaded(void) {
+    uint32_t n = _dyld_image_count();
+    for (uint32_t i = 0; i < n; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        const char *base = strrchr(name, '/'); base = base ? base + 1 : name;
+        if (!strncmp(base, "libLLVM", 7) && !strstr(name, "/air-runtime/")) return YES;
+    }
+    return NO;
+}
 static BOOL nvmtl_air_unroll_wanted(NSData *air) {
     static int off = -1; if (off < 0) off = getenv("NVMTL_NO_AIR_UNROLL") != NULL;
     static const char needle[] = "air.simdgroup_matrix_8x8";
-    return !off && air.length && memmem(air.bytes, air.length, needle, sizeof needle - 1) != NULL;
+    if (off || !air.length || memmem(air.bytes, air.length, needle, sizeof needle - 1) == NULL) return NO;
+    if (nvmtl_foreign_libllvm_loaded()) {
+        static dispatch_once_t said; dispatch_once(&said, ^{
+            nvlog("library: air unroll skipped - another libLLVM is loaded in this process"); });
+        return NO;
+    }
+    return YES;
 }
 // The largest shader library measured in a real app is a few megabytes. The reader we hand this to is
 // LLVM's, which its own documentation declines to call hardened against malicious input, so cap the blob
@@ -1391,7 +1413,11 @@ NSDictionary<NSString *, NSData *> *nvmtl_index_metallib_uncached(NSData *lib, N
           gAirHit, gAirMiss, gAirStored, gSpvHit, gSpvMiss, gSpvStored, nvmtl_aircache_dir().UTF8String);
     if (stageOut) *stageOut = [stages copy];
     if (airOut) *airOut = [airs copy];
-    return (out.count || visible) ? [out copy] : nil;
+    if (out.count || visible) return [out copy];
+    // A valid container compiled from an empty translation unit holds no functions: that is an empty library,
+    // not a translation failure (llama.cpp's fa_tensor.metal is empty when tensor support is off). Anything
+    // that is not a metallib at all still fails.
+    return (n >= 4 && !memcmp(b, "MTLB", 4)) ? [NSDictionary dictionary] : nil;
 }
 
 // A library-index record carries the externs read from the library's AIR text, and that text depends on this process's

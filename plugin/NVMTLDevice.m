@@ -1752,12 +1752,17 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
 // image is already writable whenever its format allows (see nvmtl_surface_image_create), so say so.
 // WindowServer keeps the usage it asked for: it wraps hundreds of surfaces a second, none of them Core Image targets.
 static NSUInteger nvmtl_surface_usage(NSUInteger usage, BOOL fbo, BOOL storage) {
-    // Unknown permits shader writes too. Adding only ShaderRead/RenderTarget to a
-    // non-storage surface would forbid its optimal-tiled storage twin below
-    // (ImageIO's RGBA16Unorm outputs), silently sending those writes to a dummy.
-    if (usage == MTLTextureUsageUnknown) return usage;
     static int ws = -1;
     if (ws < 0) { const char *me = getprogname(); ws = me && !strcmp(me, "WindowServer"); }
+    if (usage == MTLTextureUsageUnknown) {
+        // Unknown means "any usage", and Metal allows shader writes under it. Leaving it 0 made -usage answer
+        // ShaderRead (its fallback), so Core Image refused drawables and IOSurface textures ("texture usage must
+        // include MTLTextureUsageShaderWrite"), and adding only ShaderRead/RenderTarget would block the optimal-
+        // tiled storage twin a linear IOSurface (ImageIO's RGBA16Unorm outputs) needs for its writes. Name all
+        // three usages instead; WindowServer and framebuffer-only textures keep the value they were given.
+        if (!fbo && !ws) usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+        return usage;
+    }
     if (!fbo && !ws) {
         usage |= MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
         if (storage) usage |= MTLTextureUsageShaderWrite;
@@ -1792,7 +1797,11 @@ static char nvmtl_surface_cache_key;
     }
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
-    int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
+    // An unknown-usage surface that -usage now reports writable also needs the tiled storage image (when the
+    // format allows) instead of a storage twin, so Core Image's writes land directly. Other usages keep their
+    // image layout: a read-only IOSurface stays linear.
+    int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0
+                || (nvmtl_surface_usage(d.usage, t->_fbo, 0) & MTLTextureUsageShaderWrite) != 0;
     NSArray *key = surf ? @[@(IOSurfaceGetID(surf)), @(plane), @(w), @(h), @(d.pixelFormat), @(t->_ropt), @(t->_fbo)] : nil;
     NVMTLTexture *backing = key ? [cache objectForKey:key] : nil;
     // Failed BAR imports use a private image. Repeated wrappers of the same
@@ -2173,7 +2182,7 @@ static void nvmtl_stitch_dump(const char *what, NSString *dag, NSArray *fns, id 
     NSDictionary *stages = nil, *airs = nil;
     NSData *ckey = (st0 == 0 ? nvmtl_libkey_for_file(path, d, &s0) : nil) ?: nvmtl_lib_sha256(d);
     NSDictionary<NSString *, NSData *> *fns = nvmtl_translate_metallib_k(d, ckey, &stages, &airs);
-    if (!fns.count) return nvmtl_fail(err, [NSString stringWithFormat:@"newLibraryWithFile: translation produced nothing for %@", path]);
+    if (!fns) return nvmtl_fail(err, [NSString stringWithFormat:@"newLibraryWithFile: translation produced nothing for %@", path]);
     nvlog("newLibraryWithFile: %s -> %lu functions", path.UTF8String, (unsigned long)fns.count);
     NVMTLLibrary *lib = [NVMTLLibrary new]; lib->_fns = fns; lib->_stages = stages; lib->_airs = airs; lib->_externs = nvmtl_externs_of_airs(airs);
     lib->_rawPath = [path copy];

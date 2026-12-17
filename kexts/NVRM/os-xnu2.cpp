@@ -6,6 +6,7 @@
 
 #include "nv-xnu.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOMultiMemoryDescriptor.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLocks.h>
@@ -70,7 +71,7 @@ NvBool NV_API_CALL nv_requires_dma_remap(nv_state_t *nv) { TRC; return NV_FALSE;
 static NvU32 nv_xnu_dma_bits = 64;
 void   NV_API_CALL nv_set_dma_address_size(nv_state_t *nv, NvU32 bits) { TRC; nv_xnu_dma_bits = bits; kprintf("NVRM-xnu:   dma address size %u bits\n", bits); }
 
-struct nv_xnu_alloc { IOBufferMemoryDescriptor *md; void *va; NvU64 page_size; NvU64 bytes; NvU32 page_count; NvBool contig; NvU32 cache;
+struct nv_xnu_alloc { IOMemoryDescriptor *md; void *va; IOMemoryMap *kmap; NvU64 page_size; NvU64 bytes; NvU32 page_count; NvBool contig; NvU32 cache;
                       NvU64 *ptes; NvU32 nptes; SInt32 kmaps; NvBool freed, pinned; int owner_pid; struct nv_xnu_alloc *prev, *next; };
 static nv_xnu_alloc *nv_xnu_live[512]; static int nv_xnu_live_n = 0;
 extern "C" int nv_xnu_kmap_overlap(NvU64 phys, NvU64 len);
@@ -258,6 +259,7 @@ static void nv_q_reap_retained(void)
         IOLockLock(nv_q_lock);
         nv_q_retained--; nv_q_retained_pages -= nv_q_allocation_pages(a); nv_q_retain_released++;
         IOLockUnlock(nv_q_lock);
+        if (a->kmap) { a->kmap->release(); a->kmap = NULL; }
         a->md->release(); if (a->ptes) kern_os_free(a->ptes); kern_os_free(a);
     }
 }
@@ -265,6 +267,7 @@ static void nv_q_release(nv_xnu_alloc *a)
 {
     a->md->complete();
     if (nv_q_retain_check(a)) return;
+    if (a->kmap) { a->kmap->release(); a->kmap = NULL; }
     a->md->release(); if (a->ptes) kern_os_free(a->ptes); kern_os_free(a);
 }
 static void nv_q_free_snap(NvU64 *snap, NvU64 n) { if (snap) IOFree(snap, (vm_size_t)(n * 8)); }
@@ -545,7 +548,7 @@ extern "C" void nv_pm_foreign(NvU64 start, NvU64 size, NvU32 mode, void *caller)
 extern "C" IOMemoryDescriptor *nv_pm_ram_submd(NvU64 start, NvU64 size, int caller_pid)
 {
     if (!nv_pm_ok()) return NULL;
-    NvU64 off = 0; IOBufferMemoryDescriptor *md = NULL; int owner = 0; bool mismatch = false;
+    NvU64 off = 0; IOMemoryDescriptor *md = NULL; int owner = 0; bool mismatch = false;
     IOSimpleLockLock(nv_pm_lock);
     nv_xnu_alloc *a = nv_pm_find(start, size, &off);
     if (a) {
@@ -1136,25 +1139,62 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pag
     if (cache_type == NV_MEMORY_UNCACHED) opts |= kIOMapInhibitCache;
     else if (cache_type == NV_MEMORY_WRITECOMBINED) opts |= kIOMapWriteCombineCache;
     uint64_t mask = (nv_xnu_dma_bits >= 64) ? 0xFFFFFFFFFFFFF000ULL : ((1ULL << nv_xnu_dma_bits) - 1) & ~0xFFFULL;
-    IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, opts, (mach_vm_size_t)bytes, mask);
+    IOBufferMemoryDescriptor *one = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, opts, (mach_vm_size_t)bytes, mask);
     // the request's shape rides in the failure line: 1.14.5-1.14.7 reports logged hundreds of these (8100, 9800, 10240 KB)
     // after the boot-time allocation log had stopped, so no report said whether RM asked for contiguous memory
-    if (!md) { kprintf("NVRM-xnu:   inTaskWithPhysicalMask FAILED (%llu KB, page 0x%llx, contig %u, cache %u)\n",
-                       bytes >> 10, pageSize, (unsigned)contiguous, cache_type); return NV_ERR_NO_MEMORY; }
-    if (md->prepare() != kIOReturnSuccess) { kprintf("NVRM-xnu:   prepare FAILED\n"); md->release(); return NV_ERR_NO_MEMORY; }
-    void *va = md->getBytesNoCopy();
+    if (!one && nv_xnu_chat()) kprintf("NVRM-xnu:   inTaskWithPhysicalMask FAILED (%llu KB, page 0x%llx, contig %u, cache %u)\n",
+                       bytes >> 10, pageSize, (unsigned)contiguous, cache_type);
+    // XNU refuses a single IOBufferMemoryDescriptor request of 2 GiB or more: 2016 MiB succeeds, 2048 MiB returns
+    // nothing (measured on macOS 26, 16 GB), while the same machine holds 6 GiB as four 1536 MiB buffers. A larger
+    // non-contiguous system-memory request is split into 1 GiB pieces chained with IOMultiMemoryDescriptor, and the
+    // chain is mapped once, end to end, into kernel space so every user of a->va and a->md (kernel aliases, user
+    // mappings, quarantine snapshots) still sees one contiguous object. Requests that fit whole never change shape.
+    static const NvU64 kNvChunkBytes = 1ULL << 30;
+    static const unsigned kNvMaxChunks = 64;
+    IOMemoryDescriptor *md = one;
+    IOMemoryMap *kmap = NULL;
+    if (!one && !contiguous && pageSize <= PAGE_SIZE && bytes > kNvChunkBytes) {
+        IOBufferMemoryDescriptor *chunks[kNvMaxChunks];
+        IOMemoryDescriptor *arr[kNvMaxChunks];
+        const NvU64 want = (bytes + kNvChunkBytes - 1) / kNvChunkBytes;
+        unsigned nch = 0; bool ok = want <= kNvMaxChunks;
+        if (ok) {
+            for (NvU64 off = 0; off < bytes; off += kNvChunkBytes) {
+                const NvU64 left = bytes - off;
+                IOBufferMemoryDescriptor *c = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, opts,
+                    (mach_vm_size_t)(left < kNvChunkBytes ? left : kNvChunkBytes), mask);
+                if (!c) { ok = false; break; }
+                chunks[nch] = c; arr[nch] = c; nch++;
+            }
+        }
+        IOMultiMemoryDescriptor *multi = NULL;
+        if (ok) {
+            multi = IOMultiMemoryDescriptor::withDescriptors(arr, nch, kIODirectionInOut, false);
+            if (multi) {
+                kmap = multi->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIODirectionInOut, 0, 0);
+                if (kmap) md = multi;
+                else { multi->release(); multi = NULL; }
+            }
+        }
+        for (unsigned i = 0; i < nch; i++) chunks[i]->release();   // the multi descriptor holds its own references
+        if (!multi) kprintf("NVRM-xnu:   chunked allocation FAILED (%u/%llu chunks, %llu KB)\n", nch,
+                            (unsigned long long)want, bytes >> 10);
+    }
+    if (!md) return NV_ERR_NO_MEMORY;
+    if (md->prepare() != kIOReturnSuccess) { kprintf("NVRM-xnu:   prepare FAILED\n"); if (kmap) kmap->release(); md->release(); return NV_ERR_NO_MEMORY; }
+    void *va = kmap ? (void *)kmap->getVirtualAddress() : one->getBytesNoCopy();
     if (zeroed && va) nvx2_memset(va, 0, (size_t)bytes);
     NvU32 n = contiguous ? 1 : page_count;
     for (NvU32 i = 0; i < n; i++) {
         IOByteCount len = 0;
         addr64_t phys = md->getPhysicalSegment((IOByteCount)((NvU64)i * PAGE_SIZE), &len, kIOMemoryMapperNone);
-        if (phys == 0) { kprintf("NVRM-xnu:   getPhysicalSegment(page %u) FAILED\n", i); md->complete(); md->release(); return NV_ERR_NO_MEMORY; }
+        if (phys == 0) { kprintf("NVRM-xnu:   getPhysicalSegment(page %u) FAILED\n", i); md->complete(); if (kmap) kmap->release(); md->release(); return NV_ERR_NO_MEMORY; }
         pte_array[i] = phys;
     }
     nv_xnu_alloc *a = (nv_xnu_alloc *)kern_os_malloc(sizeof *a);
-    if (!a) { md->complete(); md->release(); return NV_ERR_NO_MEMORY; }
+    if (!a) { md->complete(); if (kmap) kmap->release(); md->release(); return NV_ERR_NO_MEMORY; }
     nvx2_memset(a, 0, sizeof *a);
-    a->md = md; a->va = va; a->page_size = pageSize; a->bytes = bytes; a->page_count = page_count; a->contig = contiguous; a->cache = cache_type;
+    a->md = md; a->va = va; a->kmap = kmap; a->page_size = pageSize; a->bytes = bytes; a->page_count = page_count; a->contig = contiguous; a->cache = cache_type;
     a->owner_pid = proc_selfpid();  // the client whose escape triggered this allocation; 0 for a kernel-thread (RM-internal) allocation
     a->ptes = (NvU64 *)kern_os_malloc((size_t)n * sizeof(NvU64));
     if (a->ptes) { for (NvU32 i = 0; i < n; i++) a->ptes[i] = pte_array[i]; a->nptes = n; }

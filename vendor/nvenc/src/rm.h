@@ -4,11 +4,24 @@
 // open-gpu-kernel-modules (the RM version the driver runs).
 #pragma once
 #include <IOKit/IOKitLib.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include "nvtypes.h"
 #include "nvos.h"
 #include "nvstatus.h"
 #include "nv-ioctl.h"
+
+// One user-client connection (and one /dev/null fd) that carries many CPU mappings: a kext with token mappings
+// (selector 7 bit0) consumes the pending mapping context when a mapping is made with a token memory type (bit 31 set,
+// unique per mapping on that connection) and keeps the descriptor under the token (selector 8 forgets it). Before
+// token maps every live mapping held a connection and an fd of its own: an AV1 session made 85 of them and hit
+// Chrome's fd limit (issue #771). The hub is one connection per node type per session, kept until rm_close.
+typedef struct {
+    io_connect_t conn; int fd;
+    bool lockInit, retired;           // retired: no token maps here, the one-connection-per-mapping path is used
+    unsigned next;                    // next token number (token = 0x80000000 | next)
+    pthread_mutex_t lock;             // held across RM_MAP_MEMORY + the map: the pending context names what to map
+} RmHub;
 
 typedef struct {
     io_connect_t ctl, dev;            // control and device user clients
@@ -19,6 +32,7 @@ typedef struct {
     NvU32 nextHandle;                 // handles for objects we allocate
     bool verbose;
     NvU32 cls[4]; bool clsRead;       // rm_class: the classes this GPU has, read once
+    RmHub hub[2];                     // token-mapping hubs: [0] control node (sysmem), [1] device node (vidmem)
 } Rm;
 
 int  rm_open(Rm *rm);                                                    // client + device + subdevice; 0 = ok
@@ -39,6 +53,8 @@ typedef struct {
     io_connect_t conn; int fd;
     // the CPU mapping it carries (rm_map_cpu), released by rm_unmap_cpu
     void *addr; NvU64 len; NvP64 stub; NvHandle hParent, hMem;
+    // nonzero: a hub mapping (conn/fd are the hub's); unmap by token, the hub stays open
+    unsigned token; unsigned char hubNode;
 } RmConn;
 int rm_conn_open(RmConn *c, NvU32 type);                                  // type 0 = control node, 1 = device node
 void rm_conn_close(RmConn *c);
