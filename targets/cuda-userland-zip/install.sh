@@ -78,6 +78,7 @@ fi
 # The old driver-installed tree came from a 0700 per-user cache; make the blob
 # readable so ptxjit works for every user.
 chmod 755 /Library/SkyOneCode/NVK-CUDA "$jit_dir"
+chmod 644 "$jit_lib"
 if [ -e "$jit_dir/PROVENANCE.txt" ]; then chmod 644 "$jit_dir/PROVENANCE.txt"; fi
 echo "ok  $jit_lib"
 
