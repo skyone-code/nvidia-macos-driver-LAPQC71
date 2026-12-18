@@ -437,3 +437,52 @@ tinyblas_gemm_hmma(const void *a_pointer, const void *b_pointer,
     hmma_tile_body_wide(params);
 }
 
+/* Batched classic cuBLAS ABI bridge: one launch covers the whole
+ * strided batch (blockIdx.z picks the matrix).  stride_a/stride_b are
+ * in f16 elements, stride_c in output elements; the kernel consumes
+ * A/B batch strides in elements and C/D batch strides in bytes. */
+extern "C" __global__ void __attribute__((launch_bounds(512, 2)))
+tinyblas_gemm_hmma_batched(const void *a_pointer, const void *b_pointer,
+                   void *c_pointer, int m, int n, int k, int lda, int ldb,
+                   int ldc, float alpha, float beta, int op_a, int op_b,
+                   int input_dtype, int output_dtype,
+                   long long stride_a, long long stride_b,
+                   long long stride_c, int batch_total)
+{
+    nvk_cublaslt_gemm_params params;
+    const unsigned long long c_element = output_dtype == 1 ? 2ull : 4ull;
+    params.a = (uint64_t)(uintptr_t)a_pointer;
+    params.b = (uint64_t)(uintptr_t)b_pointer;
+    params.c = (uint64_t)(uintptr_t)c_pointer;
+    params.d = (uint64_t)(uintptr_t)c_pointer;
+    params.m = (uint32_t)m;
+    params.n = (uint32_t)n;
+    params.k = (uint32_t)k;
+    params.batch_count = (uint32_t)batch_total;
+    params.a_type = (uint32_t)input_dtype;
+    params.b_type = (uint32_t)input_dtype;
+    params.c_type = (uint32_t)output_dtype;
+    params.d_type = (uint32_t)output_dtype;
+    params.a_row_stride = (uint64_t)lda;
+    params.a_col_stride = 1u;
+    params.a_batch_stride = (uint64_t)stride_a;
+    params.b_row_stride = 1u;
+    params.b_col_stride = (uint64_t)ldb;
+    params.b_batch_stride = (uint64_t)stride_b;
+    params.c_row_stride = 1u;
+    params.c_col_stride = (uint64_t)ldc;
+    params.c_batch_stride = (uint64_t)stride_c * c_element;
+    params.d_row_stride = 1u;
+    params.d_col_stride = (uint64_t)ldc;
+    params.d_batch_stride = (uint64_t)stride_c * c_element;
+    params.alpha = alpha;
+    params.beta = beta;
+    params.bias = 0u;
+    params.bias_batch_stride = 0u;
+    params.bias_type = 0u;
+    params.epilogue = 1u;
+    (void)op_a;
+    (void)op_b;
+    hmma_tile_body_wide(params);
+}
+

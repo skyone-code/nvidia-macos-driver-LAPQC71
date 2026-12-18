@@ -2766,46 +2766,68 @@ gemm_strided_batched_ex(cublasHandle_t candidate,
             return status;
     }
 
-    /* One launch for the whole batch: the per-matrix loop below costs a
-     * submission (and a command buffer) per matrix, which made a 120-way bmm
-     * a 120-kernel, 120-submission affair. */
-    if (batch_count > 1 && getenv("NVK_CUBLAS_BATCHED") &&
-        plan.handle->gemm_hmma_batched &&
-        plan.use_inputs && plan.k >= 8 &&
-        plan.input_dtype == 1 && (plan.output_dtype == 0 || plan.output_dtype == 1) &&
-        plan.op_a == 1 && plan.op_b == 0 &&
-        (plan.lda % 8) == 0 && (plan.ldb % 8) == 0 &&
-        (uint64_t)plan.m * (uint64_t)plan.n * (uint64_t)plan.k >= 262144u &&
-        plan.m <= (int)(65535 * GEMM_HMMA_TILE_M) &&
-        plan.n <= (int)(65535 * GEMM_HMMA_TILE_N)) {
-        CUdeviceptr batch_a = base_a;
-        CUdeviceptr batch_b = base_b;
-        CUdeviceptr batch_c = base_c;
-        int batch_m = plan.m, batch_n = plan.n, batch_k = plan.k;
-        int batch_lda = plan.lda, batch_ldb = plan.ldb, batch_ldc = plan.ldc;
-        int batch_op_a = plan.op_a, batch_op_b = plan.op_b;
-        int batch_input = plan.input_dtype, batch_output = plan.output_dtype;
-        float batch_alpha = plan.alpha, batch_beta = plan.beta;
-        long long batch_stride_a = stride_a, batch_stride_b = stride_b;
-        long long batch_stride_c = stride_c;
-        int batch_total = batch_count;
-        void *batch_parameters[] = {
-            &batch_a, &batch_b, &batch_c,
-            &batch_m, &batch_n, &batch_k,
-            &batch_lda, &batch_ldb, &batch_ldc,
-            &batch_alpha, &batch_beta,
-            &batch_op_a, &batch_op_b, &batch_input, &batch_output,
-            &batch_stride_a, &batch_stride_b, &batch_stride_c, &batch_total
-        };
-        CUresult launch = cuLaunchKernel(
-            plan.handle->gemm_hmma_batched,
-            ((unsigned int)plan.m + GEMM_HMMA_TILE_M - 1u) / GEMM_HMMA_TILE_M,
-            ((unsigned int)plan.n + GEMM_HMMA_TILE_N - 1u) / GEMM_HMMA_TILE_N,
-            (unsigned int)batch_count,
-            GEMM_HMMA_THREADS, 1, 1, 0, (CUstream)plan.handle->stream,
-            batch_parameters, NULL);
-        if (launch == CUDA_SUCCESS)
+    /* One launch per 65535 matrices for the whole batch: the per-matrix loop
+     * below costs a submission (and a command buffer) per matrix, which made a
+     * 120-way bmm a 120-kernel, 120-submission affair.  Default-on once the
+     * cubin ships tinyblas_gemm_hmma_batched; NVK_CUBLAS_BATCHED=0 keeps the
+     * old tiled batch kernels for debugging. */
+    {
+        const char *batched_hmma_env = getenv("NVK_CUBLAS_BATCHED");
+        const int batched_hmma_ok =
+            !(batched_hmma_env && batched_hmma_env[0] &&
+              strcmp(batched_hmma_env, "0") == 0);
+        if (batch_count > 1 && batched_hmma_ok &&
+            plan.handle->gemm_hmma_batched &&
+            plan.use_inputs && plan.k >= 8 &&
+            plan.input_dtype == 1 &&
+            (plan.output_dtype == 0 || plan.output_dtype == 1) &&
+            plan.op_a == 1 && plan.op_b == 0 &&
+            (plan.lda % 8) == 0 && (plan.ldb % 8) == 0 &&
+            (uint64_t)plan.m * (uint64_t)plan.n * (uint64_t)plan.k >= 262144u &&
+            plan.m <= (int)(65535 * GEMM_HMMA_TILE_M) &&
+            plan.n <= (int)(65535 * GEMM_HMMA_TILE_N)) {
+            const uint64_t c_chunk_element =
+                plan.output_dtype == 0 ? 4u : 2u;
+            for (int done = 0; done < batch_count; done += 65535) {
+                const int chunk =
+                    batch_count - done < 65535 ? batch_count - done : 65535;
+                CUdeviceptr batch_a = base_a + (CUdeviceptr)((uint64_t)done *
+                    (uint64_t)stride_a * (uint64_t)plan.a_element_size);
+                CUdeviceptr batch_b = base_b + (CUdeviceptr)((uint64_t)done *
+                    (uint64_t)stride_b * (uint64_t)plan.b_element_size);
+                CUdeviceptr batch_c = base_c + (CUdeviceptr)((uint64_t)done *
+                    (uint64_t)stride_c * c_chunk_element);
+                int batch_m = plan.m, batch_n = plan.n, batch_k = plan.k;
+                int batch_lda = plan.lda, batch_ldb = plan.ldb, batch_ldc = plan.ldc;
+                int batch_op_a = plan.op_a, batch_op_b = plan.op_b;
+                int batch_input = plan.input_dtype, batch_output = plan.output_dtype;
+                float batch_alpha = plan.alpha, batch_beta = plan.beta;
+                long long batch_stride_a = stride_a, batch_stride_b = stride_b;
+                long long batch_stride_c = stride_c;
+                int batch_total = chunk;
+                void *batch_parameters[] = {
+                    &batch_a, &batch_b, &batch_c,
+                    &batch_m, &batch_n, &batch_k,
+                    &batch_lda, &batch_ldb, &batch_ldc,
+                    &batch_alpha, &batch_beta,
+                    &batch_op_a, &batch_op_b, &batch_input, &batch_output,
+                    &batch_stride_a, &batch_stride_b, &batch_stride_c,
+                    &batch_total
+                };
+                CUresult launch = cuLaunchKernel(
+                    plan.handle->gemm_hmma_batched,
+                    ((unsigned int)plan.m + GEMM_HMMA_TILE_M - 1u) /
+                        GEMM_HMMA_TILE_M,
+                    ((unsigned int)plan.n + GEMM_HMMA_TILE_N - 1u) /
+                        GEMM_HMMA_TILE_N,
+                    (unsigned int)chunk,
+                    GEMM_HMMA_THREADS, 1, 1, 0,
+                    (CUstream)plan.handle->stream, batch_parameters, NULL);
+                if (launch != CUDA_SUCCESS)
+                    return map_driver_error(launch);
+            }
             return CUBLAS_STATUS_SUCCESS;
+        }
     }
 
     /* Small-matrix variant first: a 60x60 product fits exactly in a 64x64 tile,

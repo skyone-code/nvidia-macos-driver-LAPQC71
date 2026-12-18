@@ -1209,10 +1209,23 @@ cublasLtMatmul(cublasLtHandle_t lightHandle,
       const bool wide = state_lease->matmul_function_hmma64 == NULL ||
                         plan.n >= CUBLASLT_GEMM_HMMA_WIDE_MIN_N;
       /* Third tier only for shapes whose grid still fills the SMs: the
-       * 256-row tile needs m>=256 and n>=4096 to beat the 128x128 one. */
+       * 256-row tile needs m>=256 and n>=4096 to beat the 128x128 one.
+       * It also rounds m up to a multiple of 256, so fall back to the
+       * 128-row tile whenever that padding wastes more rows than the
+       * 128-row tile's own rounding (m=384: 512 vs 384; m=1152: 1280 vs
+       * 1152). */
+      const uint64_t big_padded_m =
+          ((plan.m + CUBLASLT_GEMM_HMMA_BIG_TILE_M - 1u) /
+           CUBLASLT_GEMM_HMMA_BIG_TILE_M) *
+          CUBLASLT_GEMM_HMMA_BIG_TILE_M;
+      const uint64_t wide_padded_m =
+          ((plan.m + CUBLASLT_GEMM_HMMA_TILE_M - 1u) /
+           CUBLASLT_GEMM_HMMA_TILE_M) *
+          CUBLASLT_GEMM_HMMA_TILE_M;
       const bool big = state_lease->matmul_function_hmma_big != NULL &&
                        plan.n >= CUBLASLT_GEMM_HMMA_BIG_MIN_N &&
-                       plan.m >= CUBLASLT_GEMM_HMMA_BIG_TILE_M;
+                       plan.m >= CUBLASLT_GEMM_HMMA_BIG_TILE_M &&
+                       big_padded_m <= wide_padded_m;
       const uint64_t tile_m = big ? CUBLASLT_GEMM_HMMA_BIG_TILE_M
                                   : CUBLASLT_GEMM_HMMA_TILE_M;
       const uint64_t tile_n =
