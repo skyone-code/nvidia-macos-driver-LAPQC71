@@ -51,8 +51,8 @@ if sel and shutil.which('clang') and platform.system() == 'Darwin':
             # sels: 0 unset, 1 empty, 2 "0", 3 "1", 4 list, 5 decode service named
             # gens: 0 Ada, 1 Ampere, 2 Blackwell, 3 Turing GTX 16, 4 Turing, 5 none published
             # procs: 0 Parsec, 1 VTDecoderXPCService, 2 Safari
-            check('unset: Ada and Ampere get the codecs in every process', all(got[(0, g, p)] for g in (0, 1) for p in range(3)))
-            check('unset: Blackwell, Turing and an unknown card get nothing', not any(got[(0, g, p)] for g in (2, 3, 4, 5) for p in range(3)))
+            check('unset: Ada, Ampere and Turing get the codecs in every process', all(got[(0, g, p)] for g in (0, 1, 3, 4) for p in range(3)))
+            check('unset: Blackwell and an unknown card get nothing', not any(got[(0, g, p)] for g in (2, 5) for p in range(3)))
             check('an empty value is the same as unset', all(got[(1, g, p)] == got[(0, g, p)] for g in range(6) for p in range(3)))
             check('0 turns it off everywhere, Ada included', not any(got[(2, g, p)] for g in range(6) for p in range(3)))
             check('1 turns it on for every card and process, GTX 16 included', all(got[(3, g, p)] for g in range(6) for p in range(3)))
@@ -61,10 +61,11 @@ if sel and shutil.which('clang') and platform.system() == 'Darwin':
 
 reg = function('static void nvmtl_nvencvt_register(')
 svc = function('static void nvmtl_nvdec_in_decode_service(')
+regsvc = function('static void nvmtl_xpc_register_decoders(')
 check('the registrar can register decoders alone', reg is not None and 'NVEncVT_RegisterDecoders' in reg)
 check('the decode service asks for libnvencvt after the built-in decoders',
-      svc is not None and 'nvmtl_nvencvt_register(true)' in svc
-      and svc.index('nvmtl_nvdec_hevc_register()') < svc.index('nvmtl_nvencvt_register(true)'))
+      regsvc is not None and 'nvmtl_nvencvt_register(true)' in regsvc
+      and regsvc.index('nvmtl_nvdec_hevc_register()') < regsvc.index('nvmtl_nvencvt_register(true)'))
 check('the decode service reads nvrm610.conf before it reads any selector',
       svc is not None and 'nvmtl_conf_settle()' in svc and svc.index('nvmtl_conf_settle()') < svc.index('getenv("NVMTL_NO_NVDEC")'))
 check('the decode service registers on a queue that is not starved under load',

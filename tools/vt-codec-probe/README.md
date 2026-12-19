@@ -36,9 +36,9 @@ NVMTL_PROCESS_ENV=1 /tmp/eprobe
   临时放行用 `NVMTL_PROCESS_ENV=1`，固化走 `nvrm610.conf`。
 - 编码输入必须是**高熵噪声帧**（探针已内置），纯色/梯度帧会被压到几十字节导致误判失败。
 
-## 实测基线（TU104，2026-12-11）
+## 实测基线（TU104，2026-12-20）
 
-- 解码：H264 / HEVC / VP9 / VP8 / MPEG2 / VC1 CREATED；AV1 不支持（仅 Ada+）
+- 解码：H264 / HEVC / VP9 / VP8 / MPEG2 / VC-1（WVC1、WMV3）硬件解码；AV1 不支持（仅 Ada+）
 - 编码：H264 OK（30 帧 ≈13.5 MB）、HEVC OK（≈17.4 MB）；VP9 编码 NVENC
   硬件不提供（任何代次均无 VP9 编码），AV1 编码仅 Ada+
 - 回归：解码探针 ×4 格式 + 编码探针 H264/HEVC 四连回归全绿

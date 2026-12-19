@@ -64,6 +64,12 @@ static const unsigned long long kNvRusdWantMask =
     NV00DE_RUSD_POLL_THERMAL | NV00DE_RUSD_POLL_MEMORY | NV00DE_RUSD_POLL_PCI |
     NV00DE_RUSD_POLL_FAN;
 
+// Fields that only the shared block can supply. The control-call fallbacks can fill PCIe,
+// VRAM and sensors even while RUSD is dead, so out->valid is not a reliable test for
+// "the firmware stopped filling the shared block"; these bits are.
+static const int kNvRusdCoreMask =
+    NVRM_RUSD_CLOCK | NVRM_RUSD_PSTATE | NVRM_RUSD_POWER | NVRM_RUSD_POWER_LIMIT;
+
 // The shared block numbers its sensors the same way the thermal control does, but with
 // its own enum. Translate so both paths land on the same published key.
 static unsigned int rusdSensorTarget(unsigned int type)
@@ -861,10 +867,10 @@ extern "C" bool nvrm_query_telemetry(unsigned int gpuId, void **opaque, struct N
     telReadVram(state, out);
 
     out->timestamp = mach_continuous_time();
-    // Self-heal: an empty sample keeps the client alive (the fail path below is only for
-    // allocation failures), so a firmware that dropped the polled-data mask would never
-    // be asked again. Count empty samples and re-arm the mask when the streak gets long.
-    if (out->valid == 0) {
+    // Self-heal: keep an empty RUSD sample from latching rusdAsked for the whole boot. The
+    // check must use the shared block's own fields: out->valid is usually non-zero because
+    // the PCIe/VRAM/sensor control calls succeeded, even when RUSD returned nothing.
+    if ((rusdGot & kNvRusdCoreMask) == 0) {
         state->rusdEmptyStreak++;
         if (state->rusdEmptyStreak >= kRusdRearmAfterEmpty) {
             FBIRLOG("rusd: %u consecutive empty samples - re-arming the polled-data mask",

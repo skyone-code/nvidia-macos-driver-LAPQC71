@@ -162,7 +162,7 @@ int vp8dec_frame(Vp8Dec *d, const uint8_t *buf, size_t len)
         return -1;
     }
     memcpy(d->bs.cpu, buf + off, len - off);
-    static uint8_t before[0x5000]; memcpy(before, d->prob.cpu, sizeof before);
+    if (d->verbose > 1) memcpy(d->prob_before, d->prob.cpu, sizeof d->prob_before);
     nvdec_vp8_pic_s *ps = d->setup.cpu; memset(ps, 0, sizeof *ps);
     ps->FrameWidth = (unsigned short)((d->width + 15) & ~15); ps->FrameHeight = (unsigned short)((d->height + 15) & ~15);
     ps->keyFrame = (unsigned char)h->key; ps->version = (unsigned char)h->version;
@@ -208,7 +208,7 @@ int vp8dec_frame(Vp8Dec *d, const uint8_t *buf, size_t len)
     d->mbs_ok = st->mbs_correctly_decoded; d->mbs_err = st->mbs_in_error; d->err_status = st->error_status; d->result = ps->resultValue;
     if (d->verbose > 1) {   // what did the engine write into the probability buffer?
         const uint8_t *q = d->prob.cpu; size_t n = 0, f0 = 0, f1 = 0;
-        for (size_t k = 0; k < sizeof before; k++) if (q[k] != before[k]) { if (!n) f0 = k; n++; f1 = k; }
+        for (size_t k = 0; k < sizeof d->prob_before; k++) if (q[k] != d->prob_before[k]) { if (!n) f0 = k; n++; f1 = k; }
         printf("    prob buffer: %zu bytes changed, 0x%zx..0x%zx\n", n, f0, f1);
     }
     if (d->verbose)

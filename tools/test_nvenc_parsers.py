@@ -10,6 +10,22 @@ folder; with none the test says so and exits 2 (not a pass)."""
 import os, pathlib, subprocess, sys, tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
 src = root / 'vendor/nvenc/src'
+# Per-session decoder state must not live in mutable function-local statics: one process can decode several
+# VideoToolbox sessions at once (preloaded videos in Electron, several browser tabs), and a shared scratch buffer
+# corrupts both streams. These were all process-global once.
+shared_state = {
+    'hevcparse.c': ('static Br r',),
+    'h264parse.c': ('static Br r',),
+    'vp8dec.c': ('static uint8_t before[',),
+    'av1dec.c': ('static int luma[', 'static Av1Tile tl['),
+    'vc1dec.c': ('static uint8_t tmp[',),
+    'rm.c': ('static NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS cl',),
+}
+bad_static = [(f, pat) for f, pats in shared_state.items() for pat in pats if pat in (src / f).read_text()]
+print('%s  decoder/parser scratch buffers are per session, not function-local statics' % ('ok  ' if not bad_static else 'FAIL'))
+if bad_static:
+    print('     ' + ', '.join('%s: %s' % x for x in bad_static))
+    sys.exit(1)
 
 def bits(*parts):
     s = ''.join(parts)

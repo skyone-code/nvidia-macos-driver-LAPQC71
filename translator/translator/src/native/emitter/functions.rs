@@ -216,6 +216,7 @@ pub(in crate::native::emitter) fn is_air_texture_operation(callee: &str) -> bool
         || callee.starts_with("air.get_height_texture")
         || callee.starts_with("air.get_depth_texture")
         || callee.starts_with("air.get_array_size_texture")
+        || callee.starts_with("air.get_array_size_depth")
         || callee.starts_with("air.get_width_depth")
         || callee.starts_with("air.get_height_depth")
         || callee.starts_with("air.get_depth_depth")
@@ -411,6 +412,7 @@ impl Emitter {
         self.pointer_nullness.clear();
         self.bda_inttoptr_sources.clear();
         self.opaque_resource_payload_loads.clear();
+        self.opaque_resource_observed_payloads.clear();
         self.bda_forward_sources.clear();
         self.bda_address_loads.clear();
         self.bda_forward_addresses.clear();
@@ -1467,19 +1469,38 @@ impl Emitter {
         for inst in tir.blocks.iter().flat_map(|block| &block.insts) {
             inst.visit_uses(|name| *use_counts.entry(name.to_string()).or_default() += 1);
         }
-        self.opaque_resource_payload_loads
-            .extend(
-                self.bda_inttoptr_sources
-                    .iter()
-                    .filter_map(|(pointer, source)| {
-                        let LlValue::Local(integer) = &source.value else {
-                            return None;
-                        };
-                        (self.opaque_resource_pointers.contains(pointer)
-                            && use_counts.get(integer) == Some(&1))
-                        .then(|| (integer.clone(), pointer.clone()))
-                    }),
-            );
+        // This resource-copy idiom also occurs in raw-first sampler retries
+        // without BDA; discovering it must not depend on the address model.
+        for inst in tir.blocks.iter().flat_map(|block| &block.insts) {
+            if inst.opcode != "inttoptr" || !matches!(inst.result_ty, Some(LlType::Ptr(1))) {
+                continue;
+            }
+            let Some(pointer) = inst.result.as_ref() else {
+                continue;
+            };
+            if !self.opaque_resource_pointers.contains(pointer) {
+                continue;
+            }
+            let Some(source) = inst.operands.first().and_then(|operand| operand.as_typed_value())
+            else {
+                continue;
+            };
+            if source.ty != LlType::Int(64) {
+                continue;
+            }
+            let LlValue::Local(integer) = &source.value else {
+                continue;
+            };
+            if use_counts.get(integer) == Some(&1) {
+                self.opaque_resource_payload_loads
+                    .insert(integer.clone(), pointer.clone());
+            } else {
+                // An integer payload with another observation cannot be replaced
+                // with a descriptor load; keep it as an explicit translation
+                // failure instead of leaving an undefined resource SSA value.
+                self.opaque_resource_observed_payloads.insert(pointer.clone());
+            }
+        }
         self.seed_network_storage(&tir, &body_blocks, &f.params);
         for network in
             crate::native::emitter::pointer_network::null_rooted_pointer_networks(&body_blocks)

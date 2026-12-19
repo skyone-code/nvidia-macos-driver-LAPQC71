@@ -9,6 +9,7 @@
 #include "av1parse.h"
 
 enum { AV1_SURFACES = 16 };       // 8 reference slots, the frame, its film-grain output, grain twins, frames held
+enum { LUMA_W = 82, LUMA_H = 73, CHROMA_W = 44, CHROMA_H = 38 };   // film-grain synthesis block sizes (7.18.3.3)
 
 typedef struct {
     Rm *rm; Chan chan;
@@ -34,6 +35,8 @@ typedef struct {
     // the frame being collected / just decoded
     Av1Frame f; bool have_hdr;
     size_t bsN; int ntiles; struct { size_t start, end; int row, col; } tile[AV1_MAX_TILES];
+    Av1Tile tl[AV1_MAX_TILES];       // scratch for one tile group; per session
+    int fg_luma[LUMA_W * LUMA_H], fg_cb[CHROMA_W * CHROMA_H], fg_cr[CHROMA_W * CHROMA_H];   // film-grain scratch; per session
     int cur_surf, cur_w, cur_h;
     int dec_surf;                   // the surface the last coded frame went to (hidden ones too; -1 after show_existing_frame)
     bool skipped; unsigned nskipped;   // the last temporal unit had a frame left out for references never decoded; how many so far

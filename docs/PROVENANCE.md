@@ -72,10 +72,10 @@ Two providers register with VideoToolbox: NullMoth's own libraries (carried bina
 (`vendor/nvenc`, built from this tree, rating 1100). "auto" is what a user gets with nothing set; "opt-in" needs
 `NVMTL_NVENCVT=1` (or a list of process names) in `nvrm610.conf`. A dash is a codec nobody serves in hardware.
 
-| Generation (NVENC / NVDEC class) | H.264 decode | HEVC decode | VP9, AV1 decode | MPEG-1/2/4 decode | H.264 / HEVC encode | AV1 encode |
+| Generation (NVENC / NVDEC class) | H.264 decode | HEVC decode | VP8/VP9, AV1 decode | MPEG-1/2/4 decode | H.264 / HEVC encode | AV1 encode |
 |---|---|---|---|---|---|---|
-| Turing GTX 16, TU117 (b4b7 / c4b0) | own `_t2d`; nvencvt opt-in | own; nvencvt opt-in | VP9 nvencvt opt-in; no AV1 in hardware | nvencvt opt-in | own `_tu10x`; nvencvt opt-in | none in hardware |
-| Turing TU116, TU10x: GTX 1660, RTX 20 (c4b7 / c4b0) | own `_t2d`; nvencvt opt-in (new) | own; nvencvt opt-in (new) | VP9 nvencvt opt-in (new) | nvencvt opt-in (new) | own `_tu10x` only | none in hardware |
+| Turing GTX 16, TU117 (b4b7 / c4b0) | own `_t2d`; nvencvt opt-in | own; nvencvt opt-in | VP8/VP9 nvencvt opt-in; no AV1 in hardware | nvencvt opt-in | own `_tu10x`; nvencvt opt-in | none in hardware |
+| Turing TU116, TU10x: GTX 1660, RTX 20 (c4b7 / c4b0) | own `_t2d`; nvencvt opt-in (new) | own; nvencvt opt-in (new) | VP8/VP9 nvencvt opt-in (new) | nvencvt opt-in (new) | own `_tu10x` only | none in hardware |
 | Ampere GA10x (c7b7 / c7b0) | own `_t2d`; nvencvt with `NVENCVT_AMPERE_ALL_DEC=1` | own; nvencvt with the same switch | nvencvt auto | nvencvt with the same switch | own `_ga10x`; nvencvt with `NVENCVT_AMPERE_ENC=1`, untried | none in hardware |
 | Ada (c9b7 / c9b0) | nvencvt auto (own `_t2d` registers below it) | nvencvt auto (own below it) | nvencvt auto | nvencvt auto | nvencvt auto (own: none) | nvencvt auto |
 | Blackwell (cfb7 / cfb0) | own `libnvdec_h264`; nvencvt opt-in (new, not yet run on a card) | own only | - | - | own `libnvenc_h264`, `libnvenc_hevc` only | - |

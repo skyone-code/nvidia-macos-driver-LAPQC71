@@ -312,6 +312,13 @@ impl Emitter {
         value: &LlValue,
         ty: &LlType,
     ) -> Result<Option<Word>, String> {
+        if matches!(
+            value,
+            LlValue::Local(name)
+                if self.pointer_phi_values.contains(name) && !self.values.contains_key(name)
+        ) {
+            return Ok(None);
+        }
         if let Ok(id) = self.value_id(value, ty) {
             return Ok(Some(id));
         }
@@ -698,19 +705,6 @@ impl Emitter {
                 self.const_bool(false)
             }
             _ => self.const_bool(false),
-        }
-    }
-
-    pub(in crate::native::emitter) fn pointer_nullness_for_compare(
-        &self,
-        value: &LlValue,
-    ) -> Result<Word, String> {
-        match value {
-            LlValue::Zero => Err("native emitter: degenerate null pointer comparison".to_string()),
-            LlValue::Local(name) => self.pointer_nullness.get(name).copied().ok_or_else(|| {
-                format!("native emitter: pointer nullness is not tracked for {name}")
-            }),
-            _ => Err("native emitter: pointer nullness comparison requires SSA value".to_string()),
         }
     }
 

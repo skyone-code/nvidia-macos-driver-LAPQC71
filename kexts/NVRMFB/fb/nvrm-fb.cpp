@@ -48,6 +48,7 @@ static inline thread_call_t nvrmfbCall(thread_call_func_t fn, thread_call_param_
 }
 #include "nvrm-hud.h"
 #include "nvrm-fb-safety.h"
+#include "nvrm-sdr-depth.h"
 #include "nvrmfb_scanout_reserve.h"
 #include "nvrmfb_scaled_desktop.h"
 #include "nvrmfb_start_rate.h"
@@ -636,6 +637,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     // head (or being set) is an HDR10 timing. fScan30: the scanout surface is X2B10G10R10 (told to the accelerator in the
     // nvScanoutInfo reply). fHdrMeta: the mastering metadata WindowServer last sent (kIOFBHDRMetaDataAttribute).
     bool fHdrWant = false;   // the mode being set is HDR10
+    bool fSdrRgbLimited = false;
     bool fPendingScaled = false; unsigned long long fPendingLoad = 0;   // set by setDisplayMode for the mode about to be switched to
     unsigned long long fScalerLimit = 0;   // learned head-scaler load limit (nvrmScalerLoad), 0 = none known
     bool trialScaledMode(const IODetailedTimingInformationV2 &d);
@@ -2166,8 +2168,15 @@ static bool nvrmEdidSerialString(const NvU8 *edid, char *out, unsigned outSize)
 }
 void NVRMNVDAFramebuffer::takeEdid(const NvU8 *src, NvU32 size)
 {
-    fEdidSize = (NvU16)(size > sizeof fEdid ? sizeof fEdid : size);
+    const NvU16 nextSize = (NvU16)(size > sizeof fEdid ? sizeof fEdid : size);
+    if (nextSize != fEdidSize || (nextSize && memcmp(fEdid, src, nextSize)))
+        removeProperty("NVRMLastModeLinkBpc");
+    fEdidSize = nextSize;
     nvu_copy(fEdid, src, fEdidSize);
+    fSdrRgbLimited = gTenBit && !fHdrWant && !gColorBpc && gColorFormat == (int)kNvrmColorFormatAuto &&
+                     nvrmSdrRgbLimited(fEdid, fEdidSize);
+    if (fSdrRgbLimited)
+        FBLOG("fb%u: sink does not advertise SDR RGB10, retaining automatic link depth", fIndex);
     // The physical sink is identifiable before IOGraphics opens an
     // AppleDisplay and independently of an AppleHDA association.
     const NvU8 header[] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
@@ -2502,6 +2511,8 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
                         FBLOG("hot-plug: display 0x%x went away (fb %u)", handles[i], fb->fIndex);
                         fb->fDpyLost = true;
                         fb->fEdidSize = 0;
+                        fb->fSdrRgbLimited = false;
+                        fb->removeProperty("NVRMLastModeLinkBpc");
                         fb->removeProperty("NVRMDisplayEDIDIdentity");
                         fb->clearDisplayAudioProperties();
                         fb->fConnectFired = false;   // re-arm: the return is a fresh connection episode (v12.6)
@@ -2557,6 +2568,8 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
                   gDpy[k].handle, fb->fIndex);
             fb->fDpyLost = true;
             fb->fEdidSize = 0;
+            fb->fSdrRgbLimited = false;
+            fb->removeProperty("NVRMLastModeLinkBpc");
             fb->removeProperty("NVRMDisplayEDIDIdentity");
             fb->clearDisplayAudioProperties();
             fb->fConnectFired = false;   // re-arm: the return is a fresh connection episode (v12.6)
@@ -2932,15 +2945,16 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
                                                         vh->flags.colorFormatChanged);
         if (full) nvrmApplyColorPrefs(vh);
         if (gHdrOn && fHdrCapable && vh->modeSetConfig.bActive) {
-            // HDR10: PQ in BT.2100 colorimetry, 10 bits, the composited pixels passed through untouched. Every config for the
-            // head says so (a flip that left it out would fall back to SDR); a full mode set also flags the change, and also
-            // when it turns HDR off.
+            // Carry HDR10 on every flip so the head stays in HDR. A full mode set also signals
+            // the change when returning to SDR.
             struct NvKmsKapiHeadModeSetConfig &mc = vh->modeSetConfig;
             if (fHdrActive) {
                 mc.hdrInfoFrame.enabled = NV_TRUE; mc.hdrInfoFrame.eotf = NVKMS_INFOFRAME_EOTF_ST2084;
                 mc.hdrInfoFrame.staticMetadata = fHdrMeta;
                 mc.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100;
-                mc.postcompColorPassthrough = NV_TRUE;
+                // NVKMS rejects postcomp passthrough unless the primary layer also bypasses
+                // precomp. Our primary layer uses normal composition, including the cursor.
+                mc.postcompColorPassthrough = NV_FALSE;
                 if (!gColorBpc && mc.colorBpc == 0) mc.colorBpc = 10;
                 mc.olut.enabled = NV_FALSE; mc.olut.lutSurface = NULL; mc.olut.lutEntries = 0;   // no gamma ramp on PQ content
             }
@@ -3021,6 +3035,27 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
         return NV_FALSE;
     }
     if (cursorOnly) return NV_TRUE;
+    const auto &head = cfg->headRequestedConfig[fHead];
+    const bool modeset = head.modeSetConfig.bActive &&
+                         (head.flags.modeChanged || head.flags.activeChanged);
+    if (modeset || head.flags.colorBpcChanged || head.flags.displaysChanged || head.flags.activeChanged) {
+        removeProperty("NVRMLastModeLinkBpc");
+        if (!fSurActive && head.modeSetConfig.bActive &&
+            head.modeSetConfig.numDisplays == 1 && head.modeSetConfig.displays[0] == fDisplay) {
+            IOService *rm = getProvider();
+            while (rm && strcmp(rm->getMetaClass()->getClassName(), "NVRM") != 0)
+                rm = rm->getProvider();
+            const OSSymbol *fn = OSSymbol::withCString("nvReadLinkBpc");
+            NvU32 bpc = 0;
+            if (rm && fn && rm->callPlatformFunction(fn, false, fDev, &fDisplay, &fHead, &bpc)
+                      == kIOReturnSuccess && bpc) {
+                setProperty("NVRMLastModeLinkBpc", (unsigned long long)bpc, 32);
+                FBLOG("link head %u display 0x%x: requested %u bpc, current %u bpc",
+                      fHead, fDisplay, head.modeSetConfig.colorBpc, bpc);
+            }
+            OSSafeReleaseNULL(fn);
+        }
+    }
     if (!tracked) { fSubmissionSeen = false; return NV_TRUE; }
     if (!fFirstPrimaryLogged) {
         fFirstPrimaryLogged = true;
@@ -4623,7 +4658,7 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     struct NvKmsKapiCreateSurfaceParams sp = {};
     sp.planes[0].memory = fMem; sp.planes[0].offset = 0; sp.planes[0].pitch = pitch;
     // A 30-bit mode (HDR10, or nvfb10bit=1) scans an X2B10G10R10 surface; the accelerator is told in the nvScanoutInfo reply.
-    const bool ten = fHdrWant || gTenBit;
+    const bool ten = fHdrWant || (gTenBit && !fSdrRgbLimited);
     const bool hdrBefore = fHdrActive;
     fHdrActive = fHdrWant;
     sp.width = w; sp.height = h; sp.format = ten ? NvKmsSurfaceMemoryFormatX2B10G10R10 : NvKmsSurfaceMemoryFormatX8R8G8B8;
@@ -5166,7 +5201,7 @@ void NVRMNVDAFramebuffer::publishTimingCaps()
     r.minVerticalSyncOffsetClocks = 0;  r.maxVerticalSyncOffsetClocks = 8192;
     r.minVerticalPulseWidthClocks = 1;  r.maxVerticalPulseWidthClocks = 8192;
     r.maxNumLinks = 1; r.minLink0PixelClock = 25000; r.maxLink0PixelClock = 1200000;
-    r.supportedPixelEncoding = kIORangePixelEncodingRGB444; r.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8 | (nvrmOffer10Bpc(gTenBit, gHdrOn, fHdrCapable) ? kIORangeBitsPerColorComponent10 : 0);
+    r.supportedPixelEncoding = kIORangePixelEncodingRGB444; r.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8 | (nvrmOffer10Bpc(gTenBit && !fSdrRgbLimited, gHdrOn, fHdrCapable) ? kIORangeBitsPerColorComponent10 : 0);
     r.supportedColorimetryModes = kIORangeColorimetryNativeRGB | kIORangeColorimetrysRGB; r.supportedDynamicRangeModes = kIORangeDynamicRangeSDR;
     if (gHdrOn && fHdrCapable) {   // a PQ-capable display: HDR10 timings in BT.2020/BT.2100 are offered next to the SDR ones
         r.supportedColorimetryModes |= kIORangeColorimetryBT2020 | kIORangeColorimetryBT2100;
@@ -6221,11 +6256,15 @@ bool NVRMNVDAFramebuffer::setHeadPower(bool awake)
     if (!dpms || !fModeSet || !fSurf || fHeadSlept) return true;
     if (!rmGpuReady()) {   // NVRM already put the GPU in standby, and NVKMS turned every head off with it
         fHeadSlept = true;
+        removeProperty("NVRMLastModeLinkBpc");
         FBLOG("display sleep: GPU already in standby - NVKMS turned head %u off", fHead);
         return true;
     }
     const bool ok = headOff();
-    if (ok) fHeadSlept = true;
+    if (ok) {
+        fHeadSlept = true;
+        removeProperty("NVRMLastModeLinkBpc");
+    }
     FBLOG("display sleep: head %u off -> %s", fHead, ok ? "ok (monitor goes to standby)" : "FAILED (last frame stays)");
     return ok;
 }

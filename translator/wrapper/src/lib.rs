@@ -816,6 +816,7 @@ mod table_ubo;
 mod g2_inline;
 mod linearize;
 mod uniform_cbuf;
+mod storage_offset;
 
 // Pipeline-local GL optimization. The caller identifies the Metal slot from AIR;
 // failure leaves its already compiled physical-address pipeline available.
@@ -843,6 +844,46 @@ pub unsafe extern "C" fn nvmtl_promote_gl_uniform(
     }
 }) }
 
+#[no_mangle]
+pub unsafe extern "C" fn nvmtl_rebase_storage16(
+    data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize, mask: *mut u32,
+) -> i32 {
+    guarded!(-1, std::ptr::null_mut::<c_char>(), 0usize, {
+        if mask.is_null() { return -1; }
+        let mut masks = [0; 3];
+        let result = nvmtl_rebase_storage(data, len, out, out_len, masks.as_mut_ptr(), 0);
+        if result == 0 { *mask = masks[1]; }
+        result
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nvmtl_rebase_storage(
+    data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize, masks: *mut u32,
+    include_image_formats: u32,
+) -> i32 {
+    guarded!(-1, std::ptr::null_mut::<c_char>(), 0usize, {
+        if data.is_null() || out.is_null() || out_len.is_null() || masks.is_null() {
+            return -1;
+        }
+        match storage_offset::rebase(
+            std::slice::from_raw_parts(data, len),
+            include_image_formats != 0,
+        ) {
+            Ok(Some((bytes, bindings))) => {
+                let mut bytes = bytes.into_boxed_slice();
+                *out = bytes.as_mut_ptr();
+                *out_len = bytes.len();
+                std::ptr::copy_nonoverlapping(bindings.as_ptr(), masks, bindings.len());
+                std::mem::forget(bytes);
+                0
+            }
+            Ok(None) => 1,
+            Err(_) => -1,
+        }
+    })
+}
+
 #[cfg(test)]
 mod gl_translation_tests {
     use super::*;
@@ -865,6 +906,60 @@ mod gl_translation_tests {
                     .validate(&words, Some(options)).expect("GL shader remains valid Vulkan 1.2 SPIR-V");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pointer_ssa_tests {
+    use super::*;
+    use spirv_tools::val::Validator;
+
+    fn validate_spv(bytes: &[u8]) {
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let mut opts = spirv_tools::val::ValidatorOptions::default();
+        opts.scalar_block_layout = true;
+        spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))
+            .validate(&words, Some(opts))
+            .expect("SPIR-V must pass spirv-val");
+    }
+
+    #[test]
+    fn function_alloca_select_with_provenance_validates() {
+        let ll = r#"
+target triple = "air64-apple-macosx15.0.0"
+
+define void @k(ptr addrspace(1) %src, ptr addrspace(1) %dst, i32 %tid) {
+entry:
+  %scratch = alloca [4 x float], align 4
+  %s0 = getelementptr inbounds [4 x float], ptr %scratch, i32 0, i32 0
+  store float 1.0, ptr %s0, align 4
+  %s1 = getelementptr inbounds [4 x float], ptr %scratch, i32 0, i32 1
+  store float 2.0, ptr %s1, align 4
+  %c = icmp eq i32 %tid, 0
+  %psel = select i1 %c, ptr %s0, ptr %s1
+  %lv = load float, ptr %psel, align 4
+  %idx64 = zext i32 %tid to i64
+  %sp = getelementptr inbounds float, ptr addrspace(1) %src, i64 %idx64
+  %sv = load float, ptr addrspace(1) %sp, align 4
+  %sum = fadd float %lv, %sv
+  %dp = getelementptr inbounds float, ptr addrspace(1) %dst, i64 %idx64
+  store float %sum, ptr addrspace(1) %dp, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"src"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"dst"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint"}
+"#;
+        let spv = translate_one(ll, Stage::Kernel).expect("translate");
+        validate_spv(&spv);
     }
 }
 
@@ -934,7 +1029,8 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_ex(
     err: *mut c_char, err_len: usize,
 ) -> i32 { guarded!(-1, err, err_len, {
     if data.is_null() || out.is_null() || out_len.is_null() { return -1; }
-    let r = buffer_addresses::lower(std::slice::from_raw_parts(data,len))
+    let keep_data_indexed = (flags & 8) == 0;
+    let r = buffer_addresses::lower_with_options(std::slice::from_raw_parts(data,len), keep_data_indexed)
         .and_then(|v| if flags & 2 != 0 { table_ubo::convert(&v) } else { Ok(v) })
         .and_then(|v| align_guard::guard(&v, flags & 1 != 0));
     match r {
@@ -952,7 +1048,8 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_g2(
 ) -> i32 { guarded!(-1, err, err_len, {
     if data.is_null() || out.is_null() || out_len.is_null() { return -1; }
     let mut eligible = 0u32;
-    let r = buffer_addresses::lower(std::slice::from_raw_parts(data,len))
+    let keep_data_indexed = (flags & 8) == 0;
+    let r = buffer_addresses::lower_with_options(std::slice::from_raw_parts(data,len), keep_data_indexed)
         .and_then(|v| if flags & 2 != 0 { table_ubo::convert(&v) } else { Ok(v) })
         .and_then(|v| g2_inline::apply(&v, if flags & 4 != 0 { mask } else { 0 }).map(|(v, e)| { eligible = e; v }))
         .and_then(|v| align_guard::guard(&v, flags & 1 != 0));
@@ -1049,6 +1146,72 @@ mod ca_named_checks {
    println!("PASS CoreAnimation {name}: named scalar/vector specialization validates");
   }
  }
+}
+
+#[cfg(test)]
+mod nullable_byte_gep_tests {
+    use super::*;
+    use spirv_tools::val::Validator;
+
+    fn validate_spv(bytes: &[u8]) {
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let mut opts = spirv_tools::val::ValidatorOptions::default();
+        opts.scalar_block_layout = true;
+        spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))
+            .validate(&words, Some(opts))
+            .expect("SPIR-V must pass spirv-val");
+    }
+
+    #[test]
+    fn softmax_scales_nullable_byte_view_gep() {
+        let ll = r#"
+target triple = "air64_v28-apple-macosx26.7.0"
+
+define void @kernel_soft_max_min(ptr addrspace(1) %src0, ptr addrspace(1) %src2, ptr addrspace(1) %dst, i32 %i02) {
+entry:
+  %conv2 = sext i32 %i02 to i64
+  %cmp.not = icmp eq ptr addrspace(1) %src2, %src0
+  %p2 = bitcast ptr addrspace(1) %src2 to ptr addrspace(1)
+  %cond = select i1 %cmp.not, ptr addrspace(1) null, ptr addrspace(1) %p2
+  %tobool = icmp ne ptr addrspace(1) %cond, null
+  br i1 %tobool, label %has_sink, label %done
+
+has_sink:
+  %arrayidx = getelementptr inbounds float, ptr addrspace(1) %cond, i64 %conv2
+  %v = load float, ptr addrspace(1) %arrayidx, align 4
+  br label %done
+
+done:
+  %out = phi float [ %v, %has_sink ], [ 0.000000e+00, %entry ]
+  %dp = getelementptr inbounds float, ptr addrspace(1) %dst, i64 %conv2
+  store float %out, ptr addrspace(1) %dp, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @kernel_soft_max_min, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"src0"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"src2"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"dst"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint"}
+"#;
+        let spv = translate_one(ll, Stage::Kernel).expect("translate kernel_soft_max_min");
+        validate_spv(&spv);
+        let lowered = buffer_addresses::lower(&spv).expect("default lower");
+        validate_spv(&lowered);
+        let ubo = table_ubo::convert(&lowered).expect("table_ubo");
+        validate_spv(&ubo);
+
+        let m = rspirv::dr::load_bytes(&spv).unwrap();
+        let has_imul = m.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions)
+            .any(|i| i.class.opcode == rspirv::spirv::Op::IMul);
+        assert!(has_imul, "nullable selected float GEP on char* buffer must scale element index with OpIMul");
+    }
 }
 
 #[cfg(test)]
@@ -1152,6 +1315,136 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
         assert_eq!(workgroup_array_elements_after_sampler_translation(None), 512, "no length: the default");
         assert_eq!(workgroup_array_elements_after_sampler_translation(Some(16384)), 1024, "16384 bytes of float4");
         assert_eq!(workgroup_array_elements_after_sampler_translation(Some(4096)), 256, "4096 bytes of float4");
+    }
+}
+
+#[cfg(test)]
+mod dynamic_local_device_pointer_tests {
+    use super::*;
+    use spirv_tools::val::Validator;
+
+    fn validate_spv(bytes: &[u8]) {
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let mut opts = spirv_tools::val::ValidatorOptions::default();
+        opts.scalar_block_layout = true;
+        spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))
+            .validate(&words, Some(opts))
+            .expect("SPIR-V must pass spirv-val");
+    }
+
+    #[test]
+    fn dynamic_local_device_pointer_array_stores_and_loads_via_bda() {
+        let ll = r#"
+target triple = "air64_v28-apple-macosx26.7.0"
+%struct.Args = type { i32, [8 x i64] }
+
+define void @kernel_bin_fuse_min(ptr addrspace(2) %args, ptr addrspace(1) %src0, ptr addrspace(1) %src1, ptr addrspace(1) %dst, i32 %tid) {
+entry:
+  %ptrs = alloca [8 x ptr addrspace(1)], align 8
+  %n_ptr = getelementptr inbounds %struct.Args, ptr addrspace(2) %args, i64 0, i32 0
+  %n = load i32, ptr addrspace(2) %n_ptr, align 4
+  br label %store_loop
+
+store_loop:
+  %j = phi i32 [ 0, %entry ], [ %j.next, %store_loop ]
+  %j64 = zext i32 %j to i64
+  %off_ptr = getelementptr inbounds %struct.Args, ptr addrspace(2) %args, i64 0, i32 1, i64 %j64
+  %off = load i64, ptr addrspace(2) %off_ptr, align 8
+  %base = getelementptr inbounds i8, ptr addrspace(1) %src1, i64 %off
+  %slot = getelementptr inbounds [8 x ptr addrspace(1)], ptr %ptrs, i64 0, i64 %j64
+  %slot_bc = bitcast ptr %slot to ptr
+  store ptr addrspace(1) %base, ptr %slot_bc, align 8
+  %j.next = add i32 %j, 1
+  %more1 = icmp slt i32 %j.next, %n
+  br i1 %more1, label %store_loop, label %load_pre
+
+load_pre:
+  %tid64 = zext i32 %tid to i64
+  %p0 = getelementptr inbounds float, ptr addrspace(1) %src0, i64 %tid64
+  %init = load float, ptr addrspace(1) %p0, align 4
+  br label %load_loop
+
+load_loop:
+  %k = phi i32 [ 0, %load_pre ], [ %k.next, %load_loop ]
+  %acc = phi float [ %init, %load_pre ], [ %sum, %load_loop ]
+  %k64 = zext i32 %k to i64
+  %lslot = getelementptr inbounds [8 x ptr addrspace(1)], ptr %ptrs, i64 0, i64 %k64
+  %loaded_ptr = load ptr addrspace(1), ptr %lslot, align 8
+  %elem_ptr = getelementptr inbounds float, ptr addrspace(1) %loaded_ptr, i64 %tid64
+  %val = load float, ptr addrspace(1) %elem_ptr, align 4
+  %sum = fadd float %acc, %val
+  %k.next = add i32 %k, 1
+  %more2 = icmp slt i32 %k.next, %n
+  br i1 %more2, label %load_loop, label %done
+
+done:
+  %dp = getelementptr inbounds float, ptr addrspace(1) %dst, i64 %tid64
+  store float %sum, ptr addrspace(1) %dp, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @kernel_bin_fuse_min, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6, !7}
+!3 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 72, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 72, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"Args", !"air.arg_name", !"args"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"src0"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"src1"}
+!6 = !{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"dst"}
+!7 = !{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint"}
+"#;
+        let spv = translate_one(ll, Stage::Kernel).expect("translate kernel_bin_fuse_min");
+        validate_spv(&spv);
+        let lowered = buffer_addresses::lower(&spv).expect("default lower");
+        validate_spv(&lowered);
+        let ubo = table_ubo::convert(&lowered).expect("table_ubo");
+        validate_spv(&ubo);
+
+        let m = rspirv::dr::load_bytes(&spv).unwrap();
+        let has_u2p = m.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions)
+            .any(|i| i.class.opcode == rspirv::spirv::Op::ConvertUToPtr);
+        assert!(has_u2p, "dynamic local device-pointer array must lower loads through ConvertUToPtr, not zero");
+    }
+
+    #[test]
+    fn selected_device_pointer_stored_in_local_array_translates_and_validates() {
+        let ll = r#"
+target triple = "air64_v28-apple-macosx26.7.0"
+
+define void @kernel_mul_mv_ext_min(ptr addrspace(1) %src1, ptr addrspace(1) %dst, i32 %tid) {
+entry:
+  %y4 = alloca [2 x ptr addrspace(1)], align 8
+  %tid64 = zext i32 %tid to i64
+  %cmp = icmp ult i32 %tid, 16
+  %p1 = getelementptr inbounds <4 x float>, ptr addrspace(1) %src1, i64 %tid64
+  %p0 = bitcast ptr addrspace(1) %src1 to ptr addrspace(1)
+  %cond59 = select i1 %cmp, ptr addrspace(1) %p1, ptr addrspace(1) %p0
+  %s0 = getelementptr inbounds [2 x ptr addrspace(1)], ptr %y4, i64 0, i64 0
+  store ptr addrspace(1) %cond59, ptr %s0, align 8
+  %loaded = load ptr addrspace(1), ptr %s0, align 8
+  %v = load <4 x float>, ptr addrspace(1) %loaded, align 16
+  %dp = getelementptr inbounds <4 x float>, ptr addrspace(1) %dst, i64 %tid64
+  store <4 x float> %v, ptr addrspace(1) %dp, align 16
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @kernel_mul_mv_ext_min, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"src1"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"dst"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint"}
+"#;
+        let spv = translate_one(ll, Stage::Kernel).expect("translate kernel_mul_mv_ext_min");
+        validate_spv(&spv);
+        let lowered = buffer_addresses::lower(&spv).expect("default lower");
+        validate_spv(&lowered);
+        let ubo = table_ubo::convert(&lowered).expect("table_ubo");
+        validate_spv(&ubo);
     }
 }
 
@@ -1437,5 +1730,219 @@ mod ffi_guard_tests {
             assert!(rc == 0 || rc == -1, "translate returned {rc}");
             if rc == 0 { nvmtl_translate_free(out, len); }
         }
+    }
+}
+
+#[cfg(test)]
+mod ollama_metal_compute_compat_tests {
+    use super::*;
+    use spirv_tools::val::Validator;
+
+    fn validate_spv(bytes: &[u8]) {
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let mut opts = spirv_tools::val::ValidatorOptions::default();
+        opts.scalar_block_layout = true;
+        spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))
+            .validate(&words, Some(opts))
+            .expect("SPIR-V must pass spirv-val");
+    }
+
+    #[test]
+    fn nvmtl_lower_buffer_addresses_ex_flag8_forces_full_bda() {
+        let ll = r#"
+target triple = "air64-apple-macosx15.0.0"
+
+define void @kernel_cpy(ptr addrspace(2) %args, ptr addrspace(1) %src, ptr addrspace(1) %dst, i32 %tid) {
+entry:
+  %stride = load i32, ptr addrspace(2) %args, align 4
+  %idx = mul i32 %tid, %stride
+  %idx64 = zext i32 %idx to i64
+  %sp = getelementptr inbounds float, ptr addrspace(1) %src, i64 %idx64
+  %v = load float, ptr addrspace(1) %sp, align 4
+  %dp = getelementptr inbounds float, ptr addrspace(1) %dst, i64 %idx64
+  store float %v, ptr addrspace(1) %dp, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @kernel_cpy, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"args"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"src"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"dst"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint"}
+"#;
+        let spv = translate_one(ll, Stage::Kernel).expect("translate kernel_cpy");
+        validate_spv(&spv);
+        let (mut out, mut len) = (std::ptr::null_mut(), 0usize);
+        let mut info = [0u32; 4];
+        let mut err = [0i8; 512];
+        let rc = unsafe {
+            nvmtl_lower_buffer_addresses_ex(
+                spv.as_ptr(), spv.len(), 8 | 1, &mut out, &mut len, info.as_mut_ptr(), err.as_mut_ptr(), err.len(),
+            )
+        };
+        assert_eq!(rc, 0, "flags 8|1 lowering must succeed");
+        let lowered = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+        nvmtl_translate_free(out, len);
+        validate_spv(&lowered);
+        let m = rspirv::dr::load_bytes(&lowered).unwrap();
+        let buffer_bindings: Vec<u32> = m.annotations.iter().filter_map(|a| match a.operands.as_slice() {
+            [_, rspirv::dr::Operand::Decoration(rspirv::spirv::Decoration::Binding), rspirv::dr::Operand::LiteralBit32(b)] if *b < 32 => Some(*b),
+            _ => None,
+        }).collect();
+        assert!(
+            buffer_bindings.is_empty(),
+            "flags 8|1 must lower all data-indexed buffer slots 0..31 to BDA: {buffer_bindings:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod ssbo_array_stride_tests {
+    use super::*;
+    use spirv_tools::val::Validator;
+
+    fn validate_spv(bytes: &[u8]) {
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let mut opts = spirv_tools::val::ValidatorOptions::default();
+        opts.scalar_block_layout = true;
+        spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))
+            .validate(&words, Some(opts))
+            .expect("SPIR-V must pass spirv-val");
+    }
+
+    #[test]
+    fn softmax_preserves_storage_buffer_array_stride() {
+        let ll = r#"
+target triple = "air64_v28-apple-macosx26.7.0"
+
+define void @kernel_soft_max_min(ptr addrspace(1) %src0, ptr addrspace(1) %src2, ptr addrspace(1) %dst, i32 %i02) {
+entry:
+  %conv2 = sext i32 %i02 to i64
+  %cmp.not = icmp eq ptr addrspace(1) %src2, %src0
+  %p2 = bitcast ptr addrspace(1) %src2 to ptr addrspace(1)
+  %cond = select i1 %cmp.not, ptr addrspace(1) null, ptr addrspace(1) %p2
+  %tobool = icmp ne ptr addrspace(1) %cond, null
+  br i1 %tobool, label %has_sink, label %done
+
+has_sink:
+  %arrayidx = getelementptr inbounds float, ptr addrspace(1) %cond, i64 %conv2
+  %v = load float, ptr addrspace(1) %arrayidx, align 4
+  br label %done
+
+done:
+  %out = phi float [ %v, %has_sink ], [ 0.000000e+00, %entry ]
+  %dp = getelementptr inbounds float, ptr addrspace(1) %dst, i64 %conv2
+  store float %out, ptr addrspace(1) %dp, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @kernel_soft_max_min, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"src0"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"src2"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"dst"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint"}
+"#;
+        let spv = translate_one(ll, Stage::Kernel).expect("translate kernel_soft_max_min");
+        validate_spv(&spv);
+        let lowered = buffer_addresses::lower(&spv).expect("default lower");
+        validate_spv(&lowered);
+        let ubo = table_ubo::convert(&lowered).expect("table_ubo");
+        validate_spv(&ubo);
+
+        let lm = rspirv::dr::load_bytes(&lowered).unwrap();
+        let stride_ids: std::collections::HashSet<u32> = lm.annotations.iter().filter_map(|a| match a.operands.as_slice() {
+            [rspirv::dr::Operand::IdRef(id), rspirv::dr::Operand::Decoration(rspirv::spirv::Decoration::ArrayStride), ..] => Some(*id),
+            _ => None,
+        }).collect();
+        for inst in lm.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions) {
+            if inst.class.opcode == rspirv::spirv::Op::PtrAccessChain {
+                let rty = inst.result_type.unwrap();
+                assert!(stride_ids.contains(&rty), "OpPtrAccessChain pointer type {rty} lost ArrayStride decoration");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod aliased_buffer_compare_tests {
+    use super::*;
+    use spirv_tools::val::Validator;
+
+    fn validate_spv(bytes: &[u8]) {
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let mut opts = spirv_tools::val::ValidatorOptions::default();
+        opts.scalar_block_layout = true;
+        spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))
+            .validate(&words, Some(opts))
+            .expect("SPIR-V must pass spirv-val");
+    }
+
+    #[test]
+    fn softmax_compares_aliased_buffer_bindings() {
+        let ll = r#"
+target triple = "air64_v28-apple-macosx26.7.0"
+
+define void @kernel_soft_max_min(ptr addrspace(1) %src0, ptr addrspace(1) %src2, ptr addrspace(1) %dst, i32 %i02) {
+entry:
+  %conv2 = sext i32 %i02 to i64
+  %cmp.not = icmp eq ptr addrspace(1) %src2, %src0
+  %p2 = bitcast ptr addrspace(1) %src2 to ptr addrspace(1)
+  %cond = select i1 %cmp.not, ptr addrspace(1) null, ptr addrspace(1) %p2
+  %tobool = icmp ne ptr addrspace(1) %cond, null
+  br i1 %tobool, label %has_sink, label %done
+
+has_sink:
+  %arrayidx = getelementptr inbounds float, ptr addrspace(1) %cond, i64 %conv2
+  %v = load float, ptr addrspace(1) %arrayidx, align 4
+  br label %done
+
+done:
+  %out = phi float [ %v, %has_sink ], [ 0.000000e+00, %entry ]
+  %dp = getelementptr inbounds float, ptr addrspace(1) %dst, i64 %conv2
+  store float %out, ptr addrspace(1) %dp, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @kernel_soft_max_min, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"src0"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"src2"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"dst"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint"}
+"#;
+        let spv = translate_one(ll, Stage::Kernel).expect("translate kernel_soft_max_min");
+        validate_spv(&spv);
+        let lowered = buffer_addresses::lower(&spv).expect("default lower");
+        validate_spv(&lowered);
+        let ubo = table_ubo::convert(&lowered).expect("table_ubo");
+        validate_spv(&ubo);
+
+        let m = rspirv::dr::load_bytes(&spv).unwrap();
+        let has_table = m.annotations.iter().any(|a| matches!(
+            a.operands.as_slice(),
+            [_, rspirv::dr::Operand::Decoration(rspirv::spirv::Decoration::Binding), rspirv::dr::Operand::LiteralBit32(b)]
+                if *b == buffer_addresses::TABLE_BINDING
+        ));
+        assert!(has_table, "distinct buffer param icmp must emit runtime address-table comparison");
+        let has_iequal = m.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.instructions)
+            .any(|i| i.class.opcode == rspirv::spirv::Op::IEqual);
+        assert!(has_iequal, "distinct buffer param icmp must emit OpIEqual");
     }
 }

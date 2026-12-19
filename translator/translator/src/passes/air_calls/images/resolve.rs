@@ -1,8 +1,43 @@
 use super::*;
 
+/// A local pointer field load whose store facts name one source: the source is the value the field held. A shader
+/// that stores two different textures into one local object field at different points has no single source here and
+/// stays unresolved; callers keep their existing refusal/recovery checks for that case.
+fn local_pointer_field_store_source(ctx: &Ctx, load: Word) -> Option<Word> {
+    let fact = ctx
+        .emit_sidecar
+        .local_pointer_field_loads
+        .iter()
+        .find(|fact| fact.id == load)?;
+    let mut source = None;
+    for stored in &ctx.emit_sidecar.local_pointer_field_stores {
+        if stored.root != fact.root || stored.indices != fact.indices {
+            continue;
+        }
+        if let Some(previous) = source {
+            if previous != stored.source {
+                return None;
+            }
+        } else {
+            source = Some(stored.source);
+        }
+    }
+    source
+}
+
 pub(in crate::passes) fn resolve_image_value(ctx: &Ctx, value: Word) -> Word {
     let mut current = value;
-    for _ in 0..8 {
+    let mut seen = crate::fxhash::HashSet::default();
+    for _ in 0..16 {
+        if !seen.insert(current) {
+            break;
+        }
+        if let Some(stored) = local_pointer_field_store_source(ctx, current) {
+            if stored != current {
+                current = stored;
+                continue;
+            }
+        }
         if ctx.image_dims.contains_key(&current) || ctx.image_storage.contains(&current) {
             if !value_is_pointer(ctx, current) {
                 return current;
@@ -800,6 +835,8 @@ mod tests {
             ("air.get_height_texture_cube", (Dim::DimCube, false)),
             ("air.get_depth_texture_3d", (Dim::Dim3D, false)),
             ("air.get_array_size_texture_2d_array", (Dim::Dim2D, true)),
+            ("air.get_array_size_depth_2d_array", (Dim::Dim2D, true)),
+            ("air.get_array_size_depth_cube_array", (Dim::DimCube, true)),
             (
                 "air.get_num_mip_levels_texture_cube_array",
                 (Dim::DimCube, true),
@@ -963,5 +1000,61 @@ mod tests {
         ] {
             assert_eq!(intrinsic_texture_shape(name), None, "{name}");
         }
+    }
+
+    fn local_pointer_field_placeholder(ctx: &mut Ctx) -> (Word, Word, Word) {
+        let image_ty = ctx.ty_image(Dim::Dim2D, false, crate::passes::ImageComp::Float);
+        let private_ptr = ctx.ty_ptr(StorageClass::Private, image_ty);
+        let placeholder = ctx.module.fresh_id();
+        ctx.new_globals.push(Instruction::new(
+            Op::Undef,
+            Some(private_ptr),
+            Some(placeholder),
+            vec![],
+        ));
+        let first = ctx.module.fresh_id();
+        let second = ctx.module.fresh_id();
+        ctx.image_dims.insert(first, (Dim::Dim2D, false));
+        ctx.image_dims.insert(second, (Dim::Dim2D, false));
+        ctx.emit_sidecar
+            .local_pointer_field_loads
+            .push(crate::emit_sidecar::LocalPointerFieldLoad {
+                id: placeholder,
+                root: 100,
+                indices: vec![0],
+            });
+        ctx.emit_sidecar
+            .local_pointer_field_stores
+            .push(crate::emit_sidecar::LocalPointerFieldStore {
+                id: 101,
+                source: first,
+                root: 100,
+                indices: vec![0],
+            });
+        (placeholder, first, second)
+    }
+
+    #[test]
+    fn a_local_field_placeholder_resolves_its_unique_stored_image_when_several_images_exist() {
+        let mut ctx = Ctx::new(crate::spirv_module::Module::new());
+        let (placeholder, first, _) = local_pointer_field_placeholder(&mut ctx);
+        assert_eq!(resolve_image_value(&ctx, placeholder), first);
+        assert!(!texture_operand_is_absent(&ctx, first));
+    }
+
+    #[test]
+    fn a_local_field_placeholder_with_conflicting_stores_does_not_pick_an_image() {
+        let mut ctx = Ctx::new(crate::spirv_module::Module::new());
+        let (placeholder, _, second) = local_pointer_field_placeholder(&mut ctx);
+        ctx.emit_sidecar
+            .local_pointer_field_stores
+            .push(crate::emit_sidecar::LocalPointerFieldStore {
+                id: 102,
+                source: second,
+                root: 100,
+                indices: vec![0],
+            });
+        assert_eq!(resolve_image_value(&ctx, placeholder), placeholder);
+        assert!(texture_operand_is_absent(&ctx, placeholder));
     }
 }

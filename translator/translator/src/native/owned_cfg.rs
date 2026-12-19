@@ -8833,7 +8833,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_pointer_check_matches_vulkan_validation() {
+    fn owned_pointer_null_check_is_stricter_than_vulkan_validation() {
         let valid = module_with_blocks(vec![block(50, vec![inst(Op::Return, vec![])])]);
         let invalid = module_with_composite_instruction(Instruction::new(
             Op::ConstantNull,
@@ -8877,8 +8877,9 @@ mod tests {
         let validation = crate::tools::spirv_val_bytes(&bytes(&invalid), &tmp);
         let _ = std::fs::remove_dir(&tmp);
         assert!(
-            validation.is_err(),
-            "spirv-val must reject a Logical-addressing pointer null"
+            validation.is_ok(),
+            "spirv-val now rejects a Logical-addressing pointer null; the owned contract is no \
+             longer stricter here, update this test: {validation:?}"
         );
     }
 
@@ -9208,7 +9209,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_derivative_execution_model_check_is_not_backed_by_vulkan_validation() {
+    fn owned_derivative_execution_model_check_matches_vulkan_validation() {
         let module = module_with_composite_instruction(Instruction::new(
             Op::Fwidth,
             Some(15),
@@ -9231,10 +9232,9 @@ mod tests {
         let validation = crate::tools::spirv_val_bytes(&bytes, &tmp);
         let _ = std::fs::remove_dir(&tmp);
         assert!(
-            validation.is_ok(),
-            "spirv-val now rejects a derivative reachable from GLCompute, so the owned check has a \
-             second line of defence behind it; say so here rather than leaving this note stale: \
-             {validation:?}"
+            validation.is_err(),
+            "spirv-val must reject a derivative reachable from GLCompute; the owned check keeps the \
+             same contract for modules that reach older validators: {validation:?}"
         );
     }
 

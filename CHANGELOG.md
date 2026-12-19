@@ -3,11 +3,23 @@
 ## 3.4.6 (LAPQC71 fork)
 
 ### New
-- Turing VP8 hardware decode in `libnvencvt`.
+- Turing VP8 hardware decode in `libnvencvt` on TU10x/TU116 and TU117 (NVDEC class 0xc4b0, GTX 16 / RTX 20).
+- Turing VC-1 hardware decode in `libnvencvt` on TU10x/TU116 and TU117 (NVDEC class 0xc4b0): WVC1 / VC-1 Advanced and WMV3 / VC-1 Simple-Main register as VideoToolbox decoders, with field-picture and skipped-frame handling and per-session access-unit buffering.
 
 ### Fixed
+- Telemetry no longer stops for the rest of the boot when one utilization firmware read exceeds 500 ms: the utilization and telemetry stop latches are separate, and telemetry slow reads back off 30 s (up to 300 s) then retry instead of latching. RUSD re-arm now keys on the shared-block core fields rather than `out->valid`, which the PCIe/VRAM/sensor fallbacks kept non-zero, so the polled-data mask retry actually fires.
+- NVK on macOS hides optional entrypoint stubs (`.private_extern`), removing 2,965 `<weak-def-coalesce>` dyld binds and cutting process load time (#682).
 - Turing video-memory CPU mappings (NVENC/NVDEC `userd`) keep write-combining under 620.85.02, while the usermode doorbell page stays default/non-WC.
 - VP8 frame payload length is checked against the allocated bitstream buffer before copying.
+- HEVC and H.264 parameter-set/slice-header parsers no longer share one process-global bit reader (`static Br`): concurrent VideoToolbox sessions in one process (e.g. Electron/Douyin preloading and switching videos, multiple browser tabs) could overwrite each other's reader state and decode wrong slice headers, producing transient black blocks/bars. Each parse now uses a fresh stack reader (upstream #741 applied to HEVC, extended to H.264).
+- Remaining per-session decoder scratch buffers are no longer function-local statics: VP8 probability-debug snapshot moved into `Vp8Dec`, AV1 film-grain and tile-group scratch moved into `Av1Dec`, VC-1 Simple/Main framing reuses the session access-unit buffer, and `rm_class`'s class-list query is stack-local. Concurrent VideoToolbox sessions in one process no longer corrupt each other's VP8/AV1/VC-1/class probe state.
+- WindowServer page-off waits for GPU completion without holding the accelerator lock by default (`debug.nvaccel_pageoff_unlocked_wait=1`, upstream #791): field testing on RTX 3070 showed desktop-switch freezes of 100-300 ms disappear and remain stable; `=0` still restores the old locked wait.
+- MTLTextureUsageUnknown private textures that can be storage images now request native storage support up front, for direct, heap-sized and placed allocations and their mip/slice views, so array writes (e.g. Blender EEVEE lighting LUTs) are no longer dropped on the single-level storage twin (upstream PR #782).
+- WindowServer's `nvmtl.execution` dispatch queue now runs at `QOS_CLASS_USER_INTERACTIVE`, so compositor work is not deprioritized behind background queues (upstream PR #739).
+- Pooled P010 VideoToolbox outputs are validated (surface plane count/format/size and row spans) before the untile writes, and carry an IOSurface id+seed marker so a delayed consumer drops a recycled frame instead of decoding into stale pixels (upstream PR #733).
+- The bindless/BDA descriptor-set fast path invalidates cached buffer-slot presence bits before clearing the change mask, so rebound or unbound buffer slots are rewritten instead of reusing stale descriptor state (upstream PR #662).
+- The binding-640 address table now substitutes the dummy buffer for any buffer slot whose device address is 0, and logs it, preventing a shader read through the address table from faulting at 0 (mitigation for #790 ANGLE `fixIndexBuffer` `FAULT_PDE`).
+
 - NVRM stubs 620.85.02's TDISP hooks (`os_is_tdisp_tdi_run_state`, `os_map_device_paddr_range_protected`); without them `kmutil` refuses to link NVRM on macOS 26.7.3, and TDISP remains disabled on macOS.
 - Turing dynamic shared memory above 48 KB (up to 64 KB) no longer hangs with `VK_TIMEOUT` / Xid 13.
 - Turing inter-kernel synchronization uses GDQ and 64-bit sync2 storage barriers instead of the previous serializing path.

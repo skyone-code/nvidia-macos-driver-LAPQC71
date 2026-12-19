@@ -510,6 +510,75 @@ pub(super) fn requires_device_address_model(parsed: &LlModule) -> bool {
     }
 
     for function in &parsed.functions {
+        let mut local_ptr_gep_dynamic = HashSet::<String>::default();
+        let mut local_ptr_select_or_phi = HashSet::<String>::default();
+        for inst in function.carrier_insts() {
+            let Some(result) = inst.result.as_ref() else {
+                continue;
+            };
+            if let Some(gep) = inst.gep().as_deref() {
+                if matches!(gep.base.ty, LlType::Ptr(0))
+                    && gep.indices.iter().any(|idx| !is_constant_index(&idx.value))
+                {
+                    local_ptr_gep_dynamic.insert(result.clone());
+                }
+            }
+            if matches!(inst.result_ty.as_ref(), Some(LlType::Ptr(1 | 2)))
+                && matches!(inst.opcode.as_str(), "select" | "phi")
+            {
+                local_ptr_select_or_phi.insert(result.clone());
+            }
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for inst in function.carrier_insts() {
+                let Some(result) = inst.result.as_ref() else {
+                    continue;
+                };
+                if !local_ptr_gep_dynamic.contains(result)
+                    && inst
+                        .identity_ptr_bitcast()
+                        .is_some_and(|(_, base)| local_ptr_gep_dynamic.contains(base))
+                {
+                    local_ptr_gep_dynamic.insert(result.clone());
+                    changed = true;
+                }
+                if local_ptr_select_or_phi.contains(result)
+                    || !matches!(inst.result_ty.as_ref(), Some(LlType::Ptr(1 | 2)))
+                {
+                    continue;
+                }
+                let derived = inst.gep().as_deref().is_some_and(|gep| {
+                    local_is(&gep.base.value, &local_ptr_select_or_phi)
+                }) || inst
+                    .identity_ptr_bitcast()
+                    .is_some_and(|(_, base)| local_ptr_select_or_phi.contains(base));
+                if derived {
+                    local_ptr_select_or_phi.insert(result.clone());
+                    changed = true;
+                }
+            }
+        }
+        let loads_local_device_ptr = function.carrier_insts().any(|inst| {
+            inst.load().as_deref().is_some_and(|load| {
+                matches!(load.result_ty, LlType::Ptr(1 | 2))
+                    && matches!(load.ptr.ty, LlType::Ptr(0))
+            })
+        });
+        if loads_local_device_ptr
+            && function.carrier_insts().any(|inst| {
+                inst.store().as_deref().is_some_and(|(value, pointer)| {
+                    matches!(value.ty, LlType::Ptr(1 | 2))
+                        && matches!(pointer.ty, LlType::Ptr(0))
+                        && (local_is(&pointer.value, &local_ptr_gep_dynamic)
+                            || local_is(&value.value, &local_ptr_select_or_phi))
+                })
+            })
+        {
+            return true;
+        }
+
         let generic_device_address_bases = function
             .carrier_insts()
             .filter_map(|inst| inst.gep().as_deref())
@@ -782,6 +851,22 @@ pub fn emit_vulkan_spirv_all_buffers_raw(san_ll: &str) -> Result<Vec<u8>, String
     .into_bytes())
 }
 
+fn raw_buffers_require_indirect_addresses(parsed: &LlModule) -> bool {
+    // Keep directly bound word-buffer/atomic cursors in their existing raw
+    // representation. Only modules that load an indirect buffer pointer and
+    // already require address-based dereferences need BDA in this retry tier.
+    let loads_buffer_pointer = parsed.functions.iter().any(|function| {
+        function.carrier_insts().any(|inst| {
+            matches!(inst.result_ty, Some(LlType::Ptr(1 | 2)))
+                && inst
+                    .load()
+                    .as_deref()
+                    .is_some_and(|load| matches!(load.ptr.ty, LlType::Ptr(2)))
+        })
+    });
+    loads_buffer_pointer && requires_device_address_model(parsed)
+}
+
 pub(crate) fn emit_vulkan_spirv_all_buffers_raw_with_sidecar(
     san_ll: &str,
     kern: Option<&meta::KernMeta>,
@@ -792,15 +877,19 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_with_sidecar(
 ) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
     let san_ll = vec_scalar_merge::lower_vector_scalar_pointer_merge(san_ll);
     let mut parsed = LlModule::parse_with_stage_meta(&san_ll, kern, entry_name)?;
+    let requires_device_addresses = raw_buffers_require_indirect_addresses(&parsed);
     mark_all_device_buffers_raw(&mut parsed, false);
-    finalize_all_buffers_raw_emission(
-        Emitter::new(parsed).with_known_plan_rejections(
-            known_ordinary_plan_rejections,
-            known_ownership_plan_rejections,
-        ),
-        buffer_layouts,
-        &san_ll,
-    )
+    let mut emitter = Emitter::new(parsed).with_known_plan_rejections(
+        known_ordinary_plan_rejections,
+        known_ownership_plan_rejections,
+    );
+    // Raw-first retries must retain the primary construction's address model:
+    // a dereferenced buffer pointer is still an address, including constant
+    // buffers nested in WebGPU argument groups.
+    if requires_device_addresses {
+        emitter = emitter.with_bda_device_pointers();
+    }
+    finalize_all_buffers_raw_emission(emitter, buffer_layouts, &san_ll)
 }
 
 pub fn emit_vulkan_spirv_all_buffers_raw_with_workgroup(san_ll: &str) -> Result<Vec<u8>, String> {
@@ -827,15 +916,16 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_with_workgroup_sidecar(
 ) -> Result<crate::emit_sidecar::EmittedSpirv, String> {
     let san_ll = vec_scalar_merge::lower_vector_scalar_pointer_merge(san_ll);
     let mut parsed = LlModule::parse_with_stage_meta(&san_ll, kern, entry_name)?;
+    let requires_device_addresses = raw_buffers_require_indirect_addresses(&parsed);
     mark_all_device_buffers_raw(&mut parsed, true);
-    finalize_all_buffers_raw_emission(
-        Emitter::new(parsed).with_known_plan_rejections(
-            known_ordinary_plan_rejections,
-            known_ownership_plan_rejections,
-        ),
-        buffer_layouts,
-        &san_ll,
-    )
+    let mut emitter = Emitter::new(parsed).with_known_plan_rejections(
+        known_ordinary_plan_rejections,
+        known_ownership_plan_rejections,
+    );
+    if requires_device_addresses {
+        emitter = emitter.with_bda_device_pointers();
+    }
+    finalize_all_buffers_raw_emission(emitter, buffer_layouts, &san_ll)
 }
 
 pub fn emit_vulkan_spirv_all_buffers_raw_relooper_feed(san_ll: &str) -> Result<Vec<u8>, String> {

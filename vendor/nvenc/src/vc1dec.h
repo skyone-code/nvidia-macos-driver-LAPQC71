@@ -27,7 +27,7 @@ typedef struct {
     size_t pitch;
     RmMem setup, bs, offs, status, coloc, hist, scratch, sem;
     RmMem luma[VC1_SURFACES], chroma[VC1_SURFACES];
-    bool busy[VC1_SURFACES];
+    unsigned busy[VC1_SURFACES];    // output copies still holding the surface
     int fwd, bwd;                   // older / newer anchor surfaces (-1 none)
     Vc1Seq seq;
     NvU32 semval;

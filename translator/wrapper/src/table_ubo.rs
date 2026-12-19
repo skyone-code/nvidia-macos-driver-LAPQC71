@@ -2,7 +2,7 @@ use crate::buffer_addresses::TABLE_BINDING;
 use rspirv::{binary::Assemble, dr::{Instruction, Operand}, spirv::*};
 use std::collections::{HashMap, HashSet};
 
-pub const TABLE_ENTRIES: u32 = 64;
+pub const TABLE_ENTRIES: u32 = 192;
 
 fn id(o: &Operand) -> Option<u32> { if let Operand::IdRef(v) = o { Some(*v) } else { None } }
 

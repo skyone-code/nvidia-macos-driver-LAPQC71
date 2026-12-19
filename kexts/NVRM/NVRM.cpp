@@ -72,6 +72,13 @@ __private_extern__ int _kext_apple_cc = __APPLE_CC__;
 // round trip, an order below the firmware's own timeout); the read's real duration is logged when it trips.
 static const uint64_t kUtilHangNs = 500ull * 1000 * 1000;
 
+// Longest a telemetry firmware read may take before it counts as slow; same limit as utilization. A single slow read
+// (the 1.5 s observed at GPU init) is not a dead firmware, so telemetry pauses with a backoff instead of stopping for
+// the rest of the boot. Utilization keeps its own stop latch; the two samplers must not take each other down.
+static const uint64_t kTelemetryHangNs         = 500ull * 1000 * 1000;
+static const uint64_t kTelemetryBackoffInitNs  = 30ull * 1000 * 1000 * 1000;
+static const uint64_t kTelemetryBackoffMaxNs   = 300ull * 1000 * 1000 * 1000;
+
 extern "C" { NvBool nvkms_xnu_load(void); }
 class NVRM;
 #include "nvrm_devtab.h"
@@ -110,6 +117,7 @@ extern "C" int nvrm_dpaux_transfer(struct NVRMDpAuxRequest *r);   // nvrm_ddc.cp
 extern "C" void nv_xnu_log_init(void);
 extern "C" bool nv_xnu_maps_init(void);
 extern "C" void *nvkms_xnu_kapi_table(void);
+extern "C" unsigned int nvrm_kapi_link_bpc(const void *, unsigned int, unsigned int);
 extern "C" void nvkms_xnu_kapi_state(unsigned *hasDup, unsigned *hasFlip);
 extern "C" NvU64 nv_xnu_phys_for_kernel_va(const void *va);
 class NVRMDisplay : public IOService { OSDeclareDefaultStructors(NVRMDisplay) };
@@ -241,6 +249,9 @@ private:
     // The telemetry query rides on the same lock: it is another RM client and the
     // same rule applies (one caller at a time, torn down under the PM gate).
     void        *fTelemetryState = nullptr;
+    bool         fTelemetryStopping = false;
+    uint64_t     fTelemetryBackoffUntilNs = 0;
+    uint64_t     fTelemetryBackoffNs = kTelemetryBackoffInitNs;
     uint32_t     fPassDone = 0;
     IOWorkLoop  *fWorkLoop = NULL;
     IOFilterInterruptEventSource *fIntSrc = NULL;
@@ -2297,6 +2308,7 @@ void NVRM::stop(IOService *provider)
     if (fUtilizationLock) {
         IOLockLock(fUtilizationLock);
         fUtilizationStopping = true;
+        fTelemetryStopping = true;
         const bool haveState = fUtilizationState != nullptr;
         IOLockUnlock(fUtilizationLock);
         if (haveState) {
@@ -2804,12 +2816,41 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
         int counted = 0;
         if (!nv_xnu_pm_try_enter(&counted)) return kIOReturnNotReady;
         IOLockLock(fUtilizationLock);
-        const bool ready = !fUtilizationStopping && !isInactive() && fAdapter && fPassDone >= 2 &&
+        const bool ready = !fTelemetryStopping && !isInactive() && fAdapter && fPassDone >= 2 &&
                            OSAddAtomic(0, &fGpuPm) == kGpuPmRunning;
-        const bool ok = ready && nvrm_query_telemetry(fNv.gpu_id, &fTelemetryState, sample);
+        bool ok = false;
+        bool backingOff = false;
+        if (ready) {
+            uint64_t nowNs = 0;
+            absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
+            if (nowNs < fTelemetryBackoffUntilNs) {
+                backingOff = true;
+            } else {
+                const uint64_t telT0 = mach_absolute_time();
+                ok = nvrm_query_telemetry(fNv.gpu_id, &fTelemetryState, sample);
+                uint64_t telNs = 0;
+                absolutetime_to_nanoseconds(mach_absolute_time() - telT0, &telNs);
+                if (telNs > kTelemetryHangNs) {
+                    absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
+                    const uint64_t waitNs = fTelemetryBackoffNs;
+                    fTelemetryBackoffUntilNs = nowNs + waitNs;
+                    if (fTelemetryBackoffNs < kTelemetryBackoffMaxNs) {
+                        fTelemetryBackoffNs = (fTelemetryBackoffNs < kTelemetryBackoffMaxNs / 2) ?
+                            fTelemetryBackoffNs * 2 : kTelemetryBackoffMaxNs;
+                    }
+                    LOG("telemetry: a firmware read took %llu ms (limit %llu) - backing off %llu s",
+                        (unsigned long long)(telNs / 1000000ull),
+                        (unsigned long long)(kTelemetryHangNs / 1000000ull),
+                        (unsigned long long)(waitNs / 1000000000ull));
+                    // The call did return, so keep this sample; only the next attempt waits.
+                } else if (telNs <= kTelemetryHangNs / 2) {
+                    fTelemetryBackoffNs = kTelemetryBackoffInitNs;
+                }
+            }
+        }
         IOLockUnlock(fUtilizationLock);
         nv_xnu_pm_exit(counted);
-        return ok ? kIOReturnSuccess : (ready ? kIOReturnIOError : kIOReturnNotReady);
+        return ok ? kIOReturnSuccess : ((ready && !backingOff) ? kIOReturnIOError : kIOReturnNotReady);
     }
     if (fn && fn->isEqualTo("NVRMBootRaster")) {
         uint32_t *o4 = (uint32_t *)p1; if (!o4) return kIOReturnBadArgument;
@@ -2876,6 +2917,12 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
             return nvrm_surfshare_rm((struct NVRMSurfShareRm *)p1) ? kIOReturnIOError : kIOReturnSuccess;
         if (fn->isEqualTo(NVRM_SS_FN_PAGEOFF))
             return nvrm_surfshare_pageoff((struct NVRMSurfPageoff *)p1, &fNv) ? kIOReturnIOError : kIOReturnSuccess;
+    }
+    if (fn && fn->isEqualTo("nvReadLinkBpc")) {
+        if (!p1 || !p2 || !p3 || !p4) return kIOReturnBadArgument;
+        const unsigned int bpc = nvrm_kapi_link_bpc(p1, *(const unsigned int *)p2, *(const unsigned int *)p3);
+        *(unsigned int *)p4 = bpc;
+        return bpc ? kIOReturnSuccess : kIOReturnNotReady;
     }
     if (fn && fn->isEqualTo(NVRM_DISPLAY_PTRS_FN)) {
         NVRMDisplayPointers *ptrs = (NVRMDisplayPointers *)p1;

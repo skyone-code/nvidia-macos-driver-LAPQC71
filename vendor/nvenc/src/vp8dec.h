@@ -28,6 +28,7 @@ typedef struct {
     NvU32 semval;
     // the frame just decoded
     Vp8Header h;
+    uint8_t prob_before[0x5000];   // debug snapshot; per session (not a shared static)
     int cur_surf;
     unsigned mbs_ok, mbs_err, err_status, result;
     double engine_ms;

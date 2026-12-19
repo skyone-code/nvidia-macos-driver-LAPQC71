@@ -1,8 +1,8 @@
-// nvencvt_dec.c (M8, T8.06; M9-M11, M14): the H.264, HEVC, VP9, AV1, MPEG-1/2 and MPEG-4 Part 2 decoders in libnvencvt, as VideoToolbox decoder plugins.
+// nvencvt_dec.c (M8, T8.06; M9-M11, M14): the H.264, HEVC, VP9, AV1, MPEG-1/2, MPEG-4 Part 2 and VC-1 decoders in libnvencvt, as VideoToolbox decoder plugins.
 // Interface: Apple's SPI declarations published in WebKit (vendor/webkit-spi/VTVideoDecoderSPI.h, CMBaseObjectSPI.h); the
 // three class slots that header leaves "TBD" are given the shapes their names suggest and log every call. Decoding:
 // src/dec.c (H.264), src/hevcdec.c (HEVC), src/vp9dec.c (VP9), src/av1dec.c (AV1), src/mpeg2dec.c (MPEG-1/2) and
-// src/mpeg4dec.c (MPEG-4 Part 2) on NVDEC.
+// src/mpeg4dec.c (MPEG-4 Part 2) and src/vc1dec.c (VC-1 Simple/Main/Advanced) on NVDEC.
 // Registered by NVEncVT_Register next to the encoders (NVENCVT_NO_DEC=1 leaves it out), so every way the encoder gets
 // into a process (NullMoth's NVMTL_NVENCVT hook, nvenc-run) brings the decoder too.
 #include "nvencvt_diag.h"
@@ -15,9 +15,11 @@
 #include "hevcdec.h"
 #include "mpeg2dec.h"
 #include "mpeg4dec.h"
+#include "vc1dec.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
+#include <IOSurface/IOSurface.h>
 #include <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -66,9 +68,14 @@ typedef struct { CMBaseVTable base; const DecoderClass *decoderClass; } DecoderV
 #define DECODER_ID_MPEG2 "org.nvenc.videodecoder.mpeg2"
 #define DECODER_ID_MPEG1 "org.nvenc.videodecoder.mpeg1"
 #define DECODER_ID_MPEG4 "org.nvenc.videodecoder.mpeg4"
+#define DECODER_ID_VC1 "org.nvenc.videodecoder.vc1"
 static bool is_mpeg12(FourCharCode c) { return c == kCMVideoCodecType_MPEG2Video || c == kCMVideoCodecType_MPEG1Video; }
 enum { CODEC_VP8 = 0x76703038, CODEC_VP9 = 0x76703039, CODEC_AV1 = 0x61763031 };   // 'vp08', 'vp09', 'av01'
 enum { CODEC_HEV1 = 0x68657631, CODEC_AVC3 = 0x61766333 };  // 'hev1', 'avc3': sample entries macOS has no decoder for
+enum { CODEC_WVC1 = 0x77766331, CODEC_WVC1_UP = 0x57564331, CODEC_VC1 = 0x76632d31,   // 'wvc1', 'WVC1', 'vc-1' (Advanced)
+       CODEC_WMV3 = 0x574d5633, CODEC_WMV3_LO = 0x776d7633 };                           // 'WMV3', 'wmv3' (Simple / Main)
+static bool is_wmv3(FourCharCode c) { return c == CODEC_WMV3 || c == CODEC_WMV3_LO; }
+static bool is_vc1(FourCharCode c) { return is_wmv3(c) || c == CODEC_WVC1 || c == CODEC_WVC1_UP || c == CODEC_VC1; }
 static bool gDLog; static FILE *gDLogF;
 #define DLOG(...) do { if (gDLog) { FILE *lf_ = gDLogF ? gDLogF : stderr; fprintf(lf_, "nvdecvt: " __VA_ARGS__); fputc('\n', lf_); fflush(lf_); } } while (0)
 
@@ -84,6 +91,7 @@ typedef struct {
     HevcDec *hevc;                  // HEVC (with rm)
     Mpeg2Dec *m2;                   // MPEG-1/2 (with rm)
     Mpeg4Dec *m4;                   // MPEG-4 Part 2 (with rm)
+    Vc1Dec *vc1;                    // VC-1 Simple/Main (WMV3) and Advanced (WVC1) (with rm)
     int nalLen, w, h;
     OSType pf;                      // output pixel format (VP9: depends on the bit depth)
     CVPixelBufferPoolRef ownPool;   // our own pool, made with the client's destination attributes (see set_output)
@@ -92,8 +100,17 @@ typedef struct {
     double tIn, tEngine, tPool, tCopy, tEmit, tOut, tLast;   // ms: inside decodeFrame, engine wait, pool, untile, emit; between calls
     uint8_t *tmp; size_t tmpCap;    // a non-contiguous sample, flattened
     // asynchronous output (T8.09): pictures waiting for the output thread (copy, emit, release), in decode order
-    struct OutJob { VTVideoDecoderFrame frame; OSStatus res; VTDecodeInfoFlags fl; CVPixelBufferRef pb; int surf, rel; unsigned w, h, cx, cy, usCopy, usEmit; } q[4];
+    struct OutJob {
+        VTVideoDecoderFrame frame;
+        OSStatus res;
+        VTDecodeInfoFlags fl;
+        CVPixelBufferRef pb;
+        int surf, rel;
+        unsigned w, h, cx, cy, usCopy, usUntile, usEmit;
+        bool pooled;
+    } q[4];
     unsigned qh, qt; bool async, thrOn, stop; pthread_t thr; pthread_cond_t cv;
+    double producerBlockedMs;       // first full-queue wait while the current output can use parallel untile
 } DState;
 typedef struct OutJob OutJob;
 
@@ -195,6 +212,7 @@ static OSStatus b_invalidate(CMBaseObjectRef o)
         else if (s->codec == kCMVideoCodecType_HEVC) { hevcdec_close(s->hevc); free(s->hevc); s->hevc = NULL; rm_close(&s->rm); }
         else if (is_mpeg12(s->codec)) { mpeg2dec_close(s->m2); free(s->m2); s->m2 = NULL; rm_close(&s->rm); }
         else if (s->codec == kCMVideoCodecType_MPEG4Video) { mpeg4dec_close(s->m4); free(s->m4); s->m4 = NULL; rm_close(&s->rm); }
+        else if (is_vc1(s->codec)) { vc1dec_close(s->vc1); free(s->vc1); s->vc1 = NULL; rm_close(&s->rm); }
         else { h264dec_close(&s->dec); rm_close(&s->rm); }
         s->opened = false;
     }
@@ -219,6 +237,7 @@ static CFStringRef b_desc(CMBaseObjectRef o)
     return c == CODEC_VP8 ? CFSTR("nvenc VP8 decoder (NVDEC)") : c == CODEC_VP9 ? CFSTR("nvenc VP9 decoder (NVDEC)") : c == CODEC_AV1 ? CFSTR("nvenc AV1 decoder (NVDEC)") :
            c == kCMVideoCodecType_HEVC ? CFSTR("nvenc HEVC decoder (NVDEC)") : is_mpeg12(c) ? CFSTR("nvenc MPEG-1/2 decoder (NVDEC)") :
            c == kCMVideoCodecType_MPEG4Video ? CFSTR("nvenc MPEG-4 Part 2 decoder (NVDEC)") :
+           is_vc1(c) ? CFSTR("nvenc VC-1 decoder (NVDEC)") :
            CFSTR("nvenc H.264 decoder (NVDEC)");
 }
 // The most pixels per second this decoder is offered as able to decode. The Screen Sharing viewer builds a session for a
@@ -437,6 +456,92 @@ static OSStatus start_mpeg4(DState *s, VTVideoDecoderSession session, CMVideoFor
     return set_output(s, session, fmt, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, false);
 }
 
+// VC-1 elementary stream units: everything from a 00 00 01 start code to the next one. Advanced profile samples and the
+// dvc1 atom carry sequence headers (0x0f), entry points (0x0e), pictures (0x0d / 0x0c) and slices (0x0b) this way.
+static bool vc1_next_unit(const uint8_t *buf, size_t n, size_t *pos, const uint8_t **unit, size_t *len)
+{
+    size_t i = *pos;
+    while (i + 4 <= n && !(buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1)) i++;
+    if (i + 4 > n) return false;
+    size_t e = i + 4;
+    while (e + 3 <= n && !(buf[e] == 0 && buf[e + 1] == 0 && buf[e + 2] == 1)) e++;
+    if (e + 3 > n) e = n;
+    *unit = buf + i; *len = e - i; *pos = e;
+    return true;
+}
+static int vc1_feed_es(Vc1Dec *d, const uint8_t *p, size_t n)
+{
+    int r = 0; size_t pos = 0; const uint8_t *unit; size_t len;
+    while (vc1_next_unit(p, n, &pos, &unit, &len)) {
+        const int q = vc1dec_advanced_unit(d, unit, len);
+        if (q < 0) return q;
+        if (q > 0) r = q;
+    }
+    return r;
+}
+static void vc1_close_session(DState *s)
+{
+    if (s->vc1) { vc1dec_close(s->vc1); free(s->vc1); s->vc1 = NULL; }
+    rm_close(&s->rm); s->opened = false;
+}
+
+// VC-1: Advanced profile (wvc1 / WVC1 / vc-1) has a sequence header and entry point in the dvc1 atom and start-coded
+// pictures and slices in the samples; Simple / Main (WMV3 / wmv3) has the 4-byte STRUCT_C in the glbl atom and one raw
+// frame per sample (no start codes).
+static OSStatus start_vc1(DState *s, VTVideoDecoderSession session, CMVideoFormatDescriptionRef fmt)
+{
+    const CMVideoDimensions dm = CMVideoFormatDescriptionGetDimensions(fmt);
+    if (dm.width <= 0 || dm.height <= 0 || dm.width > 4096 || dm.height > 4096)
+        return kVTVideoDecoderUnsupportedDataFormatErr;
+    const bool simple_main = is_wmv3(s->codec);
+    CFDictionaryRef atoms = CMFormatDescriptionGetExtension(fmt, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+    CFDataRef atom = NULL;
+    if (atoms && CFGetTypeID(atoms) == CFDictionaryGetTypeID()) {
+        if (simple_main) atom = CFDictionaryGetValue(atoms, CFSTR("glbl"));
+        else {
+            static const CFStringRef keys[] = { CFSTR("dvc1"), CFSTR("wvc1"), CFSTR("WVC1"), CFSTR("vc-1") };
+            for (size_t i = 0; i < sizeof keys / sizeof keys[0] && !atom; i++) {
+                CFTypeRef x = CFDictionaryGetValue(atoms, keys[i]);
+                if (x && CFGetTypeID(x) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)x) > 0) atom = (CFDataRef)x;
+            }
+        }
+    }
+    if (!atom || CFGetTypeID(atom) != CFDataGetTypeID()) {
+        DLOG("startSession: VC-1 %dx%d, no %s atom", dm.width, dm.height, simple_main ? "glbl" : "dvc1");
+        return kVTVideoDecoderUnsupportedDataFormatErr;
+    }
+    const uint8_t *data = CFDataGetBytePtr(atom);
+    const size_t dataN = (size_t)CFDataGetLength(atom);
+    if (simple_main && dataN < 4) { DLOG("startSession: WMV3 glbl is only %zu bytes", dataN); return kVTVideoDecoderBadDataErr; }
+    unsigned maxW = (unsigned)dm.width, maxH = (unsigned)dm.height;
+    if (!simple_main) {
+        // the sequence header gives the coded size the engine needs; the container size may be cropped (1920x1080 vs 1088)
+        Vc1Dec probe; memset(&probe, 0, sizeof probe);
+        if (vc1_feed_es(&probe, data, dataN) < 0 || !probe.seq.valid || probe.seq.width <= 0 || probe.seq.height <= 0) {
+            DLOG("startSession: VC-1 dvc1 has no usable sequence header");
+            return kVTVideoDecoderBadDataErr;
+        }
+        if ((unsigned)probe.seq.width > maxW) maxW = (unsigned)probe.seq.width;
+        if ((unsigned)probe.seq.height > maxH) maxH = (unsigned)probe.seq.height;
+    }
+    s->w = dm.width; s->h = dm.height;
+    if (!(s->vc1 = calloc(1, sizeof *s->vc1)) || rm_open(&s->rm) || rm_va_init(&s->rm) || vc1dec_open(s->vc1, &s->rm, maxW, maxH)) {
+        DLOG("startSession: NVDEC session failed"); if (s->vc1) { free(s->vc1); s->vc1 = NULL; } rm_close(&s->rm); return kVTVideoDecoderMalfunctionErr;
+    }
+    s->opened = true;
+    if (simple_main) {
+        if (vc1dec_simple_main_header(s->vc1, data, dm.width, dm.height)) {
+            DLOG("startSession: unsupported WMV3 STRUCT_C"); vc1_close_session(s); return kVTVideoDecoderUnsupportedDataFormatErr;
+        }
+    } else {
+        if (vc1_feed_es(s->vc1, data, dataN) < 0 || !s->vc1->seq.valid) {
+            DLOG("startSession: VC-1 dvc1 headers failed"); vc1_close_session(s); return kVTVideoDecoderBadDataErr;
+        }
+    }
+    DLOG("startSession: VC-1 %s %dx%d (coded %dx%d)", simple_main ? "Simple/Main" : "Advanced", s->w, s->h, maxW, maxH);
+    return set_output(s, session, fmt, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, false);
+}
+
 static OSStatus d_startSession(VTVideoDecoderRef o, VTVideoDecoderSession session, CMVideoFormatDescriptionRef fmt)
 {
     DState *s = dstate(o);
@@ -448,6 +553,7 @@ static OSStatus d_startSession(VTVideoDecoderRef o, VTVideoDecoderSession sessio
     if (s->codec == kCMVideoCodecType_HEVC) { OSStatus r = start_hevc(s, session, fmt); pthread_mutex_unlock(&s->lock); return r; }
     if (is_mpeg12(s->codec)) { OSStatus r = start_mpeg2(s, session, fmt); pthread_mutex_unlock(&s->lock); return r; }
     if (s->codec == kCMVideoCodecType_MPEG4Video) { OSStatus r = start_mpeg4(s, session, fmt); pthread_mutex_unlock(&s->lock); return r; }
+    if (is_vc1(s->codec)) { OSStatus r = start_vc1(s, session, fmt); pthread_mutex_unlock(&s->lock); return r; }
     size_t count = 0; int nalLen = 4;
     OSStatus st = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, NULL, NULL, &count, &nalLen);
     if (st || !count) { DLOG("startSession: no H.264 parameter sets (%d)", (int)st); pthread_mutex_unlock(&s->lock); return kVTVideoDecoderBadDataErr; }
@@ -569,12 +675,104 @@ static OSStatus set_output(DState *s, VTVideoDecoderSession session, CMVideoForm
     return noErr;
 }
 
+// A pooled P010 surface can be handed back after its client released it. Mark it with the surface id and seed used
+// for this frame, then reject any later pool checkout that still carries an older marker. A consumer that acquired a
+// new lease after the stale check wins one unpooled allocation instead of blocking the decoder.
+#define NVENCVT_P010_POOL_MARKER_KEY "org.nvmtl.p010.pool-frame.v1"
+
+static uint64_t nvencvt_p010_pool_marker(uint32_t surface_id, uint32_t seed)
+{
+    return ((uint64_t)surface_id << 32) | seed;
+}
+
+static bool hevc_p010_output(const DState *s)
+{
+    return s->codec == kCMVideoCodecType_HEVC &&
+           (s->pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+            s->pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
+}
+
+static bool clear_p010_pool_marker(CVPixelBufferRef pb)
+{
+    IOSurfaceRef surface = pb ? CVPixelBufferGetIOSurface(pb) : NULL;
+    if (!surface || IOSurfaceGetPlaneCount(surface) != 2) return false;
+    const OSType format = IOSurfaceGetPixelFormat(surface);
+    if (format != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange &&
+        format != kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
+        return false;
+    CFTypeRef previous = IOSurfaceCopyValue(surface, CFSTR(NVENCVT_P010_POOL_MARKER_KEY));
+    const bool was_marked = previous != NULL;
+    if (previous) {
+        CFRelease(previous);
+        IOSurfaceRemoveValue(surface, CFSTR(NVENCVT_P010_POOL_MARKER_KEY));
+    }
+    return was_marked;
+}
+
+static bool p010_row_span_valid(size_t row_bytes, size_t active_row_bytes, size_t rows)
+{
+    return active_row_bytes && rows && row_bytes >= active_row_bytes &&
+           row_bytes <= SIZE_MAX / rows &&
+           (rows - 1) <= (SIZE_MAX - active_row_bytes) / row_bytes;
+}
+
+// Validate the HEVC Main10 destination before the untile writes into it. A compatible-looking CVPixelBuffer can still
+// expose an unexpected surface or plane layout; fail the frame instead of writing beyond the requested image.
+static bool hevc_p010_output_layout(CVPixelBufferRef pb, const DState *s, const OutJob *j,
+                                    IOSurfaceRef *surface_out)
+{
+    if (surface_out) *surface_out = NULL;
+    if (!pb || !s || !j || !surface_out ||
+        CVPixelBufferGetPixelFormatType(pb) != s->pf ||
+        CVPixelBufferGetWidth(pb) != (size_t)j->w ||
+        CVPixelBufferGetHeight(pb) != (size_t)j->h ||
+        CVPixelBufferGetPlaneCount(pb) != 2 || !j->w || !j->h)
+        return false;
+
+    const size_t w = j->w, h = j->h;
+    if (w > SIZE_MAX / 2) return false;
+    const size_t cw = w / 2 + w % 2, ch = h / 2 + h % 2;
+    if (cw > SIZE_MAX / 4) return false;
+    const size_t plane_w[2] = { w, cw }, plane_h[2] = { h, ch };
+    const size_t active_row[2] = { w * 2, cw * 4 };
+    size_t cv_row[2];
+    for (size_t i = 0; i < 2; i++) {
+        cv_row[i] = CVPixelBufferGetBytesPerRowOfPlane(pb, i);
+        if (CVPixelBufferGetWidthOfPlane(pb, i) < plane_w[i] ||
+            CVPixelBufferGetHeightOfPlane(pb, i) < plane_h[i] ||
+            !p010_row_span_valid(cv_row[i], active_row[i], plane_h[i]))
+            return false;
+    }
+
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(pb);
+    if (surface) {
+        if (IOSurfaceGetPixelFormat(surface) != s->pf ||
+            IOSurfaceGetPlaneCount(surface) != 2 ||
+            IOSurfaceGetWidth(surface) != w ||
+            IOSurfaceGetHeight(surface) != h)
+            return false;
+        for (size_t i = 0; i < 2; i++) {
+            const size_t surface_row = IOSurfaceGetBytesPerRowOfPlane(surface, (uint32_t)i);
+            if (IOSurfaceGetWidthOfPlane(surface, (uint32_t)i) < plane_w[i] ||
+                IOSurfaceGetHeightOfPlane(surface, (uint32_t)i) < plane_h[i] ||
+                surface_row != cv_row[i] ||
+                !p010_row_span_valid(surface_row, active_row[i], plane_h[i]))
+                return false;
+        }
+    }
+    *surface_out = surface;
+    return true;
+}
+
 // A buffer for the picture: from our own pool (made with the client's destination attributes, so that VideoToolbox
 // hands the picture over instead of transferring it) or the session's pool, or for a frame of another size (VP9 / AV1
 // resizing) one made with the pool's attributes but its own size (the pool's Width / Height keys would win over
 // CVPixelBufferCreate's arguments)
-static OSStatus output_buffer(DState *s, unsigned w, unsigned h, CVPixelBufferRef *pb)
+static OSStatus output_buffer(DState *s, unsigned w, unsigned h, CVPixelBufferRef *pb, bool *pooled)
 {
+    if (!pb || !pooled) return kCVReturnInvalidArgument;
+    *pb = NULL;
+    *pooled = false;
     if (!getenv("NVDEC_KEEPSIZE") && ((int)w != s->w || (int)h != s->h)) {
         // a new frame size: give VideoToolbox pixel buffer attributes of that size (else it converts each picture to the
         // old size for clients like ffmpeg that keep their session across the change: AV1 after a new sequence header)
@@ -583,7 +781,19 @@ static OSStatus output_buffer(DState *s, unsigned w, unsigned h, CVPixelBufferRe
         set_output(s, s->session, s->fmt, s->pf, s->pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || s->pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
     }
     CVPixelBufferPoolRef pool = s->ownPool ? s->ownPool : VTDecoderSessionGetPixelBufferPool(s->session);
-    if (pool && (int)w == s->w && (int)h == s->h) return CVPixelBufferPoolCreatePixelBuffer(NULL, pool, pb);
+    if (pool && (int)w == s->w && (int)h == s->h) {
+        for (unsigned attempt = 0; attempt < 4; attempt++) {
+            const OSStatus status = CVPixelBufferPoolCreatePixelBuffer(NULL, pool, pb);
+            if (status != kCVReturnSuccess || !*pb) return status;
+            if (clear_p010_pool_marker(*pb)) {
+                CVPixelBufferRelease(*pb);
+                *pb = NULL;
+                continue;
+            }
+            *pooled = true;
+            return status;
+        }
+    }
     CFDictionaryRef pa = pool ? CVPixelBufferPoolGetPixelBufferAttributes(pool) : NULL;
     CFMutableDictionaryRef a = pa ? CFDictionaryCreateMutableCopy(NULL, 0, pa)
                                   : CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -598,23 +808,60 @@ static OSStatus output_buffer(DState *s, unsigned w, unsigned h, CVPixelBufferRe
 // asynchronous decompression (kVTDecodeFrame_EnableAsynchronousDecompression: AVFoundation) get that from an output
 // thread while the engine decodes the next picture; synchronous ones (ffmpeg) inside decodeFrame. Every frame of an
 // asynchronous run goes through the queue (errors and dropped frames too), so they come out in decode order.
-static void out_copy(DState *s, OutJob *j)
+static void out_copy(DState *s, OutJob *j, bool parallel)
 {
     if (!j->pb || j->surf < 0 || j->res) return;
     const double tc = nowms();
     CVPixelBufferRef pb = j->pb;
-    CVPixelBufferLockBaseAddress(pb, 0);
+    const bool p010 = hevc_p010_output(s);
+    IOSurfaceRef p010_surface = NULL;
+    if (p010 && !hevc_p010_output_layout(pb, s, j, &p010_surface)) {
+        j->res = kVTVideoDecoderMalfunctionErr;
+        return;
+    }
+    if (CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess) {
+        j->res = kVTVideoDecoderMalfunctionErr;
+        return;
+    }
     uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
     const size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    if (!y || !uv) {
+        CVPixelBufferUnlockBaseAddress(pb, 0);
+        j->res = kVTVideoDecoderMalfunctionErr;
+        return;
+    }
+    if (p010 && (!p010_row_span_valid(ys, (size_t)j->w * 2, j->h) ||
+                 !p010_row_span_valid(uvs,
+                                      ((size_t)j->w / 2 + (size_t)j->w % 2) * 4,
+                                      (size_t)j->h / 2 + (size_t)j->h % 2))) {
+        CVPixelBufferUnlockBaseAddress(pb, 0);
+        j->res = kVTVideoDecoderMalfunctionErr;
+        return;
+    }
     if (s->codec == CODEC_VP8) vp8dec_read_nv12(s->vp8, j->surf, y, ys, uv, uvs, j->w, j->h);
     else if (s->codec == CODEC_VP9) vp9dec_read_nv12(s->vp9, j->surf, y, ys, uv, uvs, j->w, j->h);
     else if (s->codec == CODEC_AV1) av1dec_read_nv12(s->av1, j->surf, y, ys, uv, uvs, j->w, j->h);
-    else if (s->codec == kCMVideoCodecType_HEVC) hevcdec_read_nv12(s->hevc, j->surf, y, ys, uv, uvs, j->w, j->h, j->cx, j->cy);
+    else if (s->codec == kCMVideoCodecType_HEVC)
+        j->usUntile = hevcdec_read_nv12(s->hevc, j->surf, y, ys, uv, uvs, j->w, j->h, j->cx, j->cy, parallel);
     else if (is_mpeg12(s->codec)) mpeg2dec_read_nv12(s->m2, j->surf, y, ys, uv, uvs, j->w, j->h);
     else if (s->codec == kCMVideoCodecType_MPEG4Video) mpeg4dec_read_nv12(s->m4, j->surf, y, ys, uv, uvs, j->w, j->h);
+    else if (is_vc1(s->codec)) vc1dec_read_nv12(s->vc1, j->surf, y, ys, uv, uvs, j->w, j->h);
     else h264dec_read_nv12(&s->dec, j->surf, y, ys, uv, uvs, j->w, j->h);
-    CVPixelBufferUnlockBaseAddress(pb, 0);
+    if (CVPixelBufferUnlockBaseAddress(pb, 0) != kCVReturnSuccess) {
+        j->res = kVTVideoDecoderMalfunctionErr;
+        return;
+    }
     if (s->colour && !getenv("NVDEC_NOCOLOUR")) CVBufferSetAttachments(pb, s->colour, kCVAttachmentMode_ShouldPropagate);
+    if (j->pooled && p010 && p010_surface) {
+        const uint32_t sid = (uint32_t)IOSurfaceGetID(p010_surface);
+        const uint32_t seed = IOSurfaceGetSeed(p010_surface);
+        const int64_t marker = (int64_t)nvencvt_p010_pool_marker(sid, seed);
+        CFNumberRef value = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &marker);
+        if (value) {
+            IOSurfaceSetValue(p010_surface, CFSTR(NVENCVT_P010_POOL_MARKER_KEY), value);
+            CFRelease(value);
+        }
+    }
     j->usCopy = (unsigned)((nowms() - tc) * 1000);
 }
 
@@ -627,6 +874,7 @@ static void out_release(DState *s, const OutJob *j)   // lock held
     else if (s->codec == kCMVideoCodecType_HEVC) hevcdec_release(s->hevc, j->rel);
     else if (is_mpeg12(s->codec)) mpeg2dec_release(s->m2, j->rel);
     else if (s->codec == kCMVideoCodecType_MPEG4Video) mpeg4dec_release(s->m4, j->rel);
+    else if (is_vc1(s->codec)) vc1dec_release(s->vc1, j->rel);
     else h264dec_release(&s->dec, j->rel);
 }
 
@@ -638,18 +886,32 @@ static void out_emit(DState *s, OutJob *j)
     j->pb = NULL; j->usEmit = (unsigned)((nowms() - te) * 1000);
 }
 
+enum { MAIN10_UNTILE_BUDGET_US = 4000, MAIN10_PARALLEL_RETRY_FRAMES = 8 };
+
 static void *out_thread(void *arg)
 {
     DState *s = arg;
     pthread_mutex_lock(&s->lock);
+    unsigned parallelFrames = 0;
     for (;;) {
         while (s->qh == s->qt && !s->stop) pthread_cond_wait(&s->cv, &s->lock);
         if (s->qh == s->qt) break;
         OutJob j = s->q[s->qh % 4];
+        const bool parallel = parallelFrames != 0;
         pthread_mutex_unlock(&s->lock);
         const bool copied = j.pb && j.surf >= 0 && !j.res;
-        out_copy(s, &j); out_emit(s, &j);
+        out_copy(s, &j, parallel);
+        const bool slowSerial = !parallel && j.usUntile > MAIN10_UNTILE_BUDGET_US;
+        const double copiedAt = slowSerial ? nowms() : 0;
+        out_emit(s, &j);
         pthread_mutex_lock(&s->lock);
+        // The queue contains this frame until release, so a second entry is ordinary prefetch.
+        // Retry with two workers only when a slow serial untile held back the producer too.
+        const bool retry = slowSerial && s->producerBlockedMs &&
+                           (copiedAt - s->producerBlockedMs) * 1000 >= MAIN10_UNTILE_BUDGET_US;
+        s->producerBlockedMs = 0;
+        if (parallel) parallelFrames--;
+        else if (retry) parallelFrames = MAIN10_PARALLEL_RETRY_FRAMES;
         out_release(s, &j);
         if (copied) s->tCopy += j.usCopy / 1000.0;
         s->tEmit += j.usEmit / 1000.0;
@@ -668,7 +930,12 @@ static void out_deliver(DState *s, OutJob *j)
     if (s->async) {
         if (!s->thrOn) { s->stop = false; s->thrOn = pthread_create(&s->thr, NULL, out_thread, s) == 0; }
         if (s->thrOn) {
-            while (s->qt - s->qh >= 2) pthread_cond_wait(&s->cv, &s->lock);   // at most two pictures waiting
+            while (s->qt - s->qh >= 2) {   // at most two pictures waiting
+                if (!s->producerBlockedMs && s->codec == kCMVideoCodecType_HEVC && s->hevc->bit_depth == 10 &&
+                    s->hevc->chroma_format == 1 && j->w == 3840 && j->h == 2160 && !j->cx && !j->cy)
+                    s->producerBlockedMs = nowms();
+                pthread_cond_wait(&s->cv, &s->lock);
+            }
             s->q[s->qt % 4] = *j; s->qt++;
             pthread_cond_broadcast(&s->cv);
             return;
@@ -676,7 +943,7 @@ static void out_deliver(DState *s, OutJob *j)
     }
     out_drain(s);
     const bool copied = j->pb && j->surf >= 0 && !j->res;
-    out_copy(s, j); out_release(s, j); out_emit(s, j);
+    out_copy(s, j, true); out_release(s, j); out_emit(s, j);
     if (copied) s->tCopy += j->usCopy / 1000.0;
     s->tEmit += j->usEmit / 1000.0;
 }
@@ -685,7 +952,7 @@ static void out_deliver(DState *s, OutJob *j)
 static bool out_async_ok(DState *s)
 {
     if (s->codec == kCMVideoCodecType_HEVC) return s->hevc && s->hevc->max_dec_pic <= HEVC_SURFACES - 2;
-    if (s->codec == CODEC_VP8 || s->codec == CODEC_VP9 || s->codec == CODEC_AV1 || is_mpeg12(s->codec) || s->codec == kCMVideoCodecType_MPEG4Video) return true;
+    if (s->codec == CODEC_VP8 || s->codec == CODEC_VP9 || s->codec == CODEC_AV1 || is_mpeg12(s->codec) || s->codec == kCMVideoCodecType_MPEG4Video || is_vc1(s->codec)) return true;
     int refs = 0;
     for (int i = 0; i < 32; i++) if (s->dec.params.sps[i].max_num_ref_frames > refs) refs = s->dec.params.sps[i].max_num_ref_frames;
     return refs <= DEC_SURFACES - 3;
@@ -710,7 +977,7 @@ static OSStatus decode_vp9(DState *s, VTVideoDecoderFrame frame, const uint8_t *
     if (!res && shown >= 0) {
         j.w = s->vp9->w[shown]; j.h = s->vp9->h[shown]; j.rel = shown;
         const double tp = nowms();
-        if (output_buffer(s, j.w, j.h, &j.pb) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = shown;
+        if (output_buffer(s, j.w, j.h, &j.pb, &j.pooled) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = shown;
         s->tPool += nowms() - tp;
         s->frames++;
     }
@@ -743,7 +1010,7 @@ static OSStatus decode_av1(DState *s, VTVideoDecoderFrame frame, const uint8_t *
     if (!res && shown >= 0) {
         j.w = s->av1->w[shown]; j.h = s->av1->h[shown]; j.rel = shown;
         const double tp = nowms();
-        if (output_buffer(s, j.w, j.h, &j.pb) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = shown;
+        if (output_buffer(s, j.w, j.h, &j.pb, &j.pooled) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = shown;
         s->tPool += nowms() - tp;
         s->frames++;
     }
@@ -770,7 +1037,7 @@ static OSStatus decode_hevc(DState *s, VTVideoDecoderFrame frame, const uint8_t 
         if (out) {
             j.w = (unsigned)d->cur_w; j.h = (unsigned)d->cur_h; j.cx = (unsigned)d->cur_crop[0]; j.cy = (unsigned)d->cur_crop[2];
             const double tp = nowms();
-            if (output_buffer(s, j.w, j.h, &j.pb) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = d->cur_surf;
+            if (output_buffer(s, j.w, j.h, &j.pb, &j.pooled) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = d->cur_surf;
             s->tPool += nowms() - tp;
         }
         s->frames++;
@@ -800,7 +1067,7 @@ static OSStatus decode_mpeg2(DState *s, VTVideoDecoderFrame frame, const uint8_t
     if (out) {
         s->tEngine += d->engine_ms; const double tp = nowms();
         j.w = (unsigned)d->cur_w; j.h = (unsigned)d->cur_h; j.rel = d->cur_surf;
-        if (output_buffer(s, j.w, j.h, &j.pb) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = d->cur_surf;
+        if (output_buffer(s, j.w, j.h, &j.pb, &j.pooled) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = d->cur_surf;
         s->tPool += nowms() - tp;
         s->frames++;
     }
@@ -824,12 +1091,39 @@ static OSStatus decode_mpeg4(DState *s, VTVideoDecoderFrame frame, const uint8_t
     if (out) {
         s->tEngine += d->engine_ms; const double tp = nowms();
         j.w = (unsigned)d->cur_w; j.h = (unsigned)d->cur_h;
-        if (output_buffer(s, j.w, j.h, &j.pb) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = d->cur_surf;
+        if (output_buffer(s, j.w, j.h, &j.pb, &j.pooled) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = d->cur_surf;
         s->tPool += nowms() - tp;
         s->frames++;
     }
     if (gDLog && (s->frames <= 3 || res || pics > 1)) DLOG("decodeFrame %p: %zu bytes -> %d, %d VOP(s) (%c%s), status 0x%x, %.2f ms", frame, len, (int)res, pics,
                                               "IPBSN"[d->cur_type % 5], out ? "" : ", not shown", d->err_status, d->engine_ms);
+    j.res = res; j.fl = (!res && !out) ? kVTDecodeInfo_FrameDropped : 0;
+    out_deliver(s, &j);
+    return res;
+}
+
+// VC-1: Simple/Main (WMV3) has one raw frame per sample; Advanced (wvc1 / vc-1) has start-coded sequence headers,
+// entry points, pictures and slices, and the picture stays pending until the next unit or the flush after this sample.
+static OSStatus decode_vc1(DState *s, VTVideoDecoderFrame frame, const uint8_t *p, size_t len)
+{
+    Vc1Dec *d = s->vc1; int r = 0; OSStatus res = noErr;
+    if (!d->seq.advanced) r = vc1dec_simple_main_frame(d, p, len);
+    else {
+        r = vc1_feed_es(d, p, len);
+        if (r >= 0) { const int q = vc1dec_flush(d); if (q) r = q; }
+    }
+    if (r < 0) res = kVTVideoDecoderBadDataErr;
+    OutJob j = { .frame = frame, .surf = -1, .rel = -1 };
+    const bool out = !res && r == 1 && d->cur_shown;
+    if (!res && r == 1) j.rel = d->cur_surf;
+    if (out) {
+        s->tEngine += d->engine_ms; const double tp = nowms();
+        j.w = (unsigned)s->w; j.h = (unsigned)s->h;
+        if (output_buffer(s, j.w, j.h, &j.pb, &j.pooled) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = d->cur_surf;
+        s->tPool += nowms() - tp; s->frames++;
+    }
+    if (gDLog && (s->frames <= 3 || res)) DLOG("decodeFrame %p: %zu bytes -> %d, %s picture %d (%c%s), status 0x%x, %.2f ms", frame, len, (int)res,
+                                              d->seq.advanced ? "Advanced" : "Simple/Main", r, "IPBIS"[d->cur_type & 7], out ? "" : ", not shown", d->err_status, d->engine_ms);
     j.res = res; j.fl = (!res && !out) ? kVTDecodeInfo_FrameDropped : 0;
     out_deliver(s, &j);
     return res;
@@ -847,7 +1141,7 @@ static OSStatus decode_vp8(DState *s, VTVideoDecoderFrame frame, const uint8_t *
     if (shown) {
         s->tEngine += d->engine_ms; const double tp = nowms();
         j.w = (unsigned)d->width; j.h = (unsigned)d->height;
-        if (output_buffer(s, j.w, j.h, &j.pb) || !j.pb) res = kVTVideoDecoderMalfunctionErr;
+        if (output_buffer(s, j.w, j.h, &j.pb, &j.pooled) || !j.pb) res = kVTVideoDecoderMalfunctionErr;
         else j.surf = d->cur_surf;
         s->tPool += nowms() - tp; s->frames++;
     }
@@ -876,11 +1170,12 @@ static OSStatus d_decodeFrame(VTVideoDecoderRef o, VTVideoDecoderFrame frame, CM
         if (s->tmpCap < len) { free(s->tmp); s->tmp = malloc(len); s->tmpCap = s->tmp ? len : 0; }
         if (!s->tmp || CMBlockBufferCopyDataBytes(bb, 0, len, s->tmp)) res = kVTVideoDecoderBadDataErr; else p = (char *)s->tmp;
     }
-    if (s->codec == CODEC_VP8 || s->codec == CODEC_VP9 || s->codec == CODEC_AV1 || s->codec == kCMVideoCodecType_HEVC || is_mpeg12(s->codec) || s->codec == kCMVideoCodecType_MPEG4Video) {
+    if (s->codec == CODEC_VP8 || s->codec == CODEC_VP9 || s->codec == CODEC_AV1 || s->codec == kCMVideoCodecType_HEVC || is_mpeg12(s->codec) || s->codec == kCMVideoCodecType_MPEG4Video || is_vc1(s->codec)) {
         res = res ? res : s->codec == CODEC_VP8 ? decode_vp8(s, frame, (const uint8_t *)p, len) :
                           s->codec == CODEC_AV1 ? decode_av1(s, frame, (const uint8_t *)p, len) :
                           is_mpeg12(s->codec) ? decode_mpeg2(s, frame, (const uint8_t *)p, len) :
                           s->codec == kCMVideoCodecType_MPEG4Video ? decode_mpeg4(s, frame, (const uint8_t *)p, len) :
+                          is_vc1(s->codec) ? decode_vc1(s, frame, (const uint8_t *)p, len) :
                           s->codec == kCMVideoCodecType_HEVC ? decode_hevc(s, frame, (const uint8_t *)p, len) : decode_vp9(s, frame, (const uint8_t *)p, len);
         if (res) s->errors++;
         s->tLast = nowms(); s->tIn += s->tLast - tA;
@@ -992,7 +1287,7 @@ __attribute__((visibility("default"))) OSStatus NVDecVT_CreateInstance(FourCharC
     const FourCharCode entry = codec;   // 'hev1' / 'avc3' (parameter sets may also come in band) decode as HEVC / H.264
     if (codec == CODEC_HEV1) codec = kCMVideoCodecType_HEVC; else if (codec == CODEC_AVC3) codec = kCMVideoCodecType_H264;
     if (!NV_HEVC_HDR && codec == kCMVideoCodecType_HEVC) return kVTCouldNotFindVideoDecoderErr;   // a system before macOS 10.13 has no HEVC
-    if (codec != kCMVideoCodecType_H264 && codec != kCMVideoCodecType_HEVC && codec != CODEC_VP8 && codec != CODEC_VP9 && codec != CODEC_AV1 && !is_mpeg12(codec) && codec != kCMVideoCodecType_MPEG4Video) return kVTCouldNotFindVideoDecoderErr;
+    if (codec != kCMVideoCodecType_H264 && codec != kCMVideoCodecType_HEVC && codec != CODEC_VP8 && codec != CODEC_VP9 && codec != CODEC_AV1 && !is_mpeg12(codec) && codec != kCMVideoCodecType_MPEG4Video && !is_vc1(codec)) return kVTCouldNotFindVideoDecoderErr;
     CMBaseObjectRef obj = NULL;
     OSStatus st = CMDerivedObjectCreate(al, &gDVT.base, VTVideoDecoderGetClassID(), &obj);
     if (st) return st;
@@ -1003,7 +1298,7 @@ __attribute__((visibility("default"))) OSStatus NVDecVT_CreateInstance(FourCharC
     *out = obj;
     DLOG("instance %p (%s)", obj, entry == CODEC_HEV1 ? "hev1" : entry == CODEC_AVC3 ? "avc3" : codec == CODEC_VP8 ? "vp08" : codec == CODEC_VP9 ? "vp09" : codec == CODEC_AV1 ? "av01" : codec == kCMVideoCodecType_HEVC ? "hvc1" :
          codec == kCMVideoCodecType_MPEG2Video ? "mp2v" : codec == kCMVideoCodecType_MPEG1Video ? "mp1v" :
-         codec == kCMVideoCodecType_MPEG4Video ? "mp4v" : "avc1");
+         codec == kCMVideoCodecType_MPEG4Video ? "mp4v" : is_wmv3(codec) ? "WMV3" : is_vc1(codec) ? "wvc1" : "avc1");
     return noErr;
 }
 
@@ -1020,8 +1315,8 @@ static NvU32 nvdec_class(void)
     return (NvU32)gNvdecClass;
 }
 
-// Called by NVEncVT_Register once the GPU checked out (Ada, GA10x or TU117). Rated above NullMoth's own H.264 / HEVC decoders (1000). HEVC,
-// VP9 and AV1 too (NVENCVT_NO_HEVCDEC / _VP9DEC / _AV1DEC=1 leave one out).
+// Called by NVEncVT_Register once the GPU checked out (Ada, GA10x, Turing/TU117). Rated above NullMoth's own H.264 / HEVC decoders (1000). HEVC,
+// VP9, VP8 (Turing/TU117), AV1 and VC-1 too (NVENCVT_NO_HEVCDEC / _VP9DEC / _VP8DEC / _AV1DEC / _VC1DEC=1 leave one out).
 // On GA10x (RTX 30) the VP9 and AV1 decoders register: their method IDs are the same as Ada's (clc7b0.h and clc9b0.h
 // agree on every one of them) and GA10x's NVDEC has both. The H.264 / HEVC / MPEG decoders were written for Ada's NVDEC
 // (0xc9b0) and Turing's (0xc4b0) and were not tried on 0xc7b0, and a decoder that registers and then fails is worse than
@@ -1032,7 +1327,7 @@ OSStatus NVDecVT_Register(int rating)
     gDLog = getenv("NVENCVT_LOG") != NULL;
     if (!gDLog && nvencvt_flag("/tmp/nvencvt.log") == 0) { char p[64]; snprintf(p, sizeof p, "/tmp/nvencvt-%d.log", (int)getpid()); if ((gDLogF = nvencvt_out(p, "a"))) gDLog = true; }
     if (getenv("NVENCVT_NO_DEC")) return kVTCouldNotFindVideoDecoderErr;
-    extern int gNvencvtGpu;   // vt/nvencvt.c: 1 Ada, 2 TU117 (GTX 1650: NVDEC 0xc4b0 has no AV1), 3 GA10x (RTX 30)
+    extern int gNvencvtGpu;   // vt/nvencvt.c: 1 Ada, 2 TU117 (GTX 1650, NVDEC 0xc4b0), 3 GA10x (RTX 30), 4 Blackwell, 5 Turing (TU10x/TU116)
     const bool ampere = gNvencvtGpu == 3;
     const bool av1Vp9Only = ampere && !getenv("NVENCVT_AMPERE_ALL_DEC");
     // Blackwell (4): H.264 alone. Its channel and NVDEC classes and the layout of its decoded planes are public
@@ -1076,7 +1371,7 @@ OSStatus NVDecVT_Register(int rating)
         SuppFn supp = (SuppFn)dlsym(RTLD_DEFAULT, "VTRegisterSupplementalVideoDecoderIfAvailable");
         if (supp && !getenv("NVENCVT_NO_VP9SUPP")) { supp(CODEC_VP9); DLOG("opted in to VP9 decoding for this process"); }
     }
-    if (gNvencvtGpu == 5 && !getenv("NVENCVT_NO_VP8DEC")) {   // Turing (TU10x/TU116, NVDEC 0xc4b0): VP8 hardware decode
+    if ((gNvencvtGpu == 5 || gNvencvtGpu == 2) && !getenv("NVENCVT_NO_VP8DEC")) {   // Turing (TU10x/TU116/TU117, NVDEC 0xc4b0): VP8 hardware decode
         const void *v8[] = { CFSTR(DECODER_ID_VP8), CFSTR("NVDEC - VP8 - mickys/nvenc + NVK Turing"), nr, kCFBooleanTrue };
         CFDictionaryRef i8 = CFDictionaryCreate(NULL, k, v8, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         OSStatus s8 = reg(CODEC_VP8, i8, (void *)NVDecVT_CreateInstance);
@@ -1114,6 +1409,19 @@ OSStatus NVDecVT_Register(int rating)
             CFRelease(im); CFRelease(cid); CFRelease(cn);
             DLOG("registered %s -> %d (rating %d)", m[i].id, (int)sm, rating);
         }
+    }
+    if (!av1Vp9Only && !h264Only && !getenv("NVENCVT_NO_VC1DEC")) {   // VC-1 Simple/Main (WMV3) and Advanced (wvc1/vc-1)
+        const char *name = "NVDEC - VC-1 - mickys/nvenc";
+        CFStringRef cid = CFStringCreateWithCString(NULL, DECODER_ID_VC1, kCFStringEncodingUTF8), cn = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
+        const void *vv[] = { cid, cn, nr, kCFBooleanTrue };
+        CFDictionaryRef iv = CFDictionaryCreate(NULL, k, vv, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        const FourCharCode vc1s[] = { CODEC_WMV3, CODEC_WMV3_LO, CODEC_WVC1, CODEC_WVC1_UP, CODEC_VC1 };
+        for (size_t i = 0; i < sizeof vc1s / sizeof vc1s[0]; i++) {
+            OSStatus sv = reg(vc1s[i], iv, (void *)NVDecVT_CreateInstance);
+            DLOG("registered %s for %c%c%c%c -> %d (rating %d)", DECODER_ID_VC1, (int)(vc1s[i] >> 24), (int)((vc1s[i] >> 16) & 0xff),
+                 (int)((vc1s[i] >> 8) & 0xff), (int)(vc1s[i] & 0xff), (int)sv, rating);
+        }
+        CFRelease(iv); CFRelease(cid); CFRelease(cn);
     }
     CFRelease(nr);
     return st;

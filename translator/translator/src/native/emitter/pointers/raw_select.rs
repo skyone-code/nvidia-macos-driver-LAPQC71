@@ -1,5 +1,29 @@
 use super::*;
 
+pub(super) fn selected_access_arm_is_all_raw(arm: &SelectedAccessArm) -> bool {
+    match arm {
+        SelectedAccessArm::Raw(_) | SelectedAccessArm::Null => true,
+        SelectedAccessArm::Nested(nested) => selected_access_tree_is_all_raw(nested),
+        SelectedAccessArm::Typed { .. } => false,
+    }
+}
+
+pub(super) fn selected_access_tree_is_all_raw(tree: &SelectedAccessTree) -> bool {
+    selected_access_arm_is_all_raw(&tree.true_arm)
+        && selected_access_arm_is_all_raw(&tree.false_arm)
+}
+
+fn selected_access_arm_needs_guarded_load(arm: &SelectedAccessArm) -> bool {
+    match arm {
+        SelectedAccessArm::Null | SelectedAccessArm::Raw(_) => true,
+        SelectedAccessArm::Nested(nested) => {
+            selected_access_arm_needs_guarded_load(&nested.true_arm)
+                || selected_access_arm_needs_guarded_load(&nested.false_arm)
+        }
+        SelectedAccessArm::Typed { .. } => false,
+    }
+}
+
 impl Emitter {
     pub(in crate::native::emitter) fn emit_selected_pointer_direct_load(
         &mut self,
@@ -74,6 +98,14 @@ impl Emitter {
         if let LlValue::Local(name) = value {
             if self.null_rooted_pointer_values.contains(name) {
                 return self.undef_id(load_ty);
+            }
+            if let Some(tree) = self.selected_access_trees.get(name).cloned() {
+                return self.emit_selected_access_tree_load_value(
+                    &tree,
+                    load_ty,
+                    access_align,
+                    instructions,
+                );
             }
             if let Some(selected) = self.selected_pointers.get(name).cloned() {
                 let loaded = self.fresh();
@@ -326,14 +358,16 @@ impl Emitter {
         access_align: Option<u64>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<Word, String> {
-        if !types_compatible(&self.resolve_type(&tree.pointee)?, result_ty) {
+        if !selected_access_tree_is_all_raw(tree)
+            && !types_compatible(&self.resolve_type(&tree.pointee)?, result_ty)
+        {
             return Err(format!(
                 "native emitter: selected access tree load type mismatch {:?} vs {result_ty:?}",
                 tree.pointee
             ));
         }
-        if matches!(tree.true_arm, SelectedAccessArm::Null)
-            || matches!(tree.false_arm, SelectedAccessArm::Null)
+        if selected_access_arm_needs_guarded_load(&tree.true_arm)
+            || selected_access_arm_needs_guarded_load(&tree.false_arm)
         {
             let true_label = self.fresh();
             let false_label = self.fresh();
@@ -478,7 +512,9 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
         let object_ty = self.resolve_type(object_ty)?;
-        if !types_compatible(&self.resolve_type(&tree.pointee)?, &object_ty) {
+        if !selected_access_tree_is_all_raw(tree)
+            && !types_compatible(&self.resolve_type(&tree.pointee)?, &object_ty)
+        {
             return Err(format!(
                 "native emitter: selected access tree store type mismatch {:?} vs {object_ty:?}",
                 tree.pointee
@@ -785,6 +821,51 @@ impl Emitter {
         let LlType::Ptr(addrspace) = result_ty else {
             return Ok(false);
         };
+        let is_emitted_psb_pointer = |value: &LlValue| {
+            matches!(
+                value,
+                LlValue::Local(local)
+                    if self.values.contains_key(local)
+                        && self.pointer_storage.get(local)
+                            == Some(&StorageClass::PhysicalStorageBuffer)
+            )
+        };
+        if self.bda_device_pointers
+            && matches!(*addrspace, 1 | 2)
+            && !(is_emitted_psb_pointer(true_value) && is_emitted_psb_pointer(false_value))
+            && self.can_materialize_bda_pointer_address(true_value)
+            && self.can_materialize_bda_pointer_address(false_value)
+        {
+            if let (Some(true_addr), Some(false_addr)) = (
+                self.materialize_bda_pointer_address(true_value, instructions)?,
+                self.materialize_bda_pointer_address(false_value, instructions)?,
+            ) {
+                let i64_ty = self.type_id(&LlType::Int(64))?;
+                let address = self.result_id(&bda_address_name(name), &LlType::Int(64))?;
+                instructions.push(Self::inst(
+                    Op::Select,
+                    Some(i64_ty),
+                    Some(address),
+                    vec![
+                        Operand::IdRef(cond_id),
+                        Operand::IdRef(true_addr),
+                        Operand::IdRef(false_addr),
+                    ],
+                ));
+                self.bda_address_values.insert(address);
+                self.bda_direct_addresses.insert(name.to_string(), address);
+                let mut raw = RawBufferOffset::root(format!(".bda_{address}"), *addrspace);
+                raw.device_addr_base = Some(address);
+                self.raw_offsets.insert(name.to_string(), raw);
+                self.pointer_storage
+                    .insert(name.to_string(), StorageClass::PhysicalStorageBuffer);
+                self.pointer_pointees
+                    .insert(name.to_string(), LlType::Int(8));
+                self.emit_device_address_nullness(name, address, instructions)?;
+                self.used_device_address = true;
+                return Ok(true);
+            }
+        }
         let (LlValue::Local(true_name), LlValue::Local(false_name)) = (true_value, false_value)
         else {
             return Ok(false);
@@ -796,6 +877,33 @@ impl Emitter {
             return Ok(false);
         };
         if true_raw.root != false_raw.root || true_raw.addrspace != false_raw.addrspace {
+            if !true_raw.unmodelable
+                && !false_raw.unmodelable
+                && !(self.bda_device_pointers
+                    && true_raw.device_addr_base.is_some()
+                    && false_raw.device_addr_base.is_some())
+            {
+                let pointee = self
+                    .tir_use_pointees
+                    .get(name)
+                    .cloned()
+                    .unwrap_or(LlType::Int(8));
+                self.selected_access_trees.insert(
+                    name.to_string(),
+                    SelectedAccessTree {
+                        cond: cond_id,
+                        true_arm: SelectedAccessArm::Raw(true_raw),
+                        false_arm: SelectedAccessArm::Raw(false_raw),
+                        pointee: pointee.clone(),
+                    },
+                );
+                self.pointer_storage
+                    .insert(name.to_string(), llvm_pointer_storage(*addrspace)?);
+                self.pointer_pointees.insert(name.to_string(), pointee);
+                let is_null = self.const_bool(false)?;
+                self.record_pointer_nullness(name.to_string(), is_null);
+                return Ok(true);
+            }
             return Ok(false);
         }
         if !self.raw_pointer_word_aligned(&true_raw) || !self.raw_pointer_word_aligned(&false_raw) {

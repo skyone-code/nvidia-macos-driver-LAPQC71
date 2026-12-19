@@ -12,15 +12,15 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define NVMTL_NVK_LAYOUT_UUID "8E640FDA-5389-3EFD-8177-EE5A14956359"   /* libvulkan_nouveau.dylib built 2026-11-01 16:23 from the speed267 tree */
+#define NVMTL_NVK_LAYOUT_UUID "3F559AB6-71DA-3E39-8A17-C9F7DE818DA9"   /* 3.4.6 libvulkan_nouveau.dylib (Mesa/NVK 26.3.2, 620-header build + #682 private stubs, measured 2026-12-19) */
 enum {
     NVK_L_VIEW_PLANE_COUNT = 161, NVK_L_VIEW_SAMPLED_DESC = 168, NVK_L_VIEW_SAMPLED_INDEX = 200, NVK_L_VIEW_STORAGE_DESC = 204, NVK_L_VIEW_STORAGE_INDEX = 236, NVK_L_VIEW_SIZE = 392,
-    NVK_L_DEV_IMAGES = 28640, NVK_L_TABLE_DESC_SIZE = 392, NVK_L_TABLE_ALLOC = 396,
+    NVK_L_DEV_IMAGES = 28648, NVK_L_TABLE_DESC_SIZE = 392, NVK_L_TABLE_ALLOC = 396,
     NVK_L_ARENA_CONTIG_VA = 96, NVK_L_ARENA_MEM_COUNT = 108, NVK_L_ARENA_MEM = 120, NVK_L_ARENA_MEM_STRIDE = 16, NVK_L_ARENA_MIN_LOG2 = 16,
     NVK_L_NVKMD_MEM_MAP = 160, NVK_L_NVKMD_VA_ADDR = 24,
     NVK_L_SET_POOL = 64, NVK_L_SET_LAYOUT = 88, NVK_L_SET_MAP = 96, NVK_L_SET_MEM_OFFSET = 104, NVK_L_POOL_MEM = 88, NVK_L_NVKMD_MEM_VA = 56, NVK_L_LAYOUT_BINDING = 152, NVK_L_BINDING_SIZE = 32, NVK_L_BINDING_OFFSET = 12, NVK_L_BINDING_STRIDE = 16, NVK_L_BINDING_ARRAY_SIZE = 8,
     NVK_L_TIC_BYTES = 32,
-    NVK_L_QUEUE_IMAGES_ALLOC = 624, NVK_L_QUEUE_SAMPLERS_ALLOC = 628,   /* nvk_queue.state.images/samplers.alloc_count: what the queue last programmed as the pools' sizes */
+    NVK_L_QUEUE_IMAGES_ALLOC = 640, NVK_L_QUEUE_SAMPLERS_ALLOC = 644,   /* nvk_queue.heap_state.image_count/sampler_count: what the queue last programmed as the pools' sizes */
     NVK_L_NVKMD_MEM_SIZE = 48, NVK_L_SET_SIZE = 112
 };
 

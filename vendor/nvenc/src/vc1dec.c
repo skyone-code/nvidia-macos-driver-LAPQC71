@@ -67,7 +67,7 @@ void vc1dec_close(Vc1Dec *d)
     free(d->au); d->au = NULL;
 }
 
-void vc1dec_release(Vc1Dec *d, int surf) { if (surf >= 0 && surf < VC1_SURFACES) d->busy[surf] = false; }
+void vc1dec_release(Vc1Dec *d, int surf) { if (surf >= 0 && surf < VC1_SURFACES && d->busy[surf]) d->busy[surf]--; }
 
 void vc1dec_read_nv12(Vc1Dec *d, int surf, uint8_t *y, size_t ystride, uint8_t *uv, size_t uvstride, unsigned w, unsigned h)
 {
@@ -188,8 +188,9 @@ static int decode(Vc1Dec *d, const uint8_t *data, size_t n, const NvU32 *offs, i
         printf("  dec: surf %d %s%s fwd %d bwd %d slices %d %zu bytes -> %u MBs ok, %u err, status 0x%x, %.2f ms\n", surf, (const char *[]){ "I", "P", "B", "BI", "skip" }[type],
                field ? (second ? " field2" : " field1") : "", fref, bref, nslices, n, d->mbs_ok, d->mbs_err, d->err_status, d->engine_ms);
     d->cur_w = s->width; d->cur_h = s->height; d->cur_type = type; d->cur_surf = surf; d->cur_shown = true;
-    if (field && !second) { d->fieldSurf = surf; d->busy[surf] = true; return 0; }
-    d->fieldSurf = -1; d->busy[surf] = true;
+    if (field && !second) { d->fieldSurf = surf; d->busy[surf]++; return 0; }
+    d->fieldSurf = -1;
+    if (!second) d->busy[surf]++;   // the second field already holds the first field's surface
     if (anchor) { d->fwd = d->bwd; d->bwd = surf; }
     return 1;
 }
@@ -197,8 +198,9 @@ static int decode(Vc1Dec *d, const uint8_t *data, size_t n, const NvU32 *offs, i
 static int skipped(Vc1Dec *d)   // a skipped picture: the last anchor is shown again (7.1.1.4, PTYPE "skipped")
 {
     if (d->bwd < 0) return 0;
-    d->cur_type = 4; d->cur_surf = d->bwd; d->cur_shown = false; d->busy[d->bwd] = true;
+    d->cur_type = 4; d->cur_surf = d->bwd; d->cur_shown = true; d->busy[d->bwd]++;
     d->cur_w = d->seq.width; d->cur_h = d->seq.height;
+    d->fwd = d->bwd;             // it replaces the older anchor with a second reference to the same picture
     return 1;
 }
 
@@ -217,9 +219,10 @@ int vc1dec_simple_main_frame(Vc1Dec *d, const uint8_t *buf, size_t len)
         type = 2;
         if (rb(&b, 3) == 7 && rb(&b, 4) == 15) type = 3;      // BFRACTION 1111111 = BI picture
     } else type = 0;
-    // the engine wants a frame start code before a Simple / Main frame (nvtegra)
-    static uint8_t tmp[1 << 22];
-    if (len + 4 > sizeof tmp) { fprintf(stderr, "vc1dec: frame too large\n"); return -1; }
+    // the engine wants a frame start code before a Simple / Main frame (nvtegra). Reuse this session's access-unit
+    // buffer (Simple / Main never accumulates one) instead of a process-global static buffer.
+    uint8_t *tmp = d->au;
+    if (!tmp || len + 4 > d->auCap) { fprintf(stderr, "vc1dec: frame too large\n"); return -1; }
     tmp[0] = 0; tmp[1] = 0; tmp[2] = 1; tmp[3] = 0x0d; memcpy(tmp + 4, buf, len);
     const NvU32 off0 = 0;
     return decode(d, tmp, len + 4, &off0, 1, type, false, false);

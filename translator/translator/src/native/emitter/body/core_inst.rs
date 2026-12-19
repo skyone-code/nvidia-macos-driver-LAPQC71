@@ -538,6 +538,12 @@ impl Emitter {
         self.inline_parameter_substitutions
             .push((placeholder_id, argument_id));
         self.direct_param_values.insert(name.to_string());
+        if let LlValue::Local(source) = &argument.value {
+            if let Some(&param_index) = self.direct_param_indices.get(source) {
+                self.direct_param_indices
+                    .insert(name.to_string(), param_index);
+            }
+        }
         self.param_values.insert(name.to_string());
         if self.bda_device_pointers {
             if let LlValue::Local(source) = &argument.value {
@@ -1272,6 +1278,9 @@ impl Emitter {
         name: String,
         _instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if self.opaque_resource_observed_payloads.contains(&name) {
+            return Err(format!("native emitter: unknown SSA value {name}"));
+        }
         if self.opaque_resource_pointers.contains(&name) && self.values.contains_key(&name) {
             return Ok(());
         }
@@ -1618,36 +1627,21 @@ impl Emitter {
         if let Some(pointee) = self.pointer_pointee_for_value(&ptr.value)? {
             let pointee = self.resolve_type(&pointee)?;
             let object_ty = self.resolve_type(&object.ty)?;
-            if self.bda_device_pointers && pointee == LlType::Int(64) && object_ty == LlType::Ptr(1)
+            if self.bda_device_pointers
+                && pointee == LlType::Int(64)
+                && matches!(object_ty, LlType::Ptr(1 | 2))
             {
-                if let LlValue::Local(object_name) = &object.value {
-                    let address = if let Some(address) =
-                        self.bda_direct_addresses.get(object_name).copied()
-                    {
-                        Some(address)
-                    } else if let Some(raw) = self.raw_offsets.get(object_name).cloned() {
-                        raw.device_addr_base
-                            .map(|_| self.materialize_device_address(&raw, instructions))
-                            .transpose()?
-                    } else if self.direct_param_indices.contains_key(object_name) {
-                        let (low, high) =
-                            self.emit_direct_buffer_address_payload(object_name, instructions)?;
-                        self.pointer_payload_words
-                            .insert(object_name.clone(), (low, high));
-                        Some(self.combine_pointer_payload_words(low, high, instructions)?)
-                    } else {
-                        None
-                    };
-                    if let Some(address) = address {
-                        let pointer = self.value_id_in(&ptr.value, &ptr.ty, instructions)?;
-                        instructions.push(Self::inst(
-                            Op::Store,
-                            None,
-                            None,
-                            vec![Operand::IdRef(pointer), Operand::IdRef(address)],
-                        ));
-                        return Ok(());
-                    }
+                if let Some(address) =
+                    self.materialize_bda_pointer_address(&object.value, instructions)?
+                {
+                    let pointer = self.value_id_in(&ptr.value, &ptr.ty, instructions)?;
+                    instructions.push(Self::inst(
+                        Op::Store,
+                        None,
+                        None,
+                        vec![Operand::IdRef(pointer), Operand::IdRef(address)],
+                    ));
+                    return Ok(());
                 }
             }
             if self.emit_mismatched_store(
@@ -1850,8 +1844,14 @@ impl Emitter {
                 }
                 if let Some(tree) = self.selected_access_trees.get(src_name).cloned() {
                     self.selected_access_trees.insert(name.clone(), tree);
+                    if let Some(storage) = self.pointer_storage.get(src_name).copied() {
+                        self.pointer_storage.insert(name.clone(), storage);
+                    }
                     if let Some(pointee) = self.pointer_pointees.get(src_name).cloned() {
                         self.pointer_pointees.insert(name.clone(), pointee);
+                    }
+                    if let Some(is_null) = self.pointer_nullness.get(src_name).copied() {
+                        self.record_pointer_nullness(name.clone(), is_null);
                     }
                     if self.param_values.contains(src_name) {
                         self.param_values.insert(name.clone());
@@ -2086,6 +2086,21 @@ impl Emitter {
         result_ty: LlType,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        // AIR can copy an opaque texture's single-word payload as i64 before
+        // inttoptr. Its sole use is the already identified texture handle, so
+        // emit the normal resource load under that handle's name. Do this before
+        // raw-buffer lowering, which must retain the descriptor-field sidecar
+        // rather than turn this resource into a physical buffer address.
+        if result_ty == LlType::Int(64) {
+            if let Some(pointer_name) = self.opaque_resource_payload_loads.get(&name).cloned() {
+                return self.emit_load_resolved_inner(
+                    pointer_name,
+                    load,
+                    LlType::Ptr(1),
+                    instructions,
+                );
+            }
+        }
         let result_type = self.type_id(&result_ty)?;
         let result = self.result_id(&name, &result_ty)?;
         // DIAGNOSTIC (NVMTL_DEVHANDLE_TRACE=1): the id is allocated HERE, before any branch below picks
@@ -2197,7 +2212,7 @@ impl Emitter {
                     return Ok(());
                 }
                 if self.bda_device_pointers && !self.opaque_resource_pointers.contains(&name) {
-                    if let LlType::Ptr(1 | 2) = result_ty {
+                    if let LlType::Ptr(_) = result_ty {
                         let addr = self.result_id(&bda_address_name(&name), &LlType::Int(64))?;
                         self.emit_raw_load(addr, &LlType::Int(64), &raw, load.align, instructions)?;
                         self.bda_address_values.insert(addr);
@@ -2396,24 +2411,6 @@ impl Emitter {
         }
         if self.emit_trailing_byte_array_value_load(result, &result_ty, &load.ptr, instructions)? {
             return Ok(());
-        }
-        if result_ty == LlType::Int(64)
-            && self
-                .pointer_pointee_for_value(&load.ptr.value)?
-                .is_some_and(|pointee| matches!(pointee, LlType::Ptr(1)))
-        {
-            if let Some(pointer_name) = self.opaque_resource_payload_loads.get(&name).cloned() {
-                let pointer_ty = LlType::Ptr(1);
-                let pointer_type = self.type_id(&pointer_ty)?;
-                let pointer = self.result_id(&pointer_name, &pointer_ty)?;
-                instructions.push(Self::inst(
-                    Op::Load,
-                    Some(pointer_type),
-                    Some(pointer),
-                    vec![Operand::IdRef(ptr)],
-                ));
-                return Ok(());
-            }
         }
         if let Some(pointee) = self.pointer_pointee_for_value(&load.ptr.value)? {
             let pointee = self.resolve_type(&pointee)?;

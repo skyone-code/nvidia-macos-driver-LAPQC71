@@ -182,7 +182,6 @@ static void scaling_function(const int *xs, const int *ys, int n, uint8_t lut[25
     }
     for (int x = xs[n - 1]; x < 256; x++) lut[x] = (uint8_t)ys[n - 1];
 }
-enum { LUMA_W = 82, LUMA_H = 73, CHROMA_W = 44, CHROMA_H = 38 };
 static void chroma_grain(const Av1FilmGrain *g, uint16_t seed, int n, const int *coeffs, const int *luma, int shift, int ar_shift,
                          int gmin, int gmax, int *grain)
 {
@@ -215,7 +214,8 @@ static void crop(const int *grain, int w, int x0, int size, int16_t *dst)
 {
     for (int y = 0; y < size; y++) for (int x = 0; x < size; x++) dst[y * size + x] = (int16_t)grain[(x0 + y) * w + x0 + x];
 }
-static void film_grain_setup(const Av1FilmGrain *g, int bd, av1_fgs_cfg_t *cfg, AV1FilmGrainMemory *mem)
+static void film_grain_setup(const Av1FilmGrain *g, int bd, av1_fgs_cfg_t *cfg, AV1FilmGrainMemory *mem,
+                             int *luma, int *cb, int *cr)
 {
     const int fromLuma = g->chroma_scaling_from_luma;
     memset(cfg, 0, sizeof *cfg); memset(mem, 0, sizeof *mem);
@@ -236,8 +236,7 @@ static void film_grain_setup(const Av1FilmGrain *g, int bd, av1_fgs_cfg_t *cfg, 
     }
     const int gmin = -(128 << (bd - 8)), gmax = (128 << (bd - 8)) - 1;
     const int shift = 12 - bd + g->grain_scale_shift, ar_shift = g->ar_coeff_shift_minus_6 + 6, lag = g->ar_coeff_lag;
-    static int luma[LUMA_W * LUMA_H], cb[CHROMA_W * CHROMA_H], cr[CHROMA_W * CHROMA_H];
-    memset(luma, 0, sizeof luma);
+    memset(luma, 0, sizeof(int) * LUMA_W * LUMA_H);
     if (g->num_y_points > 0) {
         uint16_t r = (uint16_t)g->grain_seed;
         for (int i = 0; i < LUMA_W * LUMA_H; i++) luma[i] = round2i(Gaussian_Sequence[fg_random(&r, 11)], shift);
@@ -348,7 +347,7 @@ static int decode_frame(Av1Dec *d)
             if (!used) disp = i;
         }
         if (disp < 0) { fprintf(stderr, "av1dec: no free surface for the film grain output\n"); return -1; }
-        film_grain_setup(&f->fg, s->bit_depth, &ps->fgs_cfg, d->fg.cpu); ps->enable_fgs = 1;
+        film_grain_setup(&f->fg, s->bit_depth, &ps->fgs_cfg, d->fg.cpu, d->fg_luma, d->fg_cb, d->fg_cr); ps->enable_fgs = 1;
     }
     ps->frame_type = (unsigned)f->frame_type; ps->disable_cdf_update = (unsigned)f->disable_cdf_update;
     ps->show_frame = 1;   // always 1 (mesa-nova)
@@ -632,7 +631,7 @@ int av1dec_tu(Av1Dec *d, const uint8_t *buf, size_t n)
             }
         } else if (o.type == AV1_OBU_TILE_GROUP && d->have_hdr) { tg = pl; tgn = o.payload_len; }
         if (tg) {
-            static Av1Tile tl[AV1_MAX_TILES]; int start; bool last;
+            Av1Tile *tl = d->tl; int start; bool last;
             const int nt = av1_parse_tile_group(&d->f, tg, tgn, tl, AV1_MAX_TILES, &start, &last);
             if (nt < 0) { fprintf(stderr, "av1dec: tile group error\n"); return -1; }
             for (int t = 0; t < nt; t++) {   // each tile's data, back to back in the bitstream buffer

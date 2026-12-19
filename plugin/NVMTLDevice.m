@@ -5,6 +5,7 @@
  */
 
 #import <Foundation/Foundation.h>
+#import <os/log.h>
 #import <IOKit/IOKitLib.h>   // the decode service finds the GPU in the I/O registry (#175)
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
@@ -182,6 +183,15 @@ void nvmtl_logf(const char *fmt, ...) {
     nvmtl_log_end(f);
 }
 // NVMTL_LOGF_END
+static os_log_t nv_vt_log(void)
+{
+    static os_log_t log;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        log = os_log_create("com.nullmoth.nvmtl", "vt");
+    });
+    return log;
+}
 static void nvlog_line(const char *t);
 void nvlog(const char *fmt, ...) {
     uint64_t rep; if (nvlog_dropped(fmt, &rep)) return;
@@ -241,6 +251,8 @@ static void nvmtl_alloc_failed(const char *what) {
 }
 @interface MTLIOAccelDevice : NSObject
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;
+- (id<MTLSharedEvent>)newSharedEvent;
+- (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)handle;
 @end
 @protocol MTLDeviceSPI <NSObject> @end
 @interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI>
@@ -294,6 +306,9 @@ static bool nvmtl_accel_armed(void)
 // GA104). The encoders are not registered on them, so apps use Apple's encoder until they are fixed for those GPUs.
 // Set from the I/O registry where no Metal device (and so no Vulkan device name) exists: -1 = unknown, use the name.
 static int g_video_blackwell = -1;
+// Non-zero PCI device id seen by the decode-service constructor (VTDecoderXPCService). It confirms a supported
+// NVIDIA display device even when the sandboxed service cannot read nvrm-gpu-profile's generation string.
+static uint32_t g_decode_service_pci_dev;
 // One string from the per-generation profile NVRM publishes on the GPU's PCI device ("nvrm-gpu-profile": chip,
 // generation, engine classes, scan-out model, video layout). False when the driver is older than the profile or the key
 // is missing; callers then keep their previous rule.
@@ -393,27 +408,30 @@ static void nvmtl_nvdec_register(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *me = getprogname();
-        if (getenv("NVMTL_NO_NVDEC")) { nvlog("nvdec: NVMTL_NO_NVDEC set - not registering in %s", me); return; }
+        os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvdec avc: enter me=%{public}s sandbox=%d", me, (int)nvmtl_is_sandboxed());
+        if (getenv("NVMTL_NO_NVDEC")) { os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvdec avc: NVMTL_NO_NVDEC set in %{public}s", me); nvlog("nvdec: NVMTL_NO_NVDEC set - not registering in %s", me); return; }
         if (!strcmp(me, "WindowServer")) return;
         if (nvmtl_decode_is_delegated(me)) {
+            os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvdec avc: delegated in %{public}s", me);
             nvlog("nvdec: %s is a sandboxed Apple process - not registering in-process H.264 decoder (delegates to VTDecoderXPCService)", me);
             return;
         }
         typedef int32_t (*RegFn)(uint32_t, CFDictionaryRef, void *);
         RegFn reg = (RegFn)dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo");
-        if (!reg) { nvlog("nvdec: VideoToolbox is not loaded in %s - not registering", me); return; }
+        if (!reg) { os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvdec avc: no VTRegisterVideoDecoderWithInfo in %{public}s", me); nvlog("nvdec: VideoToolbox is not loaded in %s - not registering", me); return; }
         Dl_info di;
-        if (!dladdr((const void *)nvmtl_nvdec_register, &di) || !di.dli_fname) { nvlog("nvdec: dladdr failed - not registering"); return; }
+        if (!dladdr((const void *)nvmtl_nvdec_register, &di) || !di.dli_fname) { os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvdec avc: dladdr failed"); nvlog("nvdec: dladdr failed - not registering"); return; }
         char dir[1024], path[1200];
         strlcpy(dir, di.dli_fname, sizeof dir);
         snprintf(path, sizeof path, "%s/%s", dirname(dir), nvmtl_video_is_blackwell() ? "libnvdec_h264.dylib" : "libnvdec_h264_t2d.dylib");
         void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        if (!h) { nvlog("nvdec: dlopen %s FAILED: %s", path, dlerror()); return; }
+        if (!h) { os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvdec avc: dlopen failed in %{public}s path=%{public}s err=%{public}s", me, path, dlerror() ?: "(null)"); nvlog("nvdec: dlopen %s FAILED: %s", path, dlerror()); return; }
         void *fac = dlsym(h, "NVDecH264_CreateInstance");
-        if (!fac) { nvlog("nvdec: %s has no NVDecH264_CreateInstance", path); return; }
+        if (!fac) { os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvdec avc: no NVDecH264_CreateInstance in %{public}s", path); nvlog("nvdec: %s has no NVDecH264_CreateInstance", path); return; }
         NSDictionary *info = @{ @"CMClassImplementationID": @"com.nvmtl.videodecoder.avc.nvdec",
                                 @"VTRating": @1000, @"VTIsHardwareAccelerated": @YES };
         int32_t st = reg('avc1', (__bridge CFDictionaryRef)info, fac);
+        os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvdec avc: reg->%d me=%{public}s fac=%p path=%{public}s", (int)st, me, fac, path);
         nvlog("nvdec: H.264 decoder %s in %s (VTRegisterVideoDecoderWithInfo -> %d, rating 1000, %s)",
               st ? "NOT registered" : "REGISTERED", me, (int)st, path);
     });
@@ -534,27 +552,41 @@ static void nvmtl_nvencvt_register(bool decodersOnly)
         const char *me = getprogname();
         char gen[32] = "";
         bool haveGen = nvmtl_gpu_profile_string(CFSTR("generation"), gen, sizeof gen);
-        if (!nvmtl_nvencvt_selected(getenv("NVMTL_NVENCVT"), me, haveGen ? gen : NULL)) return;
+        const char *sel = getenv("NVMTL_NVENCVT");
+        bool selected = nvmtl_nvencvt_selected(sel, me, haveGen ? gen : NULL);
+        bool pciFallback = false;
+        if (!selected && decodersOnly && (!sel || !*sel) && g_decode_service_pci_dev) {
+            // The decode service's sandbox may hide nvrm-gpu-profile; the outer PCI scan already found a supported
+            // NVIDIA display device, and NVEncVT_RegisterDecoders runs its own GPU check.
+            selected = true; pciFallback = true;
+        }
+        os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvencvt: enter me=%{public}s haveGen=%d gen=%{public}s sel=%{public}s selected=%d pciFallback=%d pciDev=%04x decodersOnly=%d",
+                         me, (int)haveGen, haveGen ? gen : "(null)", sel ? sel : "(unset)", (int)selected, (int)pciFallback, g_decode_service_pci_dev, (int)decodersOnly);
+        if (!selected) return;
         if (!strcmp(me, "WindowServer")) return;     // the codec registrars all stay out of it
         Dl_info di;
-        if (!dladdr((const void *)nvmtl_nvencvt_register, &di) || !di.dli_fname) { nvlog("nvencvt: dladdr failed - not registering"); return; }
+        if (!dladdr((const void *)nvmtl_nvencvt_register, &di) || !di.dli_fname) { os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvencvt: dladdr failed"); nvlog("nvencvt: dladdr failed - not registering"); return; }
         char dir[1024], path[1200];
         strlcpy(dir, di.dli_fname, sizeof dir);
         snprintf(path, sizeof path, "%s/libnvencvt.dylib", dirname(dir));
-        if (!nvmtl_loadable_root_only(path)) {
+        bool rootOk = nvmtl_loadable_root_only(path);
+        os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvencvt: path=%{public}s rootOnly=%d", path, (int)rootOk);
+        if (!rootOk) {
+            os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvencvt: REFUSED path=%{public}s", path);
             nvlog("nvencvt: %s is absent, or is not a root-owned file inside a root-owned directory - REFUSED", path);
             return;
         }
         void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        if (!h) { nvlog("nvencvt: dlopen %s FAILED: %s", path, dlerror()); return; }
+        if (!h) { os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvencvt: dlopen failed err=%{public}s", dlerror() ?: "(null)"); nvlog("nvencvt: dlopen %s FAILED: %s", path, dlerror()); return; }
         typedef int32_t (*RegFn)(int);
         const char *entry = decodersOnly ? "NVEncVT_RegisterDecoders" : "NVEncVT_Register";
         RegFn r = (RegFn)dlsym(h, entry);
-        if (!r) { nvlog("nvencvt: %s has no %s", path, entry); return; }
+        if (!r) { os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvencvt: no %{public}s err=%{public}s", entry, dlerror() ?: "(null)"); nvlog("nvencvt: %s has no %s", path, entry); return; }
         int rating = 1100;                           // above our own 1000, so the opt-in one wins where it is asked for
         const char *rv = getenv("NVMTL_NVENCVT_RATING");
         if (rv) { int v = atoi(rv); if (v > 0) rating = v; }
         int32_t st = r(rating);
+        os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvencvt: %{public}s -> %d me=%{public}s rating=%d pciFallback=%d", entry, (int)st, me, rating, (int)pciFallback);
         nvlog("nvencvt: %s %s in %s (%s -> %d, rating %d, %s)", decodersOnly ? "decoders" : "codecs",
               st ? "NOT registered" : "REGISTERED", me, entry, (int)st, rating, path);
     });
@@ -564,27 +596,30 @@ static void nvmtl_nvdec_hevc_register(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *me = getprogname();
-        if (getenv("NVMTL_NO_NVDEC_HEVC")) { nvlog("nvdec: NVMTL_NO_NVDEC_HEVC set - not registering HEVC in %s", me); return; }
+        os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvdec hevc: enter me=%{public}s", me);
+        if (getenv("NVMTL_NO_NVDEC_HEVC")) { os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvdec hevc: NVMTL_NO_NVDEC_HEVC set"); nvlog("nvdec: NVMTL_NO_NVDEC_HEVC set - not registering HEVC in %s", me); return; }
         if (!strcmp(me, "WindowServer")) return;
         if (nvmtl_decode_is_delegated(me)) {
+            os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvdec hevc: delegated in %{public}s", me);
             nvlog("nvdec: %s is a sandboxed Apple process - not registering in-process HEVC decoder (delegates to VTDecoderXPCService)", me);
             return;
         }
         typedef int32_t (*RegFn)(uint32_t, CFDictionaryRef, void *);
         RegFn reg = (RegFn)dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo");
-        if (!reg) { nvlog("nvdec: VideoToolbox is not loaded in %s - not registering HEVC", me); return; }
+        if (!reg) { os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvdec hevc: no VTRegisterVideoDecoderWithInfo in %{public}s", me); nvlog("nvdec: VideoToolbox is not loaded in %s - not registering HEVC", me); return; }
         Dl_info di;
-        if (!dladdr((const void *)nvmtl_nvdec_hevc_register, &di) || !di.dli_fname) { nvlog("nvdec: dladdr failed - not registering HEVC"); return; }
+        if (!dladdr((const void *)nvmtl_nvdec_hevc_register, &di) || !di.dli_fname) { os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvdec hevc: dladdr failed"); nvlog("nvdec: dladdr failed - not registering HEVC"); return; }
         char dir[1024], path[1200];
         strlcpy(dir, di.dli_fname, sizeof dir);
         snprintf(path, sizeof path, "%s/libnvdec_hevc.dylib", dirname(dir));
         void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        if (!h) { nvlog("nvdec: dlopen %s FAILED: %s", path, dlerror()); return; }
+        if (!h) { os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvdec hevc: dlopen failed in %{public}s path=%{public}s err=%{public}s", me, path, dlerror() ?: "(null)"); nvlog("nvdec: dlopen %s FAILED: %s", path, dlerror()); return; }
         void *fac = dlsym(h, "NVDecHEVC_CreateInstance");
-        if (!fac) { nvlog("nvdec: %s has no NVDecHEVC_CreateInstance", path); return; }
+        if (!fac) { os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvdec hevc: no NVDecHEVC_CreateInstance in %{public}s", path); nvlog("nvdec: %s has no NVDecHEVC_CreateInstance", path); return; }
         NSDictionary *info = @{ @"CMClassImplementationID": @"com.nvmtl.videodecoder.hevc.nvdec",
                                 @"VTRating": @1000, @"VTIsHardwareAccelerated": @YES };
         int32_t st = reg('hvc1', (__bridge CFDictionaryRef)info, fac);
+        os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "nvdec hevc: reg->%d me=%{public}s fac=%p path=%{public}s", (int)st, me, fac, path);
         nvlog("nvdec: HEVC decoder %s in %s (VTRegisterVideoDecoderWithInfo -> %d, rating 1000, %s)",
               st ? "NOT registered" : "REGISTERED", me, (int)st, path);
     });
@@ -596,44 +631,67 @@ static void nvmtl_nvdec_hevc_register(void)
 // render device. So in that one process register them at load, telling Blackwell apart by the GPU's PCI device id
 // instead of the Vulkan device name.
 static void nvmtl_nvdec_hevc_register(void);
+static void nvmtl_xpc_register_decoders(const char *me)
+{
+    uint32_t dev = 0;
+    io_iterator_t it = IO_OBJECT_NULL;
+    os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "decode-service: PCI scan start me=%{public}s", me);
+    if (IOServiceGetMatchingServices(NVMTL_IO_MAIN_PORT, IOServiceMatching("IOPCIDevice"), &it) == KERN_SUCCESS) {
+        for (io_object_t o; !dev && (o = IOIteratorNext(it)); IOObjectRelease(o)) {
+            CFDataRef v = IORegistryEntryCreateCFProperty(o, CFSTR("vendor-id"), kCFAllocatorDefault, 0);
+            CFDataRef c = IORegistryEntryCreateCFProperty(o, CFSTR("class-code"), kCFAllocatorDefault, 0);
+            CFDataRef d = IORegistryEntryCreateCFProperty(o, CFSTR("device-id"), kCFAllocatorDefault, 0);
+            uint32_t vv = 0, cc = 0, dd = 0;
+            if (v && CFDataGetLength(v) >= 4) CFDataGetBytes(v, CFRangeMake(0, 4), (UInt8 *)&vv);
+            if (c && CFDataGetLength(c) >= 4) CFDataGetBytes(c, CFRangeMake(0, 4), (UInt8 *)&cc);
+            if (d && CFDataGetLength(d) >= 4) CFDataGetBytes(d, CFRangeMake(0, 4), (UInt8 *)&dd);
+            if ((vv & 0xffff) == 0x10de && (cc >> 16) == 0x03) dev = dd & 0xffff;
+            if (v) CFRelease(v); if (c) CFRelease(c); if (d) CFRelease(d);
+        }
+        IOObjectRelease(it);
+    }
+    if (!dev) {
+        os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "decode-service: PCI scan found no NVIDIA GPU me=%{public}s", me);
+        nvlog("nvdec: no NVIDIA GPU in the I/O registry - not registering in %s", me);
+        return;
+    }
+    g_decode_service_pci_dev = dev;
+    char layout[32] = "";
+    bool haveLayout = nvmtl_gpu_profile_string(CFSTR("video-layout"), layout, sizeof layout);
+    if (haveLayout) g_video_blackwell = !strcmp(layout, "blackwell");
+    else g_video_blackwell = dev >= 0x2b00 && dev < 0x3000;   // no profile (older NVRM): the GB20x device-id block
+    char gen[32] = "";
+    bool haveGen = nvmtl_gpu_profile_string(CFSTR("generation"), gen, sizeof gen);
+    os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "decode-service: PCI dev=10de:%04x haveLayout=%d layout=%{public}s haveGen=%d gen=%{public}s blackwell=%d me=%{public}s",
+                     dev, (int)haveLayout, haveLayout ? layout : "(null)", (int)haveGen, haveGen ? gen : "(null)", g_video_blackwell, me);
+    nvlog("nvdec: decode service, GPU 10de:%04x (%s): registering the decoders at load", dev,
+          g_video_blackwell ? "Blackwell" : "before Blackwell");
+    nvmtl_nvdec_register();
+    nvmtl_nvdec_hevc_register();
+    nvmtl_nvencvt_register(true);
+    os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "decode-service: registration sequence complete me=%{public}s", me);
+}
 __attribute__((constructor)) static void nvmtl_nvdec_in_decode_service(void)
 {
     const char *me = getprogname();
     if (!nvmtl_is_decode_service(me)) return;
+    os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "decode-service: constructor enter pid=%d me=%{public}s sandbox=%d async=%d",
+                     (int)getpid(), me, (int)nvmtl_is_sandboxed(), getenv("NVMTL_XPC_ASYNC_REG") ? 1 : 0);
     nvmtl_conf_settle();   // nvrm610.conf's NVMTL_NO_NVDEC and NVMTL_NVENCVT apply here as in every other process
-    if (getenv("NVMTL_NO_NVDEC")) return;
-    // Off the loader's thread: the registration dlopens the decoder library. Not a utility queue: a client that opens its
-    // first decode session while the machine is busy would find no hardware decoder and keep Apple's software one.
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        uint32_t dev = 0;
-        io_iterator_t it = IO_OBJECT_NULL;
-        if (IOServiceGetMatchingServices(NVMTL_IO_MAIN_PORT, IOServiceMatching("IOPCIDevice"), &it) == KERN_SUCCESS) {
-            for (io_object_t o; !dev && (o = IOIteratorNext(it)); IOObjectRelease(o)) {
-                CFDataRef v = IORegistryEntryCreateCFProperty(o, CFSTR("vendor-id"), kCFAllocatorDefault, 0);
-                CFDataRef c = IORegistryEntryCreateCFProperty(o, CFSTR("class-code"), kCFAllocatorDefault, 0);
-                CFDataRef d = IORegistryEntryCreateCFProperty(o, CFSTR("device-id"), kCFAllocatorDefault, 0);
-                uint32_t vv = 0, cc = 0, dd = 0;
-                if (v && CFDataGetLength(v) >= 4) CFDataGetBytes(v, CFRangeMake(0, 4), (UInt8 *)&vv);
-                if (c && CFDataGetLength(c) >= 4) CFDataGetBytes(c, CFRangeMake(0, 4), (UInt8 *)&cc);
-                if (d && CFDataGetLength(d) >= 4) CFDataGetBytes(d, CFRangeMake(0, 4), (UInt8 *)&dd);
-                if ((vv & 0xffff) == 0x10de && (cc >> 16) == 0x03) dev = dd & 0xffff;
-                if (v) CFRelease(v); if (c) CFRelease(c); if (d) CFRelease(d);
-            }
-            IOObjectRelease(it);
-        }
-        if (!dev) { nvlog("nvdec: no NVIDIA GPU in the I/O registry - not registering in %s", me); return; }
-        char layout[32];
-        if (nvmtl_gpu_profile_string(CFSTR("video-layout"), layout, sizeof layout)) g_video_blackwell = !strcmp(layout, "blackwell");
-        else g_video_blackwell = dev >= 0x2b00 && dev < 0x3000;   // no profile (older NVRM): the GB20x device-id block
-        nvlog("nvdec: decode service, GPU 10de:%04x (%s): registering the decoders at load", dev,
-              g_video_blackwell ? "Blackwell" : "before Blackwell");
-        nvmtl_nvdec_register();
-        nvmtl_nvdec_hevc_register();
-        // Safari's GPU process, QuickTime and FaceTime decode here. Our own H.264 decoder hands out buffers with fixed
-        // attributes, and in these clients the picture comes out green; libnvencvt reads the client's attributes. It is
-        // rated above ours, so where it applies it is the one chosen.
-        nvmtl_nvencvt_register(true);
-    });
+    if (getenv("NVMTL_NO_NVDEC")) {
+        os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "decode-service: NVMTL_NO_NVDEC set, skip registration");
+        return;
+    }
+    if (getenv("NVMTL_XPC_ASYNC_REG")) {
+        os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "decode-service: scheduling async registration");
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            nvmtl_xpc_register_decoders(me);
+        });
+        return;
+    }
+    // Register synchronously so xpc_main cannot dispatch a decode request before the decoder is in the registry.
+    os_log_with_type(nv_vt_log(), OS_LOG_TYPE_DEFAULT, "decode-service: running synchronous registration");
+    nvmtl_xpc_register_decoders(me);
 }
 static void nvmtl_nvenc_hevc_register(void)
 {
@@ -894,6 +952,16 @@ static void nvmtl_keep_device(id dev)
               dev, n, (unsigned long)gNVMTLDevKeep.count);
     }
 }
+// One strongly kept WindowServer private-image backing (NVMTL_WS_PRIVATE_KEEP_MB, see nvmtl_ws_private_mode).
+@interface NVMTLWskEntry : NSObject {
+  @public
+    NVMTLTexture *backing;
+    uint64_t cookie, lastNs, bytes, sid, plane, w, h, fmt, ropt;
+    BOOL fbo;
+}
+@end
+@implementation NVMTLWskEntry
+@end
 @implementation NVMTLDevice
 @dynamic depth24Stencil8PixelFormatSupported, headless, location, locationNumber, lowPower, maxArgumentBufferSamplerCount, maxTransferRate, peerCount, peerGroupID, peerIndex, registryID, removable, sparseTileSizeInBytes, supportsPlacementSparse;
 + (void)load {
@@ -1388,6 +1456,17 @@ static BOOL nvmtl_desc_fbo(MTLTextureDescriptor *d) {
     SEL s = sel_registerName("framebufferOnly");
     return d && [d respondsToSelector:s] && ((BOOL (*)(id, SEL))objc_msgSend)(d, s);
 }
+// Unknown usage permits shader writes too. Allocate native storage support up front for optimal images:
+// the lazy storage twin only covers a single 2D level/layer, so an Unknown array otherwise loses its writes
+// (for example, Blender 3.5's EEVEE lighting LUT upload). Use the same decision for heap sizing and allocation.
+// Formats requiring conversion and linear/IOSurface textures retain their existing storage-twin paths.
+static BOOL nvmtl_optimal_storage_requested(MTLTextureDescriptor *d, uint32_t vkf, int a8)
+{
+    if (d.usage & MTLTextureUsageShaderWrite) return YES;
+    return d.usage == MTLTextureUsageUnknown && !a8 && d.sampleCount == 1 &&
+           d.textureType != MTLTextureType2DMultisample && d.textureType != MTLTextureType2DMultisampleArray &&
+           nvmtl_vk_format_is_storage(vkf);
+}
 // BGR10A2Unorm (VkFormat 58) cannot be a storage image on NVIDIA; a writable private texture of it is created as
 // R10G10B10A2 (VkFormat 64): same bits per channel, storage-capable. YES when the format was swapped. Without this a
 // kernel's stores to such a texture went to the dummy storage image (Cyberpunk's tonemapped output is BGR10A2).
@@ -1523,7 +1602,7 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
     const BOOL rbSwap = nvmtl_bgr10_storage_remap(d, &vkf);
-    int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
+    int wantStex = nvmtl_optimal_storage_requested(d, vkf, a8);
     if (d.textureType == MTLTextureType2DMultisample || d.textureType == MTLTextureType2DMultisampleArray) {
         if (d.mipmapLevelCount != 1 || d.depth != 1) { nvlog("newTextureWithDescriptor: invalid multisample color descriptor"); return nil; }
         if (wantStex) { static _Atomic unsigned long msw; const unsigned long k = atomic_fetch_add(&msw, 1) + 1;
@@ -1709,10 +1788,178 @@ static int nvmtl_ic_put(nvk_buffer *b)
     if (r) memset(b, 0, sizeof *b);
     return r != 0;
 }
-static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
-                                      uint32_t vkf, uint32_t bpp, int a8, int stex)
+// NVMTL_WS_PRIVATE_NEW (default `read` for WindowServer only, =0 off, =all old broad mode):
+// WindowServer wrapping a surface that has no current family-VRAM tag uses the private-image path instead of importing
+// the surface's family VRAM (measured in WindowServer: 35 ms average / 110 ms max per family import miss, vs ~5 ms to
+// create a private image). The first broad version made EVERY untagged surface private, including render-target and
+// read-write surfaces the compositor draws into; that collapsed WindowServer to ~5 frames/s (private images are copied
+// in and out after GPU writes, and their wrapper cache holds weak values). `read` limits the path to wrappers whose
+// usage is ShaderRead only (one or more sampled window surfaces that are uploaded from CPU pages anyway).
+// mode: 0 off, 1 read-only wrappers, 2 all wrappers.
+static int nvmtl_ws_private_mode(void)
 {
-    if (surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_vk_surface_share_on()) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("NVMTL_WS_PRIVATE_NEW");
+        if (e && e[0] == '0') mode = 0;
+        else if (e && !strcmp(e, "all")) mode = 2;
+        else if (e && !strcmp(e, "read")) mode = 1;
+        else { const char *m = getprogname(); mode = (m && !strcmp(m, "WindowServer")) ? 1 : 0; }
+        if (mode) nvlog("ws: untagged %s new surfaces use private images (mode=%d NVMTL_WS_PRIVATE_NEW=%s)",
+                        mode == 2 ? "ALL" : "read-only", mode, e ? e : "default");
+    }
+    return mode;
+}
+// NVMTL_WS_PRIVATE_KEEP_MB / NVMTL_WS_PRIVATE_KEEP_MS: a WindowServer private image above only lives as long as the
+// wrappers that alias it: the device's surface cache holds them weakly, and CoreAnimation builds a new wrapper for
+// every update, so each new wrapper recreated the private image (~2-4 ms) and uploaded the surface again (measured:
+// 50 creates and 50 host-page uploads a second for ~15 surfaces a second). Keep the backing strongly for a short idle
+// window so the next wrapper aliases the same image and its seed bookkeeping (nvmtlSurfaceIn then uploads only when
+// the seed moved). Bounded by total image bytes (NVMTL_WS_PRIVATE_KEEP_MB, default 128, 0 = off) and by an idle time
+// (NVMTL_WS_PRIVATE_KEEP_MS, default 400). Evicted entries are released outside the lock.
+#define NVMTL_WSK_SLOTS 16
+static NVMTLWskEntry *g_wsk[NVMTL_WSK_SLOTS];
+static os_unfair_lock g_wsk_lock = OS_UNFAIR_LOCK_INIT;
+static uint64_t g_wsk_bytes;
+static int g_wsk_purge_pending;
+static uint64_t nvmtl_wsk_max_bytes(void)
+{
+    static uint64_t v; static dispatch_once_t o;
+    dispatch_once(&o, ^{ v = nvmtl_ic_env_u64("NVMTL_WS_PRIVATE_KEEP_MB", 128) << 20; });
+    return v;
+}
+static uint64_t nvmtl_wsk_idle_ns(void)
+{
+    static uint64_t v; static dispatch_once_t o;
+    dispatch_once(&o, ^{ v = nvmtl_ic_env_u64("NVMTL_WS_PRIVATE_KEEP_MS", 400); if (!v) v = 1; v *= 1000000ull; });
+    return v;
+}
+static void nvmtl_wsk_purge(uint64_t now)
+{
+    const uint64_t idle = nvmtl_wsk_idle_ns();
+    NSMutableArray *gone = nil;
+    os_unfair_lock_lock(&g_wsk_lock);
+    for (int i = 0; i < NVMTL_WSK_SLOTS; i++) {
+        NVMTLWskEntry *e = g_wsk[i];
+        if (e && e->lastNs + idle <= now) {
+            if (!gone) gone = [NSMutableArray array];
+            [gone addObject:e]; g_wsk_bytes -= e->bytes; g_wsk[i] = nil;
+        }
+    }
+    os_unfair_lock_unlock(&g_wsk_lock);
+    gone = nil;
+}
+static dispatch_queue_t nvmtl_wsk_queue(void)
+{
+    static dispatch_queue_t q; static dispatch_once_t o;
+    dispatch_once(&o, ^{ q = dispatch_queue_create("nvmtl.wsk.purge", DISPATCH_QUEUE_SERIAL); });
+    return q;
+}
+static void nvmtl_wsk_schedule_purge(void);
+static void nvmtl_wsk_purge_async(void)
+{
+    __atomic_store_n(&g_wsk_purge_pending, 0, __ATOMIC_RELEASE);
+    nvmtl_wsk_purge(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+    int any = 0;
+    os_unfair_lock_lock(&g_wsk_lock);
+    for (int i = 0; i < NVMTL_WSK_SLOTS; i++) if (g_wsk[i]) { any = 1; break; }
+    os_unfair_lock_unlock(&g_wsk_lock);
+    if (any && !__atomic_exchange_n(&g_wsk_purge_pending, 1, __ATOMIC_ACQ_REL)) nvmtl_wsk_schedule_purge();
+}
+static void nvmtl_wsk_schedule_purge(void)
+{
+    if (__atomic_exchange_n(&g_wsk_purge_pending, 1, __ATOMIC_ACQ_REL)) return;
+    const uint64_t idle = nvmtl_wsk_idle_ns();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(idle + 50000000ull)), nvmtl_wsk_queue(), ^{ nvmtl_wsk_purge_async(); });
+}
+static NVMTLTexture *nvmtl_wsk_get(IOSurfaceRef surf, NSUInteger plane, NSUInteger w, NSUInteger h,
+                                   MTLPixelFormat fmt, MTLResourceOptions ropt, BOOL fbo)
+{
+    if (!surf || !nvmtl_wsk_max_bytes()) return nil;
+    const uint64_t cookie = nvmtl_ic_cookie_read(surf);
+    if (!cookie) return nil;
+    const uint32_t sid = IOSurfaceGetID(surf);
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), idle = nvmtl_wsk_idle_ns();
+    NVMTLTexture *hit = nil; NSMutableArray *gone = nil;
+    os_unfair_lock_lock(&g_wsk_lock);
+    for (int i = 0; i < NVMTL_WSK_SLOTS && !hit; i++) {
+        NVMTLWskEntry *e = g_wsk[i];
+        if (!e) continue;
+        if (e->lastNs + idle <= now) {
+            if (!gone) gone = [NSMutableArray array];
+            [gone addObject:e]; g_wsk_bytes -= e->bytes; g_wsk[i] = nil; continue;
+        }
+        if (e->sid == (uint64_t)sid && e->plane == (uint64_t)plane && e->w == (uint64_t)w && e->h == (uint64_t)h
+            && e->fmt == (uint64_t)fmt && e->ropt == (uint64_t)ropt && e->fbo == fbo && e->cookie == cookie
+            && e->backing && e->backing->_surf == surf) {
+            e->lastNs = now; hit = e->backing;
+        }
+    }
+    os_unfair_lock_unlock(&g_wsk_lock);
+    gone = nil;
+    return hit;
+}
+static void nvmtl_wsk_put(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, NSUInteger w, NSUInteger h,
+                          MTLPixelFormat fmt, MTLResourceOptions ropt, BOOL fbo, uint64_t bytes)
+{
+    if (!t || !surf) return;
+    const uint64_t maxb = nvmtl_wsk_max_bytes();
+    if (!maxb || bytes > maxb) return;
+    uint64_t cookie = nvmtl_ic_cookie_read(surf);
+    if (!cookie) {
+        while (!cookie) arc4random_buf(&cookie, sizeof cookie);
+        CFNumberRef cn = CFNumberCreate(NULL, kCFNumberSInt64Type, &cookie);
+        if (!cn) return;
+        IOSurfaceSetValue(surf, nvmtl_ic_key(), cn); CFRelease(cn);
+        if (nvmtl_ic_cookie_read(surf) != cookie) return;   // could not stamp it: do not key by an unknown identity
+    }
+    static int said;
+    if (!said++) nvlog("ws: private keep cache on (max %llu MB, idle %llu ms)",
+                       (unsigned long long)(maxb >> 20), (unsigned long long)(nvmtl_wsk_idle_ns() / 1000000ull));
+    const uint64_t sid = IOSurfaceGetID(surf), now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), idle = nvmtl_wsk_idle_ns();
+    NVMTLWskEntry *e = [NVMTLWskEntry new];
+    e->backing = t; e->cookie = cookie; e->lastNs = now; e->bytes = bytes;
+    e->sid = sid; e->plane = (uint64_t)plane; e->w = (uint64_t)w; e->h = (uint64_t)h;
+    e->fmt = (uint64_t)fmt; e->ropt = (uint64_t)ropt; e->fbo = fbo;
+    NSMutableArray *gone = nil;
+    os_unfair_lock_lock(&g_wsk_lock);
+    for (int i = 0; i < NVMTL_WSK_SLOTS; i++) {
+        NVMTLWskEntry *o = g_wsk[i];
+        if (!o) continue;
+        const BOOL same = o->sid == sid && o->plane == (uint64_t)plane && o->w == (uint64_t)w && o->h == (uint64_t)h
+                          && o->fmt == (uint64_t)fmt && o->ropt == (uint64_t)ropt && o->fbo == fbo && o->cookie == cookie
+                          && o->backing && o->backing->_surf == surf;
+        if (same || o->lastNs + idle <= now) {
+            if (!gone) gone = [NSMutableArray array];
+            [gone addObject:o]; g_wsk_bytes -= o->bytes; g_wsk[i] = nil;
+        }
+    }
+    int slot = -1;
+    for (;;) {
+        if (g_wsk_bytes + bytes <= maxb)
+            for (int i = 0; i < NVMTL_WSK_SLOTS; i++) if (!g_wsk[i]) { slot = i; break; }
+        if (slot >= 0) break;
+        int lru = -1;
+        for (int i = 0; i < NVMTL_WSK_SLOTS; i++)
+            if (g_wsk[i] && (lru < 0 || g_wsk[i]->lastNs < g_wsk[lru]->lastNs)) lru = i;
+        if (lru < 0) break;
+        if (!gone) gone = [NSMutableArray array];
+        [gone addObject:g_wsk[lru]]; g_wsk_bytes -= g_wsk[lru]->bytes; g_wsk[lru] = nil;
+    }
+    if (slot >= 0) { g_wsk[slot] = e; g_wsk_bytes += bytes; }
+    os_unfair_lock_unlock(&g_wsk_lock);
+    gone = nil;
+    nvmtl_wsk_schedule_purge();
+}
+static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
+                                      uint32_t vkf, uint32_t bpp, int a8, int stex, int priv_ok)
+{
+    int ws_priv_new = 0;
+    const int ws_mode = nvmtl_ws_private_mode();
+    if (ws_mode && surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_vk_surface_share_on()
+        && !nvmtl_vram_tag_current(surf, 0, IOSurfaceGetSeed(surf)) && priv_ok)
+        ws_priv_new = 1;
+    if (!ws_priv_new && surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_vk_surface_share_on()) {
         size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf);
         if ((size_t)w * (bpp ? bpp : 4) <= row && h <= sh && row % 32 == 0) {
             nvk_buffer vb;
@@ -1802,8 +2049,14 @@ static char nvmtl_surface_cache_key;
     // image layout: a read-only IOSurface stays linear.
     int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0
                 || (nvmtl_surface_usage(d.usage, t->_fbo, 0) & MTLTextureUsageShaderWrite) != 0;
+    // NVMTL_WS_PRIVATE_NEW=read: only wrappers that are sampled read-only (no render target / shader write use)
+    const int wsm = nvmtl_ws_private_mode();
+    const int ws_ro = (d.usage & MTLTextureUsageShaderRead) && !(d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite));
+    const int priv_ok = wsm == 2 || (wsm == 1 && ws_ro);
     NSArray *key = surf ? @[@(IOSurfaceGetID(surf)), @(plane), @(w), @(h), @(d.pixelFormat), @(t->_ropt), @(t->_fbo)] : nil;
-    NVMTLTexture *backing = key ? [cache objectForKey:key] : nil;
+    // NVMTL_WS_PRIVATE_KEEP_MB: a strongly kept private backing first (checks the surface cookie and identity)
+    NVMTLTexture *backing = (key && surf && priv_ok) ? nvmtl_wsk_get(surf, plane, w, h, d.pixelFormat, t->_ropt, t->_fbo) : nil;
+    if (!backing) backing = key ? [cache objectForKey:key] : nil;
     // Failed BAR imports use a private image. Repeated wrappers of the same
     // surface must share that image, just as successful family imports do,
     // whether a wrapper reads it or writes it (the image is made writable).
@@ -1816,7 +2069,7 @@ static char nvmtl_surface_cache_key;
             return alias;
         }
     }
-    if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex)) {
+    if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex, priv_ok)) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
     t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; t->_clientWritten = nvmtl_busy_foreign(surf, plane) != 0; }
@@ -1825,7 +2078,11 @@ static char nvmtl_surface_cache_key;
     t->_stex = t->_i.storage == 1;
     t->_usage = nvmtl_surface_usage(d.usage, t->_fbo, t->_stex);
     nvmtl_texture_desc_swizzle(t, d);
-    if (key && !t->_vramOn) [cache setObject:t forKey:key];
+    if (key && !t->_vramOn) {
+        [cache setObject:t forKey:key];
+        if (surf && priv_ok)
+            nvmtl_wsk_put(t, surf, plane, w, h, d.pixelFormat, t->_ropt, t->_fbo, (uint64_t)w * (uint64_t)h * (uint64_t)(bpp ? bpp : 4));
+    }
     nvlog("newTextureWithDescriptor:iosurface:%p plane:%lu -> %p (%zux%zu fmt %lu)",
           (void *)surf, (unsigned long)plane, (__bridge void *)t, w, h, (unsigned long)d.pixelFormat);
     return t; }
@@ -2760,8 +3017,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     return t;
 }
 - (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)h {
-    nvlog("newSharedEventWithHandle: %p -> nil (cross-process shared events are not built; apps3)", (__bridge void *)h);
-    return nil;
+    return h ? [super newSharedEventWithHandle:h] : nil;
 }
 
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)dd {
@@ -2998,7 +3254,14 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     nvlog("newResidencySetWithDescriptor: -> %p (residency is implicit here)", (__bridge void *)r); return r;
 }
 - (id<MTLEvent>)newEvent { NVMTLEvent *e = [NVMTLEvent new]; e->_dev = self; return e; }
-- (id<MTLSharedEvent>)newSharedEvent { NVMTLSharedEvent *e = [NVMTLSharedEvent new]; e->_dev = self; return e; }
+- (id<MTLSharedEvent>)newSharedEvent {
+    id<MTLSharedEvent> nativeEvent = [super newSharedEvent];
+    if (nativeEvent) return nativeEvent;
+    if (nvmtl_other_metal_gpu()) return nil;
+    NVMTLSharedEvent *event = [NVMTLSharedEvent new];
+    event->_dev = self;
+    return event;
+}
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
 // Whether this process is a game, by what macOS's own Game Mode daemon reads from the app's Info.plist: the games category, or
 // LSSupportsGameMode. Used only by the opt-in Game Mode GPU priority (nvmtl_game_priority.h).
@@ -3110,7 +3373,7 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
     uint32_t mtl_type = (uint32_t)d.textureType;
     uint32_t layers = nvmtl_vk_layers_for_desc(mtl_type, (uint32_t)d.arrayLength, (uint32_t)d.depth);
     if (nvmtl_vk_image_size_align((uint32_t)d.width, (uint32_t)d.height, depth ? dvk : vkf, (uint32_t)d.mipmapLevelCount, mtl_type, layers, depth,
-                                  (d.usage & MTLTextureUsageShaderWrite) != 0 && !a8, &sz, &al)) { sz = d.width * d.height * (bpp ? bpp : 4); al = 256; }
+                                  !depth && !a8 && nvmtl_optimal_storage_requested(d, vkf, a8), &sz, &al)) { sz = d.width * d.height * (bpp ? bpp : 4); al = 256; }
     MTLSizeAndAlign r = { sz, al }; return r;
 }
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)d
@@ -3185,17 +3448,17 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
         uint64_t snap = nvmtl_caps_maxbuflen_snap();
         if (snap) return (NSUInteger)snap;
     }
-    uint64_t range = 0; nvmtl_vk_pubcaps(NULL, NULL, &range, NULL);
+    uint64_t range = nvmtl_vk_max_buffer_bytes();
     if (!range) { static int said; if (!said++) nvlog("maxBufferLength: NVK limits unavailable - answering 0 (UNKNOWN)"); return 0; }
     // A zero working set means the budget is UNKNOWN, not that no buffer can be made. maxBufferLength
     // is a capability an app may treat as hard, and three quarters of zero is zero, so an unknown
     // budget leaves NVK's own range as the answer rather than reporting that nothing fits.
     const uint64_t ws = nvmtl_vk_working_set();
-    uint64_t three_q = ws / 4 * 3;
-    if (!ws) { static int saidws; if (!saidws++) nvlog("maxBufferLength: working set UNKNOWN - answering NVK's maxStorageBufferRange alone"); three_q = range; }
+    uint64_t three_q = (ws / 4 * 3) & ~0x3fffULL;
+    if (!ws) { static int saidws; if (!saidws++) nvlog("maxBufferLength: working set UNKNOWN - answering NVK's max buffer limit alone"); three_q = range; }
     uint64_t v = range < three_q ? range : three_q;
     static int said;
-    if (!said++) nvlog("maxBufferLength -> %llu MB (NVK maxStorageBufferRange %llu MB, 3/4 of working set %llu MB)",
+    if (!said++) nvlog("maxBufferLength -> %llu MB (NVK max buffer %llu MB, 3/4 of working set %llu MB)",
                        (unsigned long long)(v >> 20), (unsigned long long)(range >> 20), (unsigned long long)(three_q >> 20));
     return (NSUInteger)v;
 }

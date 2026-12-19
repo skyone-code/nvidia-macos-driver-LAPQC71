@@ -7,6 +7,7 @@ rm = (root / 'vendor/nvenc/src/rm.c').read_text()
 rmh = (root / 'vendor/nvenc/src/rm.h').read_text()
 chan = (root / 'vendor/nvenc/src/channel.c').read_text()
 vp8 = (root / 'vendor/nvenc/src/vp8dec.c').read_text()
+dec = (root / 'vendor/nvenc/vt/nvencvt_dec.c').read_text()
 fails = 0
 def check(name, ok):
     global fails
@@ -20,5 +21,6 @@ check('the doorbell page passes registers=true', 'rm_map_cpu(rm, rm->subdevice, 
 i = vp8.find('if (len < off || len - off > d->bs.size)')
 j = vp8.find('memcpy(d->bs.cpu, buf + off, len - off);')
 check('VP8 checks the payload fits d->bs before memcpy', i >= 0 and j > i and vp8.find('memcpy(d->bs.cpu, buf + off, len - off);', i) > i)
+check('VP8 registers on Turing TU10x/TU116 and TU117 (same NVDEC 0xc4b0)', 'gNvencvtGpu == 5 || gNvencvtGpu == 2' in dec)
 print(f'{fails} failed' if fails else 'all passed')
 sys.exit(1 if fails else 0)
