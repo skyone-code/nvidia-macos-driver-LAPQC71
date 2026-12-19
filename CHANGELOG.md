@@ -8,6 +8,7 @@
 ### Fixed
 - Turing video-memory CPU mappings (NVENC/NVDEC `userd`) keep write-combining under 620.85.02, while the usermode doorbell page stays default/non-WC.
 - VP8 frame payload length is checked against the allocated bitstream buffer before copying.
+- NVRM stubs 620.85.02's TDISP hooks (`os_is_tdisp_tdi_run_state`, `os_map_device_paddr_range_protected`); without them `kmutil` refuses to link NVRM on macOS 26.7.3, and TDISP remains disabled on macOS.
 - Turing dynamic shared memory above 48 KB (up to 64 KB) no longer hangs with `VK_TIMEOUT` / Xid 13.
 - Turing inter-kernel synchronization uses GDQ and 64-bit sync2 storage barriers instead of the previous serializing path.
 

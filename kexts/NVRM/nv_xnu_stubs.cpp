@@ -1355,6 +1355,12 @@ __attribute__((weak)) NvBool NV_API_CALL os_is_queue_flush_ongoing(struct os_wor
     return NV_FALSE;
 }
 
+__attribute__((weak)) NvBool NV_API_CALL os_is_tdisp_tdi_run_state(void *)
+{
+    NV_XNU_STUB_HIT("os_is_tdisp_tdi_run_state");
+    return NV_FALSE;
+}
+
 __attribute__((weak)) NvBool NV_API_CALL os_is_vgx_hyper(void)
 {
     NV_XNU_STUB_HIT("os_is_vgx_hyper");
@@ -1371,6 +1377,12 @@ __attribute__((weak)) NV_STATUS NV_API_CALL os_lookup_user_io_memory(void *, NvU
 {
     NV_XNU_STUB_HIT("os_lookup_user_io_memory");
     return NV_ERR_NOT_SUPPORTED;
+}
+
+__attribute__((weak)) void* NV_API_CALL os_map_device_paddr_range_protected(NvU64, NvU64)
+{
+    NV_XNU_STUB_HIT("os_map_device_paddr_range_protected");
+    return NULL;
 }
 
 __attribute__((weak)) void* NV_API_CALL os_map_kernel_space(NvU64, NvU64, NvU32)
