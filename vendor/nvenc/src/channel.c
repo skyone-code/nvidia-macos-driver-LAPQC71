@@ -21,7 +21,7 @@ NV_STATUS chan_create(Rm *rm, Chan *c, NvU32 engineType, NvU32 objClass, void *o
     // doorbell page (usermode class): writing a channel's work-submit token there makes the host fetch GPPut
     c->hUsermode = rm_handle(rm);
     CHK(rm_alloc(rm, rm->subdevice, c->hUsermode, rm_class(rm, RM_CLS_USERMODE), NULL));   // Turing / Ampere / Ada: same page layout
-    void *um; CHK(rm_map_cpu(rm, rm->subdevice, c->hUsermode, 4096, false, &c->usermodeMap, &um));
+    void *um; CHK(rm_map_cpu(rm, rm->subdevice, c->hUsermode, 4096, false, true, &c->usermodeMap, &um));
     c->doorbell = (volatile NvU32 *)((NvU8 *)um + NVC361_NOTIFY_CHANNEL_PENDING);
 
     CHK(rm_mem_alloc(rm, &c->notifier, 0x1000, 0x1000, true, true, true));     // error + work-submit-token notifiers

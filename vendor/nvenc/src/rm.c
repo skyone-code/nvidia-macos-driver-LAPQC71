@@ -19,19 +19,6 @@
 #include "class/cl90f1.h"
 #include "nv-unix-nvos-params-wrappers.h"
 
-// open-gpu-kernel-modules 620 dropped the Linux BAR caching-type flags from NVOS33_FLAGS.
-// Keep the 610 definitions here so this library builds against 620.85.02 headers (the bits are
-// simply zero unless the RM fills them; the macOS mapping path reads them through DRF_VAL).
-#ifndef NVOS33_FLAGS_CACHING_TYPE
-#define NVOS33_FLAGS_CACHING_TYPE                                  25:23
-#define NVOS33_FLAGS_CACHING_TYPE_CACHED                           0
-#define NVOS33_FLAGS_CACHING_TYPE_UNCACHED                         1
-#define NVOS33_FLAGS_CACHING_TYPE_WRITECOMBINED                    2
-#define NVOS33_FLAGS_CACHING_TYPE_WRITEBACK                        5
-#define NVOS33_FLAGS_CACHING_TYPE_DEFAULT                          6
-#define NVOS33_FLAGS_CACHING_TYPE_UNCACHED_WEAK                    7
-#endif
-
 enum { SEL_ESC = 1, SEL_BINDFD = 3, SEL_EVWAIT = 6, SEL_CAPS = 7, SEL_FORGET_TOKEN = 8 };
 
 static io_connect_t open_conn_fd(NvU32 type, int *fdOut)
@@ -163,12 +150,15 @@ static RmHub *hub_begin(Rm *rm, int nodeType)
     return h;   // caller holds h->lock
 }
 
-NV_STATUS rm_map_cpu(Rm *rm, NvHandle parent, NvHandle obj, NvU64 size, bool sysmem, RmConn *conn, void **cpu)
+NV_STATUS rm_map_cpu(Rm *rm, NvHandle parent, NvHandle obj, NvU64 size, bool sysmem, bool registers, RmConn *conn, void **cpu)
 {
     // macOS: RM_MAP_MEMORY on the control connection names a second connection (by its fd number), whose memory
     // type 0 then carries the mapping (as NVK's nvRmApiMapMemory). Video memory goes through the device node.
     // With token mappings one hub connection carries every mapping of a node type (#771).
+    // 620 dropped NVOS33_FLAGS_CACHING_TYPE from the escape ABI, so RM returns no hint. As NVK's
+    // nvRmApiMapMemory/nvRmApiMapRegisters: write-combine vidmem, never the usermode doorbell page.
     *cpu = NULL; conn->token = 0; conn->hubNode = 0;
+    const bool wc = !sysmem && !registers;
     const int nodeType = sysmem ? 0 : 1;
     RmHub *h = hub_begin(rm, nodeType);
     if (h) {
@@ -182,9 +172,7 @@ NV_STATUS rm_map_cpu(Rm *rm, NvHandle parent, NvHandle obj, NvU64 size, bool sys
             pthread_mutex_unlock(&h->lock);
             return st;
         }
-        NvU32 caching = DRF_VAL(OS33, _FLAGS, _CACHING_TYPE, p.params.flags);
-        bool wc = !sysmem && (caching == NVOS33_FLAGS_CACHING_TYPE_WRITECOMBINED || getenv("RM_FORCE_WC"));
-        if (rm->verbose || getenv("RM_SHOW_CACHING")) fprintf(stderr, "rm: CPU map 0x%08x %s: RM caching type %u -> %s\n", obj, sysmem ? "sysmem" : "vidmem", caching, wc ? "write-combined" : "default");
+        if (rm->verbose || getenv("RM_SHOW_CACHING")) fprintf(stderr, "rm: CPU map 0x%08x %s -> %s\n", obj, sysmem ? "sysmem" : registers ? "registers" : "vidmem", wc ? "write-combined" : "default");
         mach_vm_address_t addr = 0; mach_vm_size_t len = 0;
         IOOptionBits cache = wc ? kIOMapWriteCombineCache : 0;
         if (getenv("RM_MAP_CACHE") && !sysmem) cache = (IOOptionBits)strtoul(getenv("RM_MAP_CACHE"), NULL, 0) << 8;   // research knob (BAR1 caching experiments): 1 inhibit, 2 writethru, 3 copyback, 4 write-combine
@@ -212,9 +200,7 @@ NV_STATUS rm_map_cpu(Rm *rm, NvHandle parent, NvHandle obj, NvU64 size, bool sys
         if (rm->verbose) fprintf(stderr, "rm: map 0x%08x -> 0x%x\n", obj, p.params.status);
         rm_conn_close(conn); return p.params.status ? p.params.status : NV_ERR_GENERIC;
     }
-    NvU32 caching = DRF_VAL(OS33, _FLAGS, _CACHING_TYPE, p.params.flags);
-    bool wc = !sysmem && (caching == NVOS33_FLAGS_CACHING_TYPE_WRITECOMBINED || getenv("RM_FORCE_WC"));
-    if (rm->verbose || getenv("RM_SHOW_CACHING")) fprintf(stderr, "rm: CPU map 0x%08x %s: RM caching type %u -> %s\n", obj, sysmem ? "sysmem" : "vidmem", caching, wc ? "write-combined" : "default");
+    if (rm->verbose || getenv("RM_SHOW_CACHING")) fprintf(stderr, "rm: CPU map 0x%08x %s -> %s\n", obj, sysmem ? "sysmem" : registers ? "registers" : "vidmem", wc ? "write-combined" : "default");
     mach_vm_address_t addr = 0; mach_vm_size_t len = 0;
     IOOptionBits cache = wc ? kIOMapWriteCombineCache : 0;
     if (getenv("RM_MAP_CACHE") && !sysmem) cache = (IOOptionBits)strtoul(getenv("RM_MAP_CACHE"), NULL, 0) << 8;   // research knob (BAR1 caching experiments): 1 inhibit, 2 writethru, 3 copyback, 4 write-combine
@@ -265,7 +251,7 @@ NV_STATUS rm_mem_alloc(Rm *rm, RmMem *m, NvU64 size, NvU64 align, bool sysmem, b
     m->hPhys = rm_handle(rm);
     NV_STATUS st = rm_alloc(rm, rm->device, m->hPhys, sysmem ? NV01_MEMORY_SYSTEM : NV01_MEMORY_LOCAL_USER, &p);
     if (st) { m->hPhys = 0; return st; }
-    if (cpuMap && (st = rm_map_cpu(rm, rm->device, m->hPhys, size, sysmem, &m->map, &m->cpu))) return st;
+    if (cpuMap && (st = rm_map_cpu(rm, rm->device, m->hPhys, size, sysmem, false, &m->map, &m->cpu))) return st;
     if (gpuMap) {
         NV_MEMORY_ALLOCATION_PARAMS v = { .owner = rm->client, .type = NVOS32_TYPE_IMAGE,
             .flags = NVOS32_ALLOC_FLAGS_VIRTUAL | (align ? NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE : 0),

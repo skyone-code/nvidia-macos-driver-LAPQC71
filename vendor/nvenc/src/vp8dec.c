@@ -157,6 +157,10 @@ int vp8dec_frame(Vp8Dec *d, const uint8_t *buf, size_t len)
     const int g = d->golden >= 0 ? d->golden : surf, a = d->altref >= 0 ? d->altref : surf, l = d->last >= 0 ? d->last : surf;
 
     const size_t off = h->key ? 10 : 3;                         // the engine reads from the first partition on
+    if (len < off || len - off > d->bs.size) {
+        fprintf(stderr, "vp8dec: frame payload %zu exceeds bitstream buffer %zu\n", len >= off ? len - off : 0, (size_t)d->bs.size);
+        return -1;
+    }
     memcpy(d->bs.cpu, buf + off, len - off);
     static uint8_t before[0x5000]; memcpy(before, d->prob.cpu, sizeof before);
     nvdec_vp8_pic_s *ps = d->setup.cpu; memset(ps, 0, sizeof *ps);

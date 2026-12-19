@@ -6,6 +6,8 @@
 - Turing VP8 hardware decode in `libnvencvt`.
 
 ### Fixed
+- Turing video-memory CPU mappings (NVENC/NVDEC `userd`) keep write-combining under 620.85.02, while the usermode doorbell page stays default/non-WC.
+- VP8 frame payload length is checked against the allocated bitstream buffer before copying.
 - Turing dynamic shared memory above 48 KB (up to 64 KB) no longer hangs with `VK_TIMEOUT` / Xid 13.
 - Turing inter-kernel synchronization uses GDQ and 64-bit sync2 storage barriers instead of the previous serializing path.
 

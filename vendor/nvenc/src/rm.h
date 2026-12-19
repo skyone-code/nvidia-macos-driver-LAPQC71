@@ -71,8 +71,9 @@ typedef struct {
 NV_STATUS rm_va_init(Rm *rm);                                            // FERMI_VASPACE_A for our objects
 NV_STATUS rm_mem_alloc(Rm *rm, RmMem *m, NvU64 size, NvU64 align, bool sysmem, bool cpuMap, bool gpuMap);
 void rm_mem_free(Rm *rm, RmMem *m);
-// CPU-map any RM object that supports it (memory, usermode doorbell page) through a fresh connection
-NV_STATUS rm_map_cpu(Rm *rm, NvHandle parent, NvHandle obj, NvU64 size, bool sysmem, RmConn *conn, void **cpu);
+// CPU-map any RM object that supports it (memory, usermode doorbell page) through a fresh connection;
+// registers=true is the doorbell/register page (never write-combined)
+NV_STATUS rm_map_cpu(Rm *rm, NvHandle parent, NvHandle obj, NvU64 size, bool sysmem, bool registers, RmConn *conn, void **cpu);
 // undo rm_map_cpu: unmap from the task, RM UNMAP_MEMORY (NVK's order), close the connection
 void rm_unmap_cpu(Rm *rm, RmConn *conn);
 
