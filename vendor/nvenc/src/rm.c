@@ -19,6 +19,19 @@
 #include "class/cl90f1.h"
 #include "nv-unix-nvos-params-wrappers.h"
 
+// open-gpu-kernel-modules 620 dropped the Linux BAR caching-type flags from NVOS33_FLAGS.
+// Keep the 610 definitions here so this library builds against 620.85.02 headers (the bits are
+// simply zero unless the RM fills them; the macOS mapping path reads them through DRF_VAL).
+#ifndef NVOS33_FLAGS_CACHING_TYPE
+#define NVOS33_FLAGS_CACHING_TYPE                                  25:23
+#define NVOS33_FLAGS_CACHING_TYPE_CACHED                           0
+#define NVOS33_FLAGS_CACHING_TYPE_UNCACHED                         1
+#define NVOS33_FLAGS_CACHING_TYPE_WRITECOMBINED                    2
+#define NVOS33_FLAGS_CACHING_TYPE_WRITEBACK                        5
+#define NVOS33_FLAGS_CACHING_TYPE_DEFAULT                          6
+#define NVOS33_FLAGS_CACHING_TYPE_UNCACHED_WEAK                    7
+#endif
+
 enum { SEL_ESC = 1, SEL_BINDFD = 3, SEL_EVWAIT = 6, SEL_CAPS = 7, SEL_FORGET_TOKEN = 8 };
 
 static io_connect_t open_conn_fd(NvU32 type, int *fdOut)

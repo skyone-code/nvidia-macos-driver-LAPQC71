@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build NVK (Mesa Vulkan driver for NVIDIA + the NAK compiler) for x86_64 macOS from pristine Mesa plus the patches in nvk/.
 #
-# usage: build_nvk.sh <mesa git dir> <open-gpu-kernel-modules 610.57.04 tree> <out dir> [2.9|2.8]
+# usage: build_nvk.sh <mesa git dir> <open-gpu-kernel-modules 620.85.02 tree> <out dir> [2.9|2.8]
 #
 # The release argument selects the patch set (default 2.9):
 #   Both end with nvk/dlss/patch_dlss_cache.py.
@@ -31,11 +31,11 @@
 #   NVK_LIBDRM_SRC    the macOS libdrm source tree (xf86drm.h and its include/drm)
 #   NVK_LIBDRM_BUILD  that libdrm's x86_64 build directory (libdrm.2.dylib, install name @rpath/libdrm.2.dylib)
 #
-# The Mesa git must contain the commit in nvk/MESA_BASE (fec8830e, mesa-26.3.1; the 2.9 branch used 90a959eb, mesa-26.3.0-rc3) and, for 2.8, 17ca6174. The tree is exported with git archive, so no .git is
+# The Mesa git must contain the commit in nvk/MESA_BASE (959338a3, mesa-26.3.2; the previous 3.1 base was fec8830e, mesa-26.3.1; the 2.9 branch used 90a959eb, mesa-26.3.0-rc3) and, for 2.8, 17ca6174. The tree is exported with git archive, so no .git is
 # present and the binary carries no git sha. Rebuilding is deterministic: the same inputs give the same LC_UUID.
 set -euo pipefail
 
-MESA_GIT=${1:?mesa git dir}; OGKM=${2:?open-gpu-kernel-modules 610.57.04 tree}; OUT=${3:?output dir}; REL=${4:-2.9}
+MESA_GIT=${1:?mesa git dir}; OGKM=${2:?open-gpu-kernel-modules 620.85.02 compatibility header tree}; OUT=${3:?output dir}; REL=${4:-2.9}
 HERE=$(cd "$(dirname "$0")/.." && pwd); NVK=$HERE/nvk
 BASE=$(cat "$NVK/MESA_BASE")
 JOBS=${NVK_JOBS:-6}
@@ -80,7 +80,7 @@ S=$OUT/mesa; rm -rf "$S" "$OUT/ogkm"; mkdir -p "$S"
 git -C "$MESA_GIT" archive "$BASE" | tar -x -C "$S"
 
 # Headers: NVK compiles against the 610 open kernel module headers with the 620 nvos.h change applied.
-# 620.73.04 ships the NUMA-node nvos.h change natively (ogkm-nvos-620.patch detects reversed there), so it is
+# 620.85.02 ships the NUMA-node nvos.h change natively (ogkm-nvos-620.patch detects reversed there), so it is
 # skipped whenever the definitions are already present; older ogkm trees still need it.
 cp -R "$OGKM" "$OUT/ogkm"
 if ! grep -q NVOS02_FLAGS_NUMA_NODE_VALID "$OUT/ogkm/src/common/sdk/nvidia/inc/nvos.h"; then

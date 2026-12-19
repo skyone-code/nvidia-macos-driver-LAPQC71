@@ -1,5 +1,20 @@
 # Changelog
 
+## 3.4.6 (LAPQC71 fork)
+
+### New
+- Turing VP8 hardware decode in `libnvencvt`.
+
+### Fixed
+- Turing dynamic shared memory above 48 KB (up to 64 KB) no longer hangs with `VK_TIMEOUT` / Xid 13.
+- Turing inter-kernel synchronization uses GDQ and 64-bit sync2 storage barriers instead of the previous serializing path.
+
+### Changed
+- Kernel and display base upgraded to NVIDIA open GPU kernel modules 620.85.02; GSP firmware and microcode pinned to 620.85.02.
+- Graphics stack upgraded to Mesa/NVK 26.3.2; NVK rebuilt against the 620.85.02 header tree.
+- Metal plugin, `libnvencvt`, `nvmtl-boost` and the DLSS/NGX and firmware fetch scripts updated to 620.85.02.
+- All four kexts, both NVAccel slices, the plugin, the NVK renderer and `VERSION` carry 3.4.6.
+
 ## 3.4.2 (LAPQC71 fork)
 
 ### New

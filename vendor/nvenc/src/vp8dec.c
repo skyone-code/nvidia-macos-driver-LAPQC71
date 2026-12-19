@@ -48,7 +48,7 @@ int vp8_parse_header(const uint8_t *buf, size_t len, Vp8Header *h)
         h->width = (buf[6] | buf[7] << 8) & 0x3fff; h->height = (buf[8] | buf[9] << 8) & 0x3fff;
         off = 10;
     }
-    if (off + (size_t)h->first_part_size > len) return -1;
+    if (h->version > 3 || h->first_part_size <= 0 || off + (size_t)h->first_part_size > len) return -1;
     Bd b; bd_init(&b, buf + off, (size_t)h->first_part_size);
     if (h->key) { L(&b, 1); L(&b, 1); }                         // color_space, clamping_type
     h->segmentation = (int)L(&b, 1);
@@ -116,7 +116,7 @@ void vp8dec_release(Vp8Dec *d, int surf) { if (surf >= 0 && surf < VP8_SURFACES)
 void vp8dec_read_nv12(Vp8Dec *d, int surf, uint8_t *y, size_t ystride, uint8_t *uv, size_t uvstride, unsigned w, unsigned h)
 {
     nvenc_in_untile_plane(y, ystride, d->luma[surf].cpu, w, h, d->pitch);
-    nvenc_in_untile_plane(uv, uvstride, d->chroma[surf].cpu, w, (h + 1) / 2, d->pitch);
+    nvenc_in_untile_plane(uv, uvstride, d->chroma[surf].cpu, ((w + 1) / 2) * 2, (h + 1) / 2, d->pitch);
 }
 
 void vp8dec_read_i420(Vp8Dec *d, int surf, uint8_t *dst, unsigned w, unsigned h)
@@ -144,7 +144,12 @@ int vp8dec_frame(Vp8Dec *d, const uint8_t *buf, size_t len)
 {
     Vp8Header *h = &d->h;
     if (vp8_parse_header(buf, len, h)) { fprintf(stderr, "vp8dec: bad frame header\n"); return -1; }
-    if (h->key) { d->width = h->width; d->height = h->height; }
+    if (h->key) {
+        if (h->width <= 0 || h->height <= 0 || h->width > 4096 || h->height > 4096) {
+            fprintf(stderr, "vp8dec: invalid picture size %dx%d\n", h->width, h->height); return -1;
+        }
+        d->width = h->width; d->height = h->height;
+    }
     else if (d->last < 0) return 0;                             // no key frame yet
     if ((unsigned)d->width > d->maxW || (unsigned)d->height > d->maxH) { fprintf(stderr, "vp8dec: %dx%d is larger than the session\n", d->width, d->height); return -1; }
     const int surf = free_surface(d);

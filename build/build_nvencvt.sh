@@ -23,7 +23,7 @@ ssh "$H" "set -e; cd $HDR
     [ -d \$d/.git ] || { git clone -q --filter=blob:none --no-checkout \$u \$d; [ \$# -gt 0 ] && git -C \$d sparse-checkout set \$@; }
     git -C \$d fetch -q --tags origin; git -C \$d checkout -q \$r
   }
-  fetch ogkm https://github.com/NVIDIA/open-gpu-kernel-modules.git 610.57.04 src/common/sdk/nvidia/inc src/nvidia/arch/nvalloc/unix/include
+  fetch ogkm https://github.com/NVIDIA/open-gpu-kernel-modules.git 620.85.02 src/common/sdk/nvidia/inc src/nvidia/arch/nvalloc/unix/include
   fetch ogd https://github.com/NVIDIA/open-gpu-doc.git 9fdf5c4062007929d9f4e6cbad9c9771fe61b880 classes/video
   mkdir -p webkit-spi
   for f in CMBaseObjectSPI.h VTVideoDecoderSPI.h; do

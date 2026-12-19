@@ -2,7 +2,7 @@ from pathlib import Path
 import shlex,subprocess,hashlib,json
 import argparse
 parser=argparse.ArgumentParser(description="Compile the paired NVIDIA 610 display completion archive without modifying the original archive.")
-parser.add_argument('--vendor',type=Path,required=True,help='NVIDIA 610.57.04 src/nvidia-modeset directory with existing Darwin compile commands')
+parser.add_argument('--vendor',type=Path,required=True,help='NVIDIA 620.85.02 src/nvidia-modeset directory with existing Darwin compile commands')
 parser.add_argument('--output',type=Path,required=True,help='Empty owned output directory')
 a=parser.parse_args();home=Path.home();vendor=a.vendor.resolve();base=a.output.resolve()
 if base.exists() and any(base.iterdir()):raise SystemExit('Output directory must be empty')
@@ -30,7 +30,7 @@ for rel,patches in sources:
     subprocess.run(['ar','r',str(archive),str(obj)],check=True)
     built+=[src,obj]
 metadata=base/'g_nvid_string.c'
-metadata.write_text('const char NV_KMS_ID[] = "nvidia id: NVIDIA UNIX Open Kernel Module for x86_64 610.57.04 Release Build (NullMoth Systems)";\nconst char *const pNV_KMS_ID = NV_KMS_ID + 11;\n')
+metadata.write_text('const char NV_KMS_ID[] = "nvidia id: NVIDIA UNIX Open Kernel Module for x86_64 620.85.02 Release Build (NullMoth Systems)";\nconst char *const pNV_KMS_ID = NV_KMS_ID + 11;\n')
 line=next(x for x in lines if ' -c _out/Darwin_x86_64/g_nvid_string.c ' in x)
 args=shlex.split(line.split(' && ')[0])
 for flag,val in [('-c',metadata),('-o',base/'g_nvid_string.o'),('-MF',base/'g_nvid_string.d'),('-MT',base/'g_nvid_string.o')]:args[args.index(flag)+1]=str(val)

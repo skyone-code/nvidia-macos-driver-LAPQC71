@@ -9,12 +9,12 @@
 # records it, and a tree with uncommitted changes is refused.
 #
 # Where the build Mac keeps what is not in this tree (set NULLMOTH_BUILD_ROOT, or each one):
-#   NM_OGKM620           NVIDIA open-gpu-kernel-modules 620.73.04 with the RM core and NVKMS archives built
-#                        (build_rm620.sh, build_kms620.sh)                   default $NULLMOTH_BUILD_ROOT/build/rm620/ogkm-620.73.04
+#   NM_OGKM620           NVIDIA open-gpu-kernel-modules 620.85.02 with the RM core and NVKMS archives built
+#                        (build_rm620.sh, build_kms620.sh)                   default $NULLMOTH_BUILD_ROOT/build/rm620/ogkm-620.85.02
 #   NM_OGKM620_PRISTINE  the same release, untouched (the patch chain is checked against it)
-#                                                                            default .../build/ogkm620/open-gpu-kernel-modules-620.73.04
-#   NM_OGKM610           open-gpu-kernel-modules 610.57.04 (headers NVK is built against)
-#                                                                            default .../build/ogkm620/open-gpu-kernel-modules-610.57.04
+#                                                                            default .../build/ogkm620/open-gpu-kernel-modules-620.85.02
+#   NM_OGKM610           NVK compatibility header tree (patched copy of the 620.85.02 headers, legacy variable name)
+#                                                                            default .../build/ogkm620/nvk-headers
 #   NM_MESA_GIT          a Mesa git clone holding nvk/MESA_BASE              default .../build/gpu-src/mesa
 #   NM_LILU_DEBUG_KEXT, NM_VIRTUALSMC_SRC, NM_MACKERNELSDK   the Lilu DEBUG kext, the VirtualSMC source and MacKernelSDK
 #                        at the commits the EFI's VirtualSMC set is built from; with all three set the keyboard backlight
@@ -25,9 +25,9 @@ set -uo pipefail
 OUT=${1:?out dir}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 R=${NULLMOTH_BUILD_ROOT:-}
-OGKM=${NM_OGKM620:-$R/build/rm620/ogkm-620.73.04}
-PRISTINE=${NM_OGKM620_PRISTINE:-$R/build/ogkm620/open-gpu-kernel-modules-620.73.04}
-OGKM610=${NM_OGKM610:-$R/build/ogkm620/open-gpu-kernel-modules-610.57.04}
+OGKM=${NM_OGKM620:-$R/build/rm620/ogkm-620.85.02}
+PRISTINE=${NM_OGKM620_PRISTINE:-$R/build/ogkm620/open-gpu-kernel-modules-620.85.02}
+OGKM610=${NM_OGKM610:-$R/build/ogkm620/nvk-headers}
 MESA=${NM_MESA_GIT:-$R/build/gpu-src/mesa}
 STEPS=${STEPS:-nvrm fb accel agdc nmsmn nmkbl nmhda efizip airdis dlss nvk boost vulkan}
 for d in "$OGKM/src/nvidia" "$PRISTINE/src/nvidia" "$OGKM610/src/common" "$MESA/.git"; do

@@ -1,14 +1,14 @@
 #!/bin/bash
 # fw_fetch.sh --dest DIR [--run FILE] [--installed DIR]
 #
-# Puts the GSP firmware for the NVIDIA 620.73.04 driver under DIR/nvidia/620.73.04/ without the package carrying it.
+# Puts the GSP firmware for the NVIDIA 620.85.02 driver under DIR/nvidia/620.85.02/ without the package carrying it.
 # The files are NVIDIA's, unmodified, taken from NVIDIA's own Linux driver package (the same pinned .run that
 # dlss_fetch.sh reads), and every file is checked against a pinned SHA-256 before it is accepted.
 #
 # Order of sources, first that works:
 #   1. --installed DIR (default /Library/NullMoth/nvfw): an earlier install whose four files all match the pins is reused,
 #      so an update or a re-install with no network changes nothing.
-#   2. --run FILE: a copy of NVIDIA-Linux-x86_64-620.73.04.run the user already downloaded (checked against its pin).
+#   2. --run FILE: a copy of NVIDIA-Linux-x86_64-620.85.02.run the user already downloaded (checked against its pin).
 #   3. a download of that .run from download.nvidia.com (about 550 MB; only the four firmware files are kept).
 #
 # Exit 0 and the line "FW_OK <dir>" when DIR holds all four verified files. Any other outcome exits 1 after printing why
@@ -19,17 +19,17 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 # ---- pins (keep URL_RUN / SHA_RUN equal to dlss_fetch.sh; tools/test_fw_fetch.py checks that) -----------------------
-VER=620.73.04
+VER=620.85.02
 URL_RUN="https://download.nvidia.com/XFree86/Linux-x86_64/$VER/NVIDIA-Linux-x86_64-$VER.run"
-SHA_RUN=b5f2e2d5da8435b32539304015b89bf7eb22fe0aec8cd6905b7a6e8a9f9b8f1b
+SHA_RUN=7e4d8a1e690ca3d4b9bd5650d19450b864ef970eb4d0a8b3a74dfcb84395e534
 # member in the .run -> SHA-256 of the file
 FW_MEMBERS="firmware/gsp_tu10x.bin firmware/gsp_ga10x.bin firmware/ucodes_tu10x.bin firmware/ucodes_ga10x.bin"
 fw_sha() {
   case "$1" in
-    gsp_tu10x.bin)    echo 29e794f2826c441390a24d92b65476e18000e256a036b075a98b14002fc4693d;;
-    gsp_ga10x.bin)    echo db14c665049472a75bc2f1f1ba8f96345da76188aa9debc287c694445a3f19f2;;
-    ucodes_tu10x.bin) echo ea49202bbab8edd513d532d6b6c5ca1d88475311fb224e0ac9bdba61035060b5;;
-    ucodes_ga10x.bin) echo bbd68cb1b51f074e2d91107ed3dd10e813bbeadc6947859690f92331625cf58c;;
+    gsp_tu10x.bin)    echo ee3b9fef8ecde17587c825d92cc12a9f920fa7f26a64df34ecd3f47cfa0c4f71;;
+    gsp_ga10x.bin)    echo 2da65872affcb63ff5e72277e56aef1ccb879112c94c9dbade924690caf8e422;;
+    ucodes_tu10x.bin) echo a6446051dabda54b14bb96da08cfe6988fa35bf6b0b0442679da932818df421a;;
+    ucodes_ga10x.bin) echo 2104976ffcb0104362fd0c2b7738bb1a5c5ad17e3903adcf05f1609906a92b64;;
     *) echo none;;
   esac
 }
