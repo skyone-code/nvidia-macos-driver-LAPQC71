@@ -3961,6 +3961,12 @@ static bool conv_igemm_dx_try(cudnnHandle_t handle,
   const unsigned int grid_x = (unsigned int)conv_ceil_div(M, 64);
   const unsigned int grid_y = (unsigned int)conv_ceil_div(p.dx_c, 64);
   const unsigned int grid_z = (unsigned int)p.n;
+  /* Tiny stride-2 3x3 transposed-conv jobs underfill the tiled kernel; keep
+   * the existing fallback for them (e.g. RMVPE decoder ConvTranspose2d). */
+  if (!one_d && fh == 3 && fw == 3 &&
+      conv->stride[0] == 2 && conv->stride[1] == 2 &&
+      (uint64_t)xd->n * xd->c * xd->h * xd->w <= (1u << 16))
+    return false;
   void *args[] = {&p};
   CUresult result = cuLaunchKernel(
       function, grid_x, grid_y, grid_z, block, 1, 1, 0,
