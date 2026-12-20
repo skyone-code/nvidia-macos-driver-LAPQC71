@@ -40,6 +40,8 @@ mkdir -p "$(dirname "$OUTPUT")"
 
 "$CLANG" --cuda-device-only --cuda-gpu-arch=sm_$SM -nocudainc -nocudalib \
     '-D__global__=__attribute__((global))' \
+    '-D__device__=__attribute__((device))' \
+    '-D__forceinline__=inline __attribute__((always_inline))' \
     -include __clang_cuda_builtin_vars.h -I "$SCRIPT_DIR" \
     -O2 -ffp-contract=off -S -emit-llvm "$SOURCE" -o "$TEMP_DIR/device.ll"
 "$LLC" -march=nvptx64 -mcpu=sm_$SM -mattr=+ptx$PTXVER -O=2 \

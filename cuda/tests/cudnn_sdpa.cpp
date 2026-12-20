@@ -27,7 +27,7 @@ void *cudnn_dlhandle = nullptr;
 namespace {
 using Shape = std::array<int64_t, 4>;
 enum Role { Q, K, V, O, STATS, SCALE, SEQ_Q, SEQ_KV, MAX, SUM_EXP, SEED, OFFSET, RNG_DUMP, ROLE_COUNT };
-constexpr int B = 2, H = 4, HK = 1, HV = 2, SQ = 5, SK = 257, D = 32;
+constexpr int B = 2, H = 4, HK = 1, HV = 2, SQ = 5, SK = 257, D = 64;
 constexpr int guard = 32;
 constexpr unsigned char canary = 0xa5;
 
@@ -1025,8 +1025,8 @@ void run_frontend(const Session &session, Data &data, fe::DataType_t type,
     check(graph.validate());
     check(graph.build_operation_graph(session.handle));
     check(graph.create_execution_plans({fe::HeurMode_t::A}));
-    check(graph.check_support());
-    check(graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE));
+    check(graph.check_support(handle.value));
+    check(graph.build_plans(handle.value, fe::BuildPlanPolicy_t::HEURISTICS_CHOICE, false));
     int64_t bytes = 0;
     check(graph.get_workspace_size(bytes));
     if (!data.bias_enabled && !data.sink_enabled)
@@ -1132,8 +1132,8 @@ void run_frontend_backward(const Session &session, Data &data, Gradients &gradie
     check(graph.validate());
     check(graph.build_operation_graph(session.handle));
     check(graph.create_execution_plans({fe::HeurMode_t::A}));
-    check(graph.check_support());
-    check(graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE));
+    check(graph.check_support(handle.value));
+    check(graph.build_plans(handle.value, fe::BuildPlanPolicy_t::HEURISTICS_CHOICE, false));
     int64_t bytes = 0;
     check(graph.get_workspace_size(bytes));
     Buffer workspace((size_t)bytes);
@@ -1208,6 +1208,14 @@ int main() {
         Data half(CUDNN_DATA_HALF, 40, 0.015625f, true, true, false, true, false, {false, 3, 0}, {213, 2});
         Gradients half_gradients(half, false);
         run_backend(session, half, &half_gradients);
+        /* head_dim=64 f16 backward: dense and full-causal (left bound >= SK). */
+        Data half_dense(CUDNN_DATA_HALF, 64, 0.015625f, true, true, false, true);
+        Gradients half_dense_gradients(half_dense, false);
+        run_backend(session, half_dense, &half_dense_gradients);
+        Data half_causal(CUDNN_DATA_HALF, 64, 0.015625f, true, false, false, true, false,
+                         {false, SK, 0});
+        Gradients half_causal_gradients(half_causal, false);
+        run_backend(session, half_causal, &half_causal_gradients);
         Data bf16(CUDNN_DATA_BFLOAT16, 144, 0.0078125f, true, true, false, true, false, {true, 129, 0}, {213, 2});
         Gradients bf16_gradients(bf16, true);
         run_backend(session, bf16, &bf16_gradients);

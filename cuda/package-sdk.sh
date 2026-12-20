@@ -1335,6 +1335,8 @@ copy_source cuda/kernels/cudnn/README.md cuda/kernels/cudnn/README.md
 copy_source cuda/kernels/cudnn/build_cubin.sh cuda/kernels/cudnn/build_cubin.sh 755
 copy_source cuda/kernels/cudnn/build_ptx.sh cuda/kernels/cudnn/build_ptx.sh 755
 copy_source cuda/kernels/cudnn/conv2d_f32.cu cuda/kernels/cudnn/conv2d_f32.cu
+copy_source cuda/kernels/cudnn/conv_igemm_abi.h cuda/kernels/cudnn/conv_igemm_abi.h
+copy_source cuda/kernels/cudnn/conv_igemm_ext.cuh cuda/kernels/cudnn/conv_igemm_ext.cuh
 copy_source cuda/kernels/cudnn/conv2d_f32.ptx cuda/kernels/cudnn/conv2d_f32.ptx
 copy_source cuda/kernels/cudnn/conv2d_f32.sm_86.cubin cuda/kernels/cudnn/conv2d_f32.sm_86.cubin
 copy_source cuda/kernels/cudnn/conv2d_f32_abi.h cuda/kernels/cudnn/conv2d_f32_abi.h

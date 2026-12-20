@@ -107,7 +107,9 @@ route_table_dump(void)
 #define CUBLASLT_GEMM64_CUBIN_FILE "gemm64.sm_" NVK_CUDA_BUNDLED_SM_STRING ".cubin"
 #define CUBLASLT_GEMM_HMMA64_TILE_N 64u
 #define CUBLASLT_GEMM_HMMA64_BLOCK 256u
-/* Wide tile only pays off once grid.y still covers the SMs. */
+/* Wide tile only pays off once grid.y still covers the SMs.
+ * 2070S Max-Q f16 narrow-N sweep: 128x64 beats 128x128 at n=64/128
+ * (1024x64x512: 0.249 ms vs 0.375 ms), n=512 ties, so keep threshold 1024. */
 #define CUBLASLT_GEMM_HMMA_WIDE_MIN_N 1024u
 /* Third tier: 256x128 tile, 1024 threads, ships as its own image
  * (30 KiB static shared). Only pays off once n is large enough that

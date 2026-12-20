@@ -1011,3 +1011,5 @@ extern "C" __global__ void __attribute__((launch_bounds(256))) nvk_conv1d_igemm_
   DX_STORE(7, 0, acc70); DX_STORE(7, 1, acc71); DX_STORE(7, 2, acc72); DX_STORE(7, 3, acc73);
 #undef DX_STORE
 }
+
+#include "conv_igemm_ext.cuh"

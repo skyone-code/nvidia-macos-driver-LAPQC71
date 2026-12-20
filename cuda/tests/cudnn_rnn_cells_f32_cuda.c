@@ -748,6 +748,10 @@ int main(void) {
              packed);
     run_case(CUDNN_GRU, CUDNN_RNN_ALGO_STANDARD, 1, 1, "GRU 1-layer uni", 1,
              packed);
+    run_case(CUDNN_GRU, CUDNN_RNN_ALGO_PERSIST_STATIC_SMALL_H, 2, 2,
+             "GRU 2-layer bi", 1, packed);
+    run_case(CUDNN_GRU, CUDNN_RNN_ALGO_STANDARD, 2, 2, "GRU 2-layer bi", 1,
+             packed);
     run_case(CUDNN_RNN_TANH, CUDNN_RNN_ALGO_PERSIST_STATIC, 1, 2,
              "TANH 1-layer bi", 1, packed);
     run_case(CUDNN_RNN_RELU, CUDNN_RNN_ALGO_STANDARD, 2, 2, "RELU 2-layer bi",

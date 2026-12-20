@@ -282,6 +282,151 @@ extern "C" __global__ void nvk_cufft_extract_real(
     output[index] = input[index].x;
 }
 
+/* Single-kernel shared-memory real FFT for audio-sized power-of-two lengths.
+ * One block handles one batch row, so STFT/ISTFT frames avoid the multi-kernel
+ * bit-reverse + log2(N) radix passes and their global-memory round trips. */
+#define NVK_CUFFT_SMALL_MAX_LENGTH 2048u
+#define NVK_CUFFT_SMALL_BLOCK 256u
+
+static __device__ uint32_t small_fft_log2(uint32_t length)
+{
+    uint32_t stages = 0;
+    for (uint32_t value = length; value > 1u; value >>= 1u)
+        ++stages;
+    return stages;
+}
+
+static __device__ void small_fft_in_place(float *stage_r, float *stage_i,
+                                          const float *root_r,
+                                          const float *root_i,
+                                          uint32_t length, uint32_t stages,
+                                          uint32_t inverse, uint32_t tid,
+                                          uint32_t threads)
+{
+    __syncthreads();
+    uint32_t half_shift = 0;
+    for (uint32_t span = 2u; span <= length; span <<= 1u, ++half_shift) {
+        const uint32_t half_span = span >> 1u;
+        const uint32_t half_mask = half_span - 1u;
+        const uint32_t root_shift = stages - half_shift - 1u;
+        for (uint32_t j = tid; j < (length >> 1u); j += threads) {
+            const uint32_t offset = j & half_mask;
+            const uint32_t lower = ((j & ~half_mask) << 1u) + offset;
+            const uint32_t upper = lower + half_span;
+            const uint32_t root_index = offset << root_shift;
+            float wr = root_r[root_index];
+            float wi = root_i[root_index];
+            if (inverse)
+                wi = -wi;
+            const float lr = stage_r[lower];
+            const float li = stage_i[lower];
+            const float ur = stage_r[upper];
+            const float ui = stage_i[upper];
+            const float tr = ur * wr - ui * wi;
+            const float ti = ur * wi + ui * wr;
+            stage_r[lower] = lr + tr;
+            stage_i[lower] = li + ti;
+            stage_r[upper] = lr - tr;
+            stage_i[upper] = li - ti;
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void nvk_cufft_small_r2c(
+    const float *input,
+    nvk_cufft_complex *output,
+    const nvk_cufft_complex *roots,
+    uint32_t length,
+    uint32_t batch_count,
+    uint32_t real_stride,
+    uint32_t spec_stride)
+{
+    __attribute__((shared)) float stage_r[NVK_CUFFT_SMALL_MAX_LENGTH];
+    __attribute__((shared)) float stage_i[NVK_CUFFT_SMALL_MAX_LENGTH];
+    __attribute__((shared)) float root_r[NVK_CUFFT_SMALL_MAX_LENGTH / 2u];
+    __attribute__((shared)) float root_i[NVK_CUFFT_SMALL_MAX_LENGTH / 2u];
+    const uint32_t batch = (uint32_t)blockIdx.x;
+    if (batch >= batch_count || length < 2u ||
+        length > NVK_CUFFT_SMALL_MAX_LENGTH ||
+        (length & (length - 1u)) != 0u)
+        return;
+    const uint32_t tid = (uint32_t)threadIdx.x;
+    const uint32_t threads = (uint32_t)blockDim.x;
+    const uint32_t stages = small_fft_log2(length);
+    const uint32_t half_roots = length >> 1u;
+    for (uint32_t k = tid; k < half_roots; k += threads) {
+        root_r[k] = roots[k].x;
+        root_i[k] = roots[k].y;
+    }
+    const float *row = input + (uint64_t)batch * real_stride;
+    for (uint32_t i = tid; i < length; i += threads) {
+        const uint32_t reversed = reverse_bits(i, stages);
+        stage_r[reversed] = row[i];
+        stage_i[reversed] = 0.0f;
+    }
+    small_fft_in_place(stage_r, stage_i, root_r, root_i, length, stages,
+                       0u, tid, threads);
+    const uint32_t half = length / 2u + 1u;
+    nvk_cufft_complex *out = output + (uint64_t)batch * spec_stride;
+    for (uint32_t k = tid; k < half; k += threads) {
+        nvk_cufft_complex value;
+        value.x = stage_r[k];
+        value.y = stage_i[k];
+        out[k] = value;
+    }
+}
+
+extern "C" __global__ void nvk_cufft_small_c2r(
+    const nvk_cufft_complex *input,
+    float *output,
+    const nvk_cufft_complex *roots,
+    uint32_t length,
+    uint32_t batch_count,
+    uint32_t spec_stride,
+    uint32_t real_stride)
+{
+    __attribute__((shared)) float stage_r[NVK_CUFFT_SMALL_MAX_LENGTH];
+    __attribute__((shared)) float stage_i[NVK_CUFFT_SMALL_MAX_LENGTH];
+    __attribute__((shared)) float root_r[NVK_CUFFT_SMALL_MAX_LENGTH / 2u];
+    __attribute__((shared)) float root_i[NVK_CUFFT_SMALL_MAX_LENGTH / 2u];
+    const uint32_t batch = (uint32_t)blockIdx.x;
+    if (batch >= batch_count || length < 2u ||
+        length > NVK_CUFFT_SMALL_MAX_LENGTH ||
+        (length & (length - 1u)) != 0u)
+        return;
+    const uint32_t tid = (uint32_t)threadIdx.x;
+    const uint32_t threads = (uint32_t)blockDim.x;
+    const uint32_t stages = small_fft_log2(length);
+    const uint32_t half_roots = length >> 1u;
+    for (uint32_t k = tid; k < half_roots; k += threads) {
+        root_r[k] = roots[k].x;
+        root_i[k] = roots[k].y;
+    }
+    const uint32_t half = length / 2u + 1u;
+    const nvk_cufft_complex *in = input + (uint64_t)batch * spec_stride;
+    for (uint32_t i = tid; i < length; i += threads) {
+        float ir, ii;
+        if (i < half) {
+            nvk_cufft_complex value = in[i];
+            ir = value.x;
+            ii = value.y;
+        } else {
+            nvk_cufft_complex value = in[length - i];
+            ir = value.x;
+            ii = -value.y;
+        }
+        const uint32_t reversed = reverse_bits(i, stages);
+        stage_r[reversed] = ir;
+        stage_i[reversed] = ii;
+    }
+    small_fft_in_place(stage_r, stage_i, root_r, root_i, length, stages,
+                       1u, tid, threads);
+    float *row = output + (uint64_t)batch * real_stride;
+    for (uint32_t i = tid; i < length; i += threads)
+        row[i] = stage_r[i];
+}
+
 static __device__ nvk_cufft_double_complex double_complex_add(
     nvk_cufft_double_complex left,
     nvk_cufft_double_complex right)

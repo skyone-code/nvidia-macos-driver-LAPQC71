@@ -131,6 +131,8 @@ struct nvk_cufft_plan {
     CUfunction expand_hermitian;
     CUfunction expand_hermitian3d;
     CUfunction extract_real;
+    CUfunction small_r2c;
+    CUfunction small_c2r;
     CUfunction bit_reverse_z;
     CUfunction radix2_stage_z;
     CUfunction dft_fallback_z;
@@ -652,6 +654,13 @@ static CUresult resolve_functions(struct nvk_cufft_plan *plan)
         if (result != CUDA_SUCCESS)
             return result;
     }
+    /* Optional fast-path entry points: keep older cubins loadable. */
+    if (cuModuleGetFunction(&plan->small_r2c, plan->module,
+                            "nvk_cufft_small_r2c") != CUDA_SUCCESS)
+        plan->small_r2c = NULL;
+    if (cuModuleGetFunction(&plan->small_c2r, plan->module,
+                            "nvk_cufft_small_c2r") != CUDA_SUCCESS)
+        plan->small_c2r = NULL;
     return CUDA_SUCCESS;
 }
 
@@ -829,6 +838,44 @@ static cufftResult launch_extract_real(struct nvk_cufft_plan *plan,
     return launch_kernel(plan, plan->double_precision
                                   ? plan->extract_real_z : plan->extract_real,
                          (uint32_t)((uint64_t)length * batch), parameters);
+}
+
+static bool small_real_fft_available(const struct nvk_cufft_plan *plan)
+{
+    if (plan->advanced_layout || plan->double_precision ||
+        plan->rank != 1 || plan->length < 64 || plan->length > 2048 ||
+        plan->batch <= 0)
+        return false;
+    if ((((uint32_t)plan->length &
+          ((uint32_t)plan->length - 1u)) != 0u))
+        return false;
+    const char *disabled = getenv("NVK_CUFFT_SMALL_FFT");
+    if (disabled && disabled[0] == '0' && disabled[1] == '\0')
+        return false;
+    return true;
+}
+
+static cufftResult launch_small_real(struct nvk_cufft_plan *plan,
+                                     CUfunction function,
+                                     CUdeviceptr input,
+                                     CUdeviceptr output,
+                                     uint32_t first_stride,
+                                     uint32_t second_stride)
+{
+    if (!function)
+        return CUFFT_NOT_SUPPORTED;
+    CUdeviceptr input_arg = input;
+    CUdeviceptr output_arg = output;
+    CUdeviceptr roots_arg = plan->roots;
+    uint32_t length = (uint32_t)plan->length;
+    uint32_t batch = (uint32_t)plan->batch;
+    void *parameters[] = {&input_arg, &output_arg, &roots_arg, &length,
+                          &batch, &first_stride, &second_stride};
+    const uint32_t threads = plan->length <= 128
+        ? 64u : (plan->length <= 512 ? 256u : 512u);
+    CUresult result = cuLaunchKernel(function, batch, 1, 1, threads, 1, 1, 0,
+                                     (CUstream)plan->stream, parameters, NULL);
+    return map_driver_error(result);
 }
 
 /* Read full-complex values from scratch[0], perform the planned transform,
@@ -2713,6 +2760,17 @@ static cufftResult execute_real_to_complex(cufftHandle id,
                                     output, output_span))
         return CUFFT_INVALID_VALUE;
 
+    if (small_real_fft_available(plan)) {
+        const uint32_t real_stride = in_place
+            ? (uint32_t)(2u * half) : (uint32_t)plan->length;
+        status = launch_small_real(plan, plan->small_r2c,
+                                   (CUdeviceptr)(uintptr_t)input,
+                                   (CUdeviceptr)(uintptr_t)output,
+                                   real_stride, (uint32_t)half);
+        if (status != CUFFT_NOT_SUPPORTED)
+            return status;
+    }
+
     CUdeviceptr real_input = (CUdeviceptr)(uintptr_t)input;
     if (plan->advanced_layout) {
         status = copy_layout_to_dense(plan, plan->real_scratch, real_input,
@@ -2980,6 +3038,17 @@ static cufftResult execute_complex_to_real(cufftHandle id,
         return status;
     if (!in_place && ranges_overlap(input, input_span, output, output_span))
         return CUFFT_INVALID_VALUE;
+
+    if (small_real_fft_available(plan)) {
+        const uint32_t real_stride = in_place
+            ? (uint32_t)(2u * half) : (uint32_t)plan->length;
+        status = launch_small_real(plan, plan->small_c2r,
+                                   (CUdeviceptr)(uintptr_t)input,
+                                   (CUdeviceptr)(uintptr_t)output,
+                                   (uint32_t)half, real_stride);
+        if (status != CUFFT_NOT_SUPPORTED)
+            return status;
+    }
 
     CUdeviceptr complex_input = (CUdeviceptr)(uintptr_t)input;
     if (plan->advanced_layout) {

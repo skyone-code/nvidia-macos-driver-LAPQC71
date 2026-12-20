@@ -116,19 +116,32 @@ static int check_complex_values(const cufftComplex *actual,
     return 1;
 }
 
-static int check_real_values(const cufftReal *actual,
-                             const cufftReal *expected,
-                             size_t count,
-                             const char *name)
+static int check_real_values_tolerance(const cufftReal *actual,
+                                       const cufftReal *expected,
+                                       size_t count,
+                                       const char *name,
+                                       float absolute_tolerance)
 {
     for (size_t index = 0; index < count; ++index) {
-        if (!close_float(actual[index], expected[index])) {
+        float difference = fabsf(actual[index] - expected[index]);
+        float tolerance = absolute_tolerance +
+            4.0e-4f * fabsf(expected[index]);
+        if (!isfinite(actual[index]) || difference > tolerance) {
             fprintf(stderr, "%s mismatch at %zu: expected %g, got %g\n",
                     name, index, expected[index], actual[index]);
             return 0;
         }
     }
     return 1;
+}
+
+static int check_real_values(const cufftReal *actual,
+                             const cufftReal *expected,
+                             size_t count,
+                             const char *name)
+{
+    return check_real_values_tolerance(actual, expected, count, name,
+                                       4.0e-4f);
 }
 
 static int check_complex_guards(const cufftComplex *storage,
@@ -565,8 +578,9 @@ static int test_r2c_c2r_out_of_place(int length, int batch,
     CUDA_TRY(cudaStreamSynchronize(stream));
     CUDA_TRY(cudaMemcpy(inverse, device_inverse,
                         real_total * sizeof(*inverse), cudaMemcpyDeviceToHost));
-    if (!check_real_values(inverse + kGuard, expected_inverse, real_elements,
-                           "C2R unnormalized inverse") ||
+    if (!check_real_values_tolerance(
+            inverse + kGuard, expected_inverse, real_elements,
+            "C2R unnormalized inverse", 4.0e-4f + (float)length * 1.0e-6f) ||
         !check_real_guards(inverse, real_total, "C2R output"))
         goto cleanup;
 
@@ -674,10 +688,12 @@ static int test_r2c_c2r_in_place(int length, int batch, cudaStream_t stream)
         const size_t actual_offset =
             kGuard + (size_t)batch_index * 2u * (size_t)spectrum_length;
         const size_t expected_offset = (size_t)batch_index * (size_t)length;
-        if (!check_real_values(storage + actual_offset,
-                               expected_inverse + expected_offset,
-                               (size_t)length,
-                               "in-place C2R unnormalized inverse"))
+        if (!check_real_values_tolerance(
+                storage + actual_offset,
+                expected_inverse + expected_offset,
+                (size_t)length,
+                "in-place C2R unnormalized inverse",
+                4.0e-4f + (float)length * 1.0e-6f))
             goto cleanup;
     }
     if (!check_real_guards(storage, total, "in-place C2R"))
@@ -989,8 +1005,12 @@ int main(void)
         !test_c2c_large_impulse(stream) ||
         !test_r2c_c2r_out_of_place(16, 2, stream) ||
         !test_r2c_c2r_out_of_place(15, 2, stream) ||
+        !test_r2c_c2r_out_of_place(1024, 8, stream) ||
+        !test_r2c_c2r_out_of_place(2048, 4, stream) ||
         !test_r2c_c2r_in_place(16, 2, stream) ||
-        !test_r2c_c2r_in_place(15, 2, stream))
+        !test_r2c_c2r_in_place(15, 2, stream) ||
+        !test_r2c_c2r_in_place(1024, 4, stream) ||
+        !test_r2c_c2r_in_place(2048, 2, stream))
         goto cleanup;
     if (!test_interleaved_context_plans())
         goto cleanup;

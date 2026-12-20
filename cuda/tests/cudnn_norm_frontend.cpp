@@ -266,8 +266,8 @@ void run_norm_case(Handle &handle, NormKind kind, cudnnDataType_t type, const Ca
     check(graph.validate());
     check(graph.build_operation_graph(handle.value));
     check(graph.create_execution_plans({fe::HeurMode_t::A, fe::HeurMode_t::FALLBACK}));
-    check(graph.check_support());
-    check(graph.build_plans(fe::BuildPlanPolicy_t::HEURISTICS_CHOICE));
+    check(graph.check_support(handle.value));
+    check(graph.build_plans(handle.value, fe::BuildPlanPolicy_t::HEURISTICS_CHOICE, false));
     int64_t workspace_bytes = 0;
     check(graph.get_workspace_size(workspace_bytes));
     if (workspace_bytes < 0) throw std::runtime_error(label + ": negative workspace size");

@@ -16,6 +16,7 @@
 #include "kernels/cudnn/batchnorm_inference_f32_abi.h"
 #include "kernels/cudnn/batchnorm_training_f32_abi.h"
 #include "kernels/cudnn/conv2d_f32_abi.h"
+#include "kernels/cudnn/conv_igemm_abi.h"
 #include "kernels/cudnn/conv3d_abi.h"
 #include "kernels/cudnn/conv_bias_abi.h"
 #include "kernels/cublaslt/gemm_type_codes.h"
@@ -181,6 +182,48 @@ struct cudnnContext {
   CUfunction conv1d_db_ks[4];     /* optional: ksize 特化（3/5/7/11）的双缓冲 1D 融合卷积 */
   CUfunction conv1d_igemm_dx;     /* optional: same for input gradient (ConvTranspose1d) */
   CUfunction conv2d_igemm;        /* optional: 2D fused implicit GEMM (rmvpe's Conv2d stack) */
+  CUfunction conv1d_igemm_f16;    /* optional: HMMA f16 1D implicit GEMM */
+  CUfunction conv1d_igemm_f16_ks[5]; /* optional: f16 1D k=3/5/7/10/11 specializations */
+  CUfunction conv1d_igemm_f16_m32; /* optional: M32 tile f16 1D implicit GEMM */
+  CUfunction conv1d_igemm_f16_m32_ks[5]; /* optional: M32 k=3/5/7/10/11 */
+  CUfunction conv1d_grouped_f16;   /* optional: HMMA f16 grouped 1D implicit GEMM */
+  CUfunction conv2d_igemm_f16;    /* optional: HMMA f16 2D implicit GEMM */
+  CUfunction conv2d_igemm_f16_k1; /* optional: f16 2D 1x1 specialization */
+  CUfunction conv2d_igemm_f16_k3; /* optional: f16 2D 3x3 specialization */
+  CUfunction conv2d_igemm_f16_k7; /* optional: f16 2D 7x7 specialization */
+  CUfunction conv2d_igemm_f16_m128; /* optional: M128 f16 2D implicit GEMM */
+  CUfunction conv2d_igemm_f16_m128_k1;
+  CUfunction conv2d_igemm_f16_m128_k3;
+  CUfunction conv2d_igemm_f16_m128_k7;
+  CUfunction conv2d_igemm_f16_m128_sp4_k3;
+  CUfunction conv2d_igemm_f16_m128_sp8_k3;
+  CUfunction conv2d_igemm_f16_m128_sp16_k3;
+  CUfunction conv2d_igemm_f16_wpack_k3;
+  CUfunction conv2d_igemm_f16_m128_pk3;
+  CUfunction conv2d_igemm_f16_space_k3; /* optional: 16x16 spatial k3 s1 */
+  CUfunction conv2d_igemm_f16_m256;     /* optional: M256 f16 2D implicit GEMM */
+  CUfunction conv2d_igemm_f16_m256_k3;
+  CUfunction conv1d_igemm_bf16;   /* optional: bf16 1D tiled implicit GEMM (FP32 core) */
+  CUfunction conv2d_igemm_bf16;   /* optional: bf16 2D tiled implicit GEMM (FP32 core) */
+  CUfunction conv1d_igemm_dx_f16; /* optional: HMMA f16 ConvTranspose1d input gradient */
+  CUfunction conv1d_igemm_dx_f32; /* optional: f32 batched ConvTranspose1d input gradient */
+  CUfunction conv2d_igemm_dx_f16; /* optional: HMMA f16 ConvTranspose2d input gradient */
+  CUfunction conv2d_igemm_dx_f16_k4; /* optional: f16 ConvTranspose2d k4 specialization */
+  CUfunction conv2d_igemm_dx_f32; /* optional: f32 ConvTranspose2d input gradient */
+  CUfunction conv2d_igemm_dx_bf16; /* optional: bf16 ConvTranspose2d input gradient */
+  CUfunction conv1d_igemm_dw_f16;  /* optional: HMMA f16 1D filter gradient */
+  CUfunction conv2d_igemm_dw_f16;  /* optional: HMMA f16 2D filter gradient */
+  CUfunction conv1d_igemm_dw_f32;  /* optional: tiled f32 1D filter gradient */
+  CUfunction conv2d_igemm_dw_f32;  /* optional: tiled f32 2D filter gradient */
+  CUfunction conv1d_igemm_dw_bf16; /* optional: tiled bf16 1D filter gradient */
+  CUfunction conv2d_igemm_dw_bf16; /* optional: tiled bf16 2D filter gradient */
+  CUfunction conv_dw_bwd_depthwise_f16;  /* depthwise filter gradient */
+  CUfunction conv_dw_bwd_depthwise_f32;
+  CUfunction conv_dw_bwd_depthwise_bf16;
+  CUfunction conv1d_dw_f16;       /* optional: grouped/depthwise 1D f16 */
+  CUfunction conv1d_dw_f32;       /* optional: grouped/depthwise 1D f32 */
+  CUfunction conv2d_dw_f16;       /* optional: grouped/depthwise 2D f16 */
+  CUfunction conv2d_dw_f32;       /* optional: grouped/depthwise 2D f32 */
   CUfunction strided_forward[5];
   CUmodule backward_module;
   CUfunction backward_function;
@@ -235,6 +278,8 @@ struct cudnnContext {
   cublasHandle_t matmul_handle;
   CUdeviceptr conv_scratch;       /* per-handle scratch for the im2col+SGEMM conv path */
   size_t conv_scratch_bytes;
+  CUdeviceptr conv_wpack;         /* per-handle packed f16 k3 weight scratch */
+  size_t conv_wpack_bytes;
   cudaStream_t stream;
   uint32_t *runtime_error_host;
   CUdeviceptr runtime_error_device;
@@ -1396,6 +1441,146 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnCreate(cudnnHandle_t *handle_out) {
     CUfunction ig2 = NULL;
     if (cuModuleGetFunction(&ig2, handle->module, "nvk_conv2d_igemm") == CUDA_SUCCESS)
       handle->conv2d_igemm = ig2;
+    {
+      CUfunction kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv1d_igemm_f16") == CUDA_SUCCESS)
+        handle->conv1d_igemm_f16 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv2d_igemm_f16") == CUDA_SUCCESS)
+        handle->conv2d_igemm_f16 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv2d_igemm_f16_k1") == CUDA_SUCCESS)
+        handle->conv2d_igemm_f16_k1 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv2d_igemm_f16_k3") == CUDA_SUCCESS)
+        handle->conv2d_igemm_f16_k3 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv2d_igemm_f16_k7") == CUDA_SUCCESS)
+        handle->conv2d_igemm_f16_k7 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv2d_igemm_f16_m128") == CUDA_SUCCESS)
+        handle->conv2d_igemm_f16_m128 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv2d_igemm_f16_m128_k1") == CUDA_SUCCESS)
+        handle->conv2d_igemm_f16_m128_k1 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv2d_igemm_f16_m128_k3") == CUDA_SUCCESS)
+        handle->conv2d_igemm_f16_m128_k3 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv2d_igemm_f16_m128_k7") == CUDA_SUCCESS)
+        handle->conv2d_igemm_f16_m128_k7 = kf;
+      if (cuModuleGetFunction(&kf, handle->module,
+                              "nvk_conv2d_igemm_f16_m128_sp4_k3") == CUDA_SUCCESS)
+        handle->conv2d_igemm_f16_m128_sp4_k3 = kf;
+      if (cuModuleGetFunction(&kf, handle->module,
+                              "nvk_conv2d_igemm_f16_m128_sp8_k3") == CUDA_SUCCESS)
+        handle->conv2d_igemm_f16_m128_sp8_k3 = kf;
+      if (cuModuleGetFunction(&kf, handle->module,
+                              "nvk_conv2d_igemm_f16_m128_sp16_k3") == CUDA_SUCCESS)
+        handle->conv2d_igemm_f16_m128_sp16_k3 = kf;
+    if (cuModuleGetFunction(&kf, handle->module,
+                              "nvk_conv2d_f16_wpack_k3") == CUDA_SUCCESS)
+        handle->conv2d_igemm_f16_wpack_k3 = kf;
+    if (cuModuleGetFunction(&kf, handle->module,
+                              "nvk_conv2d_igemm_f16_m128_pk3") == CUDA_SUCCESS)
+        handle->conv2d_igemm_f16_m128_pk3 = kf;
+      if (cuModuleGetFunction(&kf, handle->module,
+                              "nvk_conv2d_igemm_f16_space_k3") == CUDA_SUCCESS)
+        handle->conv2d_igemm_f16_space_k3 = kf;
+      if (cuModuleGetFunction(&kf, handle->module,
+                              "nvk_conv2d_igemm_f16_m256") == CUDA_SUCCESS)
+        handle->conv2d_igemm_f16_m256 = kf;
+      if (cuModuleGetFunction(&kf, handle->module,
+                              "nvk_conv2d_igemm_f16_m256_k3") == CUDA_SUCCESS)
+        handle->conv2d_igemm_f16_m256_k3 = kf;
+      static const char *const f16_ks_names[5] = {
+          "nvk_conv1d_igemm_f16_k3", "nvk_conv1d_igemm_f16_k5",
+          "nvk_conv1d_igemm_f16_k7", "nvk_conv1d_igemm_f16_k10",
+          "nvk_conv1d_igemm_f16_k11"};
+      for (int i = 0; i < 5; ++i) {
+        kf = NULL;
+        if (cuModuleGetFunction(&kf, handle->module, f16_ks_names[i]) == CUDA_SUCCESS)
+          handle->conv1d_igemm_f16_ks[i] = kf;
+      }
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv1d_igemm_f16_m32") == CUDA_SUCCESS)
+        handle->conv1d_igemm_f16_m32 = kf;
+      static const char *const f16_m32_ks_names[5] = {
+          "nvk_conv1d_igemm_f16_m32_k3", "nvk_conv1d_igemm_f16_m32_k5",
+          "nvk_conv1d_igemm_f16_m32_k7", "nvk_conv1d_igemm_f16_m32_k10",
+          "nvk_conv1d_igemm_f16_m32_k11"};
+      for (int i = 0; i < 5; ++i) {
+        kf = NULL;
+        if (cuModuleGetFunction(&kf, handle->module, f16_m32_ks_names[i]) == CUDA_SUCCESS)
+          handle->conv1d_igemm_f16_m32_ks[i] = kf;
+      }
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv1d_grouped_hmma_f16") == CUDA_SUCCESS)
+        handle->conv1d_grouped_f16 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv1d_igemm_bf16") == CUDA_SUCCESS)
+        handle->conv1d_igemm_bf16 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv2d_igemm_bf16") == CUDA_SUCCESS)
+        handle->conv2d_igemm_bf16 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv_dw_bwd_depthwise_f16") == CUDA_SUCCESS)
+        handle->conv_dw_bwd_depthwise_f16 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv_dw_bwd_depthwise_f32") == CUDA_SUCCESS)
+        handle->conv_dw_bwd_depthwise_f32 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv_dw_bwd_depthwise_bf16") == CUDA_SUCCESS)
+        handle->conv_dw_bwd_depthwise_bf16 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv1d_igemm_dw_f16") == CUDA_SUCCESS)
+        handle->conv1d_igemm_dw_f16 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv2d_igemm_dw_f16") == CUDA_SUCCESS)
+        handle->conv2d_igemm_dw_f16 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv1d_igemm_dw_f32") == CUDA_SUCCESS)
+        handle->conv1d_igemm_dw_f32 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv2d_igemm_dw_f32") == CUDA_SUCCESS)
+        handle->conv2d_igemm_dw_f32 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv1d_igemm_dw_bf16") == CUDA_SUCCESS)
+        handle->conv1d_igemm_dw_bf16 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv2d_igemm_dw_bf16") == CUDA_SUCCESS)
+        handle->conv2d_igemm_dw_bf16 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv1d_igemm_dx_f16") == CUDA_SUCCESS)
+        handle->conv1d_igemm_dx_f16 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv1d_igemm_dx_f32") == CUDA_SUCCESS)
+        handle->conv1d_igemm_dx_f32 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv2d_igemm_dx_f16") == CUDA_SUCCESS)
+        handle->conv2d_igemm_dx_f16 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv2d_igemm_dx_f16_k4") == CUDA_SUCCESS)
+        handle->conv2d_igemm_dx_f16_k4 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv2d_igemm_dx_f32") == CUDA_SUCCESS)
+        handle->conv2d_igemm_dx_f32 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv2d_igemm_dx_bf16") == CUDA_SUCCESS)
+        handle->conv2d_igemm_dx_bf16 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv1d_dw_f16") == CUDA_SUCCESS)
+        handle->conv1d_dw_f16 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv1d_dw_f32") == CUDA_SUCCESS)
+        handle->conv1d_dw_f32 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv2d_dw_f16") == CUDA_SUCCESS)
+        handle->conv2d_dw_f16 = kf;
+      kf = NULL;
+      if (cuModuleGetFunction(&kf, handle->module, "nvk_conv2d_dw_f32") == CUDA_SUCCESS)
+        handle->conv2d_dw_f32 = kf;
+    }
   }
   if (result != CUDA_SUCCESS) {
     if (handle->module)
@@ -1466,6 +1651,13 @@ CUDNNAPI cudnnStatus_t CUDNNWINAPI cudnnDestroy(cudnnHandle_t candidate) {
       ? cuMemFree_v2(handle->conv_scratch) : CUDA_SUCCESS;
   handle->conv_scratch = 0;
   handle->conv_scratch_bytes = 0;
+  if (handle->conv_wpack) {
+    CUresult wres = cuMemFree_v2(handle->conv_wpack);
+    if (wres != CUDA_SUCCESS && conv_scratch_cleanup == CUDA_SUCCESS)
+      conv_scratch_cleanup = wres;
+  }
+  handle->conv_wpack = 0;
+  handle->conv_wpack_bytes = 0;
   cudnnStatus_t backward_cleanup_status = unload_backward_state(handle);
   cudnnStatus_t backward_fft_cleanup_status =
       unload_backward_fft_state(handle);
@@ -3321,6 +3513,26 @@ static cudnnStatus_t conv_gemm_scratch(cudnnHandle_t handle, size_t bytes,
   return CUDNN_STATUS_SUCCESS;
 }
 
+static cudnnStatus_t conv_wpack_scratch(cudnnHandle_t handle, size_t bytes,
+                                        CUdeviceptr *out) {
+  if (bytes <= handle->conv_wpack_bytes && handle->conv_wpack) {
+    *out = handle->conv_wpack;
+    return CUDNN_STATUS_SUCCESS;
+  }
+  if (handle->conv_wpack) {
+    (void)cuMemFree_v2(handle->conv_wpack);
+    handle->conv_wpack = 0;
+    handle->conv_wpack_bytes = 0;
+  }
+  CUdeviceptr buffer = 0;
+  if (cuMemAlloc_v2(&buffer, bytes) != CUDA_SUCCESS)
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  handle->conv_wpack = buffer;
+  handle->conv_wpack_bytes = bytes;
+  *out = buffer;
+  return CUDNN_STATUS_SUCCESS;
+}
+
 static bool conv_gemm_applicable(const cudnnTensorDescriptor_t xd,
                                  const cudnnFilterDescriptor_t wd,
                                  const cudnnTensorDescriptor_t yd,
@@ -3330,8 +3542,10 @@ static bool conv_gemm_applicable(const cudnnTensorDescriptor_t xd,
     return false;
   if (xd->rank != 4 || yd->rank != 4 || wd->rank != 4)
     return false;
-  if (xd->data_type != CUDNN_DATA_FLOAT || yd->data_type != CUDNN_DATA_FLOAT ||
-      wd->data_type != CUDNN_DATA_FLOAT)
+  if (xd->data_type != yd->data_type || xd->data_type != wd->data_type ||
+      (xd->data_type != CUDNN_DATA_FLOAT &&
+       xd->data_type != CUDNN_DATA_HALF &&
+       xd->data_type != CUDNN_DATA_BFLOAT16))
     return false;
   if (xd->format != CUDNN_TENSOR_NCHW || yd->format != CUDNN_TENSOR_NCHW)
     return false;
@@ -3363,6 +3577,663 @@ static bool conv_gemm_applicable(const cudnnTensorDescriptor_t xd,
   return true;
 }
 
+static bool conv_env_is_zero(const char *name) {
+  const char *value = getenv(name);
+  return value && value[0] == '0';
+}
+
+static bool conv_igemm_ext_disabled(void) {
+  return conv_env_is_zero("NVK_CUDNN_CONV_IGEMM") ||
+         conv_env_is_zero("NVK_CUDNN_CONV_F16_IGEMM");
+}
+
+static bool conv_dw_disabled(void) {
+  return conv_igemm_ext_disabled() || conv_env_is_zero("NVK_CUDNN_CONV_DW");
+}
+
+static int conv_ceil_div(int value, int divisor) {
+  return (value + divisor - 1) / divisor;
+}
+
+/* f16 HMMA and bf16 FP32-core implicit-GEMM forward path. Called only after
+ * conv_gemm_applicable() validated compact NCHW layout, float counts and
+ * cross-correlation/group=1. */
+static bool conv_nonfloat_forward(cudnnHandle_t handle,
+                                  const cudnnTensorDescriptor_t xd,
+                                  const cudnnFilterDescriptor_t wd,
+                                  const cudnnTensorDescriptor_t yd,
+                                  const cudnnConvolutionDescriptor_t conv,
+                                  const void *x, const void *w, void *y,
+                                  const void *alpha_ptr,
+                                  const void *beta_ptr) {
+  if (conv_igemm_ext_disabled())
+    return false;
+  if (conv->mode != CUDNN_CROSS_CORRELATION ||
+      wd->format != CUDNN_TENSOR_NCHW || wd->rank != 4)
+    return false;
+  const cudnnDataType_t dtype = xd->data_type;
+  if (dtype != CUDNN_DATA_HALF && dtype != CUDNN_DATA_BFLOAT16)
+    return false;
+  const int c = xd->c, k = wd->dimensions[0];
+  const int fh = wd->dimensions[2], fw = wd->dimensions[3];
+  const int groups = conv->group_count;
+  if (groups > 1) {
+    const int in_per = c / groups;
+    const int out_per = k / groups;
+    if (dtype != CUDNN_DATA_HALF || c % groups || k % groups ||
+        wd->dimensions[1] != in_per || in_per <= 0 || out_per < 4 ||
+        fh != 1 || fw <= 0 || xd->h != 1 || yd->h != 1 ||
+        !handle->conv1d_grouped_f16)
+      return false;
+    if ((int64_t)in_per * fw < 8)
+      return false;
+    nvk_conv_dw_params dp;
+    memset(&dp, 0, sizeof(dp));
+    dp.x = (uint64_t)(uintptr_t)x;
+    dp.w = (uint64_t)(uintptr_t)w;
+    dp.y = (uint64_t)(uintptr_t)y;
+    dp.n = xd->n;
+    dp.c = c;
+    dp.h = xd->h;
+    dp.width = xd->w;
+    dp.k = k;
+    dp.fh = fh;
+    dp.fw = fw;
+    dp.out_h = yd->h;
+    dp.out_w = yd->w;
+    dp.stride_h = conv->stride[0];
+    dp.stride_w = conv->stride[1];
+    dp.pad_h = conv->pre_padding[0];
+    dp.pad_w = conv->pre_padding[1];
+    dp.dilation_h = conv->dilation[0];
+    dp.dilation_w = conv->dilation[1];
+    dp.groups = groups;
+    dp.alpha = *(const float *)alpha_ptr;
+    dp.beta = *(const float *)beta_ptr;
+    const int ntiles = conv_ceil_div(out_per, 64);
+    const unsigned int gx = (unsigned int)conv_ceil_div(yd->w, 64);
+    const unsigned int gy = (unsigned int)(groups * ntiles);
+    void *gargs[] = {&dp};
+    CUresult gr = cuLaunchKernel(handle->conv1d_grouped_f16, gx, gy,
+                                 (unsigned int)xd->n, 128, 1, 1, 0,
+                                 (CUstream)handle->stream, gargs, NULL);
+    if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG"))
+      fprintf(stderr,
+              "conv ext-group-hmma: launch %d (n %d c %d k %d g %d fw %d out %d "
+              "grid %ux%u)\n",
+              (int)gr, dp.n, c, k, groups, fw, yd->w, gx, gy);
+    return gr == CUDA_SUCCESS;
+  }
+  if (wd->dimensions[1] != c || k <= 0 || fh <= 0 || fw <= 0)
+    return false;
+  nvk_conv_igemm_fwd_params p;
+  memset(&p, 0, sizeof(p));
+  p.x = (uint64_t)(uintptr_t)x;
+  p.w = (uint64_t)(uintptr_t)w;
+  p.y = (uint64_t)(uintptr_t)y;
+  p.n = xd->n;
+  p.c = c;
+  p.h = xd->h;
+  p.width = xd->w;
+  p.k = k;
+  p.fh = fh;
+  p.fw = fw;
+  p.out_h = yd->h;
+  p.out_w = yd->w;
+  p.stride_h = conv->stride[0];
+  p.stride_w = conv->stride[1];
+  p.pad_h = conv->pre_padding[0];
+  p.pad_w = conv->pre_padding[1];
+  p.dilation_h = conv->dilation[0];
+  p.dilation_w = conv->dilation[1];
+  p.alpha = *(const float *)alpha_ptr;
+  p.beta = *(const float *)beta_ptr;
+
+  CUfunction function = NULL;
+  unsigned int block = 128;
+  int tile_m = 64;
+  bool spatial = false;
+  bool spatial_m128 = false;
+  int spatial_m128_tw = 16;
+  if (dtype == CUDNN_DATA_HALF) {
+    if (fh == 1 && xd->h == 1 && yd->h == 1) {
+      const int m_dim = yd->w;
+      const int n_dim = k;
+      const int tiles64 = conv_ceil_div(m_dim, 64) * conv_ceil_div(n_dim, 64) * xd->n;
+      const bool use_m32 = (tiles64 < 96) && (m_dim <= 512);
+      static const int ksizes[5] = {3, 5, 7, 10, 11};
+      if (use_m32) {
+        for (int i = 0; i < 5; ++i) {
+          if (fw == ksizes[i] && handle->conv1d_igemm_f16_m32_ks[i])
+            function = handle->conv1d_igemm_f16_m32_ks[i];
+        }
+        if (!function)
+          function = handle->conv1d_igemm_f16_m32;
+        if (function)
+          tile_m = 32;
+      }
+      if (!function) {
+        for (int i = 0; i < 5; ++i) {
+          if (fw == ksizes[i] && handle->conv1d_igemm_f16_ks[i])
+            function = handle->conv1d_igemm_f16_ks[i];
+        }
+        if (!function)
+          function = handle->conv1d_igemm_f16;
+      }
+    } else {
+      const int m2d = yd->h * yd->w;
+      const int t128 = conv_ceil_div(m2d, 128) * conv_ceil_div(k, 64) * xd->n;
+      const char *space_off = getenv("NVK_CUDNN_CONV_SPACE");
+      const bool space_disabled = space_off && space_off[0] == '0' &&
+                                  space_off[1] == '\0';
+      const bool space_forced = space_off && space_off[0] == '1' &&
+                                space_off[1] == '\0';
+      const bool use_space = !space_disabled && space_forced && t128 >= 80 &&
+          fh == 3 && fw == 3 &&
+          conv->stride[0] == 1 && conv->stride[1] == 1 &&
+          conv->dilation[0] == 1 && conv->dilation[1] == 1 &&
+          handle->conv2d_igemm_f16_space_k3 != NULL;
+      const char *m256_off = getenv("NVK_CUDNN_CONV_M256");
+      const bool m256_forced = m256_off && m256_off[0] == '1' &&
+                               m256_off[1] == '\0';
+      const bool use_m256 = m256_forced && !use_space && t128 >= 80 &&
+          fh == 3 && fw == 3 && handle->conv2d_igemm_f16_m256_k3 != NULL;
+      const char *pk_env = getenv("NVK_CUDNN_CONV_PK3");
+      const bool pk_disabled = pk_env && pk_env[0] == '0' && pk_env[1] == '\0';
+      bool did_pk3 = false;
+      if (!use_space && !use_m256 && !pk_disabled && t128 >= 80 &&
+          fh == 3 && fw == 3 && conv->stride[0] == 1 && conv->stride[1] == 1 &&
+          conv->dilation[0] == 1 && conv->dilation[1] == 1 &&
+          handle->conv2d_igemm_f16_m128_pk3 && handle->conv2d_igemm_f16_wpack_k3) {
+        const int chunks = (c + 7) / 8;
+        const size_t wbytes = (size_t)chunks * 9u * (size_t)k * 8u * 2u;
+        bool capturing = false;
+        if (runtime_error_capture_status((CUstream)handle->stream, &capturing) ==
+                CUDNN_STATUS_SUCCESS && capturing &&
+            (!handle->conv_wpack || handle->conv_wpack_bytes < wbytes)) {
+          /* fall back to spatial kernel during capture before scratch warmup */
+        } else {
+          CUdeviceptr wp = 0;
+          if (conv_wpack_scratch(handle, wbytes, &wp) == CUDNN_STATUS_SUCCESS) {
+            const uint64_t saved_y = p.y;
+            const uint64_t saved_w = p.w;
+            p.y = (uint64_t)wp;
+            const unsigned int total = (unsigned int)(chunks * 9 * k * 8);
+            void *wp_args[] = {&p};
+            CUresult wr = cuLaunchKernel(
+                handle->conv2d_igemm_f16_wpack_k3,
+                (total + 255u) / 256u, 1, 1, 256, 1, 1, 0,
+                (CUstream)handle->stream, wp_args, NULL);
+            p.y = saved_y;
+            p.w = (uint64_t)wp;
+            (void)saved_w;
+            if (wr == CUDA_SUCCESS) {
+              function = handle->conv2d_igemm_f16_m128_pk3;
+              spatial_m128 = true;
+              spatial_m128_tw = 16;
+              tile_m = 128;
+              did_pk3 = true;
+            }
+          }
+        }
+      }
+      const char *sp_env = did_pk3 ? NULL : getenv("NVK_CUDNN_CONV_SP");
+      int sp_tw = sp_env ? atoi(sp_env) : 16;
+      if (sp_tw != 4 && sp_tw != 8 && sp_tw != 16) sp_tw = 0;
+      if (!did_pk3)
+        spatial_m128 = false;
+      if (!did_pk3 && sp_tw && !use_space && !use_m256 && t128 >= 80 &&
+          fh == 3 && fw == 3) {
+        if (sp_tw == 4 && handle->conv2d_igemm_f16_m128_sp4_k3) {
+          function = handle->conv2d_igemm_f16_m128_sp4_k3;
+          spatial_m128 = true;
+          spatial_m128_tw = 4;
+        } else if (sp_tw == 8 && handle->conv2d_igemm_f16_m128_sp8_k3) {
+          function = handle->conv2d_igemm_f16_m128_sp8_k3;
+          spatial_m128 = true;
+          spatial_m128_tw = 8;
+        } else if (sp_tw == 16 && handle->conv2d_igemm_f16_m128_sp16_k3) {
+          function = handle->conv2d_igemm_f16_m128_sp16_k3;
+          spatial_m128 = true;
+          spatial_m128_tw = 16;
+        }
+        if (spatial_m128) tile_m = 128;
+      }
+      const bool use_m128 = (t128 >= 80);
+      if (use_space) {
+        function = handle->conv2d_igemm_f16_space_k3;
+        tile_m = 256;
+        spatial = true;
+      } else if (spatial_m128) {
+        /* selected above */
+      } else if (use_m256) {
+        function = handle->conv2d_igemm_f16_m256_k3;
+        tile_m = 256;
+      } else if (use_m128) {
+        if (fh == 1 && fw == 1 && handle->conv2d_igemm_f16_m128_k1)
+          function = handle->conv2d_igemm_f16_m128_k1;
+        else if (fh == 3 && fw == 3 && handle->conv2d_igemm_f16_m128_k3)
+          function = handle->conv2d_igemm_f16_m128_k3;
+        else if (fh == 7 && fw == 7 && handle->conv2d_igemm_f16_m128_k7)
+          function = handle->conv2d_igemm_f16_m128_k7;
+        else
+          function = handle->conv2d_igemm_f16_m128;
+        if (function)
+          tile_m = 128;
+      }
+      if (!function) {
+        if (fh == 1 && fw == 1 && handle->conv2d_igemm_f16_k1)
+          function = handle->conv2d_igemm_f16_k1;
+        else if (fh == 3 && fw == 3 && handle->conv2d_igemm_f16_k3)
+          function = handle->conv2d_igemm_f16_k3;
+        else if (fh == 7 && fw == 7 && handle->conv2d_igemm_f16_k7)
+          function = handle->conv2d_igemm_f16_k7;
+        else
+          function = handle->conv2d_igemm_f16;
+      }
+    }
+    block = spatial ? 512 : (tile_m >= 256 ? 512 : (tile_m == 128 ? 256 : 128));
+  } else {
+    if (fh == 1 && xd->h == 1 && yd->h == 1)
+      function = handle->conv1d_igemm_bf16;
+    else
+      function = handle->conv2d_igemm_bf16;
+    block = 256;
+  }
+  if (!function)
+    return false;
+  const int M = yd->h * yd->w;
+  unsigned int grid_x, grid_y;
+  const unsigned int grid_z = (unsigned int)xd->n;
+  if (spatial) {
+    const int tiles_w = conv_ceil_div(yd->w, 16);
+    const int tiles_h = conv_ceil_div(yd->h, 16);
+    grid_x = (unsigned int)tiles_w;
+    grid_y = (unsigned int)(tiles_h * conv_ceil_div(k, 64));
+  } else if (spatial_m128) {
+    const int tw = spatial_m128_tw;
+    const int th = 128 / tw;
+    grid_x = (unsigned int)conv_ceil_div(yd->w, tw);
+    grid_y = (unsigned int)(conv_ceil_div(yd->h, th) * conv_ceil_div(k, 64));
+  } else {
+    grid_x = (unsigned int)conv_ceil_div(M, tile_m);
+    grid_y = (unsigned int)conv_ceil_div(k, 64);
+  }
+  void *args[] = {&p};
+  CUresult result = cuLaunchKernel(
+      function, grid_x, grid_y, grid_z, block, 1, 1, 0,
+      (CUstream)handle->stream, args, NULL);
+  if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG"))
+    fprintf(stderr,
+            "conv ext-fwd: dtype %d fn %p launch %d (n %d c %d k %d fh %d fw %d "
+            "out %dx%d s %d,%d p %d,%d d %d,%d)\n",
+            (int)dtype, (void *)function, (int)result, p.n, c, k, fh, fw,
+            yd->h, yd->w, p.stride_h, p.stride_w, p.pad_h, p.pad_w,
+            p.dilation_h, p.dilation_w);
+  return result == CUDA_SUCCESS;
+}
+
+/* ConvTranspose / input-gradient fast path. Handles all batches for f16 HMMA
+ * and tiled f32/bf16; the old single-batch f32 n=1 path stays ahead of it. */
+static bool conv_igemm_dx_try(cudnnHandle_t handle,
+                              const cudnnTensorDescriptor_t xd,
+                              const cudnnFilterDescriptor_t wd,
+                              const cudnnTensorDescriptor_t yd,
+                              const cudnnConvolutionDescriptor_t conv,
+                              const void *dy, const void *w, void *dx,
+                              const void *alpha_ptr, const void *beta_ptr) {
+  if (conv_igemm_ext_disabled())
+    return false;
+  if (xd->rank != 4 || yd->rank != 4 || wd->rank != 4)
+    return false;
+  if (xd->format != CUDNN_TENSOR_NCHW || yd->format != CUDNN_TENSOR_NCHW ||
+      wd->format != CUDNN_TENSOR_NCHW)
+    return false;
+  if (conv->group_count != 1 || conv->mode != CUDNN_CROSS_CORRELATION)
+    return false;
+  const cudnnDataType_t dtype = xd->data_type;
+  if (dtype != yd->data_type || dtype != wd->data_type ||
+      (dtype != CUDNN_DATA_FLOAT && dtype != CUDNN_DATA_HALF &&
+       dtype != CUDNN_DATA_BFLOAT16))
+    return false;
+  const int fh = wd->dimensions[2], fw = wd->dimensions[3];
+  if (wd->dimensions[0] != yd->c || wd->dimensions[1] != xd->c ||
+      fh <= 0 || fw <= 0 || xd->n != yd->n)
+    return false;
+  if (xd->w_stride != 1 || xd->h_stride != xd->w ||
+      xd->c_stride != xd->h * xd->w || xd->n_stride != xd->c * xd->h * xd->w ||
+      yd->w_stride != 1 || yd->h_stride != yd->w ||
+      yd->c_stride != yd->h * yd->w || yd->n_stride != yd->c * yd->h * yd->w)
+    return false;
+  const int one_d = xd->h == 1 && yd->h == 1 && fh == 1;
+  if (conv->stride[0] <= 0 || conv->stride[1] <= 0 ||
+      conv->pre_padding[0] < 0 || conv->pre_padding[1] < 0 ||
+      conv->dilation[0] <= 0 || conv->dilation[1] <= 0)
+    return false;
+  if (one_d && (conv->stride[0] != 1 || conv->pre_padding[0] != 0 ||
+                conv->dilation[0] != 1 || conv->dilation[1] != 1))
+    return false;
+
+  CUfunction function = NULL;
+  unsigned int block = 128;
+  if (dtype == CUDNN_DATA_HALF) {
+    if (one_d)
+      function = handle->conv1d_igemm_dx_f16;
+    else if (fh == 4 && fw == 4 && handle->conv2d_igemm_dx_f16_k4)
+      function = handle->conv2d_igemm_dx_f16_k4;
+    else
+      function = handle->conv2d_igemm_dx_f16;
+    block = 128;
+  } else if (dtype == CUDNN_DATA_FLOAT) {
+    function = one_d ? handle->conv1d_igemm_dx_f32
+                     : handle->conv2d_igemm_dx_f32;
+    block = 256;
+  } else {
+    function = handle->conv2d_igemm_dx_bf16;
+    block = 256;
+  }
+  if (!function)
+    return false;
+
+  nvk_conv_igemm_dx_params p;
+  memset(&p, 0, sizeof(p));
+  p.dy = (uint64_t)(uintptr_t)dy;
+  p.w = (uint64_t)(uintptr_t)w;
+  p.dx = (uint64_t)(uintptr_t)dx;
+  p.n = xd->n;
+  p.dy_c = yd->c;
+  p.dx_c = xd->c;
+  p.dy_h = one_d ? 1 : yd->h;
+  p.dy_w = yd->w;
+  p.dx_h = one_d ? 1 : xd->h;
+  p.dx_w = xd->w;
+  p.fh = one_d ? 1 : fh;
+  p.fw = fw;
+  p.stride_h = one_d ? 1 : conv->stride[0];
+  p.stride_w = conv->stride[1];
+  p.pad_h = one_d ? 0 : conv->pre_padding[0];
+  p.pad_w = conv->pre_padding[1];
+  p.dilation_h = one_d ? 1 : conv->dilation[0];
+  p.dilation_w = one_d ? 1 : conv->dilation[1];
+  p.alpha = *(const float *)alpha_ptr;
+  p.beta = *(const float *)beta_ptr;
+  const int M = p.dx_h * p.dx_w;
+  const unsigned int grid_x = (unsigned int)conv_ceil_div(M, 64);
+  const unsigned int grid_y = (unsigned int)conv_ceil_div(p.dx_c, 64);
+  const unsigned int grid_z = (unsigned int)p.n;
+  void *args[] = {&p};
+  CUresult result = cuLaunchKernel(
+      function, grid_x, grid_y, grid_z, block, 1, 1, 0,
+      (CUstream)handle->stream, args, NULL);
+  if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG"))
+    fprintf(stderr,
+            "conv ext-dx: dtype %d fn %p launch %d (n %d dy %d@%dx%d dx %d@%dx%d "
+            "f %dx%d s %d,%d p %d,%d d %d,%d)\n",
+            (int)dtype, (void *)function, (int)result, p.n, p.dy_c, p.dy_h,
+            p.dy_w, p.dx_c, p.dx_h, p.dx_w, p.fh, p.fw, p.stride_h,
+            p.stride_w, p.pad_h, p.pad_w, p.dilation_h, p.dilation_w);
+  return result == CUDA_SUCCESS;
+}
+
+/* Filter-gradient implicit GEMM.  x is the forward activation, dy is the
+ * output gradient and dw is the destination filter gradient.  The contraction
+ * dimension is n*out_h*out_w; one tile computes [64 output channels] x
+ * [64 (input channel, r, s) taps], with blockIdx.z selecting the group. */
+static bool conv_igemm_dw_try(cudnnHandle_t handle,
+                              const cudnnTensorDescriptor_t xd,
+                              const cudnnFilterDescriptor_t wd,
+                              const cudnnTensorDescriptor_t yd,
+                              const cudnnConvolutionDescriptor_t conv,
+                              const void *x, void *dw, const void *dy,
+                              const void *alpha_ptr, const void *beta_ptr) {
+  if (conv_igemm_ext_disabled())
+    return false;
+  if (xd->rank != 4 || yd->rank != 4 || wd->rank != 4)
+    return false;
+  if (xd->format != CUDNN_TENSOR_NCHW || yd->format != CUDNN_TENSOR_NCHW ||
+      wd->format != CUDNN_TENSOR_NCHW)
+    return false;
+  if (conv->mode != CUDNN_CROSS_CORRELATION || conv->group_count <= 0)
+    return false;
+  const cudnnDataType_t dtype = xd->data_type;
+  if (dtype != yd->data_type || dtype != wd->data_type ||
+      (dtype != CUDNN_DATA_FLOAT && dtype != CUDNN_DATA_HALF &&
+       dtype != CUDNN_DATA_BFLOAT16))
+    return false;
+  const int groups = conv->group_count;
+  if (xd->c % groups || yd->c % groups)
+    return false;
+  const int in_per = xd->c / groups, out_per = yd->c / groups;
+  const int fh = wd->dimensions[2], fw = wd->dimensions[3];
+  if (wd->dimensions[0] != yd->c || wd->dimensions[1] != in_per ||
+      fh <= 0 || fw <= 0 || xd->n != yd->n)
+    return false;
+  if (xd->w_stride != 1 || xd->h_stride != xd->w ||
+      xd->c_stride != xd->h * xd->w || xd->n_stride != xd->c * xd->h * xd->w ||
+      yd->w_stride != 1 || yd->h_stride != yd->w ||
+      yd->c_stride != yd->h * yd->w || yd->n_stride != yd->c * yd->h * yd->w)
+    return false;
+  if (conv->stride[0] <= 0 || conv->stride[1] <= 0 ||
+      conv->pre_padding[0] < 0 || conv->pre_padding[1] < 0 ||
+      conv->dilation[0] <= 0 || conv->dilation[1] <= 0)
+    return false;
+  const int one_d = xd->h == 1 && yd->h == 1 && fh == 1;
+  if (one_d && (conv->stride[0] != 1 || conv->pre_padding[0] != 0 ||
+                conv->dilation[0] != 1))
+    return false;
+  const int depthwise = groups == xd->c && groups == yd->c;
+  const int depthwise_fast =
+      depthwise && in_per == 1 && out_per == 1 &&
+      ((fh == 3 && fw == 3) || (fh == 1 && fw <= 9));
+  if (!depthwise_fast && out_per < 16)
+    return false;
+  CUfunction function = NULL;
+  unsigned int block = 128;
+  if (depthwise_fast) {
+    if (dtype == CUDNN_DATA_HALF)
+      function = handle->conv_dw_bwd_depthwise_f16;
+    else if (dtype == CUDNN_DATA_FLOAT)
+      function = handle->conv_dw_bwd_depthwise_f32;
+    else
+      function = handle->conv_dw_bwd_depthwise_bf16;
+    block = 256;
+  } else if (dtype == CUDNN_DATA_HALF) {
+    function = one_d ? handle->conv1d_igemm_dw_f16 : handle->conv2d_igemm_dw_f16;
+    block = 128;
+  } else if (dtype == CUDNN_DATA_FLOAT) {
+    function = one_d ? handle->conv1d_igemm_dw_f32 : handle->conv2d_igemm_dw_f32;
+    block = 256;
+  } else {
+    function = one_d ? handle->conv1d_igemm_dw_bf16 : handle->conv2d_igemm_dw_bf16;
+    block = 256;
+  }
+  if (!function)
+    return false;
+  nvk_conv_igemm_bwd_params p;
+  memset(&p, 0, sizeof(p));
+  p.x = (uint64_t)(uintptr_t)x;
+  p.dy = (uint64_t)(uintptr_t)dy;
+  p.dw = (uint64_t)(uintptr_t)dw;
+  p.n = xd->n;
+  p.c = xd->c;
+  p.h = one_d ? 1 : xd->h;
+  p.width = xd->w;
+  p.k = yd->c;
+  p.fh = one_d ? 1 : fh;
+  p.fw = fw;
+  p.out_h = one_d ? 1 : yd->h;
+  p.out_w = yd->w;
+  p.stride_h = one_d ? 1 : conv->stride[0];
+  p.stride_w = conv->stride[1];
+  p.pad_h = one_d ? 0 : conv->pre_padding[0];
+  p.pad_w = conv->pre_padding[1];
+  p.dilation_h = one_d ? 1 : conv->dilation[0];
+  p.dilation_w = conv->dilation[1];
+  p.groups = groups;
+  p.alpha = *(const float *)alpha_ptr;
+  p.beta = *(const float *)beta_ptr;
+  const int N = in_per * fh * fw;
+  unsigned int gx, gy;
+  if (depthwise_fast) {
+    gx = (unsigned int)yd->c;
+    gy = 1;
+  } else {
+    gx = (unsigned int)conv_ceil_div(out_per, 64);
+    gy = (unsigned int)conv_ceil_div(N, 64);
+  }
+  void *args[] = {&p};
+  CUresult result = cuLaunchKernel(function, gx, gy,
+                                   depthwise_fast ? 1u : (unsigned int)groups,
+                                   block, 1, 1, 0,
+                                   (CUstream)handle->stream, args, NULL);
+  if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG"))
+    fprintf(stderr,
+            "conv ext-dw-bwd: dtype %d fn %p launch %d (n %d c %d k %d g %d "
+            "fh %d fw %d out %dx%d grid %u,%u,%d)\n",
+            (int)dtype, (void *)function, (int)result, p.n, p.c, p.k, groups,
+            fh, fw, p.out_h, p.out_w, gx, gy, groups);
+  return result == CUDA_SUCCESS;
+}
+
+/* Grouped / depthwise forward path. Uses one block per (batch, out_channel)
+ * and reuses the input span/patch in shared memory. */
+static bool conv_dw_forward(cudnnHandle_t handle,
+                            const cudnnTensorDescriptor_t xd,
+                            const cudnnFilterDescriptor_t wd,
+                            const cudnnTensorDescriptor_t yd,
+                            const cudnnConvolutionDescriptor_t conv,
+                            const void *x, const void *w, void *y,
+                            const void *alpha_ptr, const void *beta_ptr) {
+  if (conv_dw_disabled())
+    return false;
+  if (xd->rank != 4 || yd->rank != 4 || wd->rank != 4)
+    return false;
+  if (xd->format != CUDNN_TENSOR_NCHW || yd->format != CUDNN_TENSOR_NCHW ||
+      wd->format != CUDNN_TENSOR_NCHW)
+    return false;
+  if (conv->mode != CUDNN_CROSS_CORRELATION || conv->group_count <= 1)
+    return false;
+  const cudnnDataType_t dtype = xd->data_type;
+  if (dtype != yd->data_type || dtype != wd->data_type ||
+      (dtype != CUDNN_DATA_FLOAT && dtype != CUDNN_DATA_HALF))
+    return false;
+  const int groups = conv->group_count;
+  if (xd->c % groups != 0 || yd->c % groups != 0)
+    return false;
+  const int fh = wd->dimensions[2], fw = wd->dimensions[3];
+  if (wd->dimensions[0] != yd->c || wd->dimensions[1] != xd->c / groups ||
+      fh <= 0 || fw <= 0 || xd->n != yd->n)
+    return false;
+  if (xd->w_stride != 1 || xd->h_stride != xd->w ||
+      xd->c_stride != xd->h * xd->w || xd->n_stride != xd->c * xd->h * xd->w ||
+      yd->w_stride != 1 || yd->h_stride != yd->w ||
+      yd->c_stride != yd->h * yd->w || yd->n_stride != yd->c * yd->h * yd->w)
+    return false;
+  if (conv->stride[0] <= 0 || conv->stride[1] <= 0 ||
+      conv->pre_padding[0] < 0 || conv->pre_padding[1] < 0 ||
+      conv->dilation[0] <= 0 || conv->dilation[1] <= 0)
+    return false;
+  const int one_d = xd->h == 1 && yd->h == 1 && fh == 1;
+  if (one_d && (conv->stride[0] != 1 || conv->pre_padding[0] != 0 ||
+                conv->dilation[0] != 1))
+    return false;
+  const int in_per_group = xd->c / groups;
+  const int out_per_group = yd->c / groups;
+  if (one_d && dtype == CUDNN_DATA_HALF && in_per_group >= 1 &&
+      out_per_group >= 4 && (int64_t)in_per_group * fw >= 8 &&
+      handle->conv1d_grouped_f16) {
+    nvk_conv_dw_params gp;
+    memset(&gp, 0, sizeof(gp));
+    gp.x = (uint64_t)(uintptr_t)x;
+    gp.w = (uint64_t)(uintptr_t)w;
+    gp.y = (uint64_t)(uintptr_t)y;
+    gp.n = xd->n;
+    gp.c = xd->c;
+    gp.h = 1;
+    gp.width = xd->w;
+    gp.k = yd->c;
+    gp.fh = 1;
+    gp.fw = fw;
+    gp.out_h = 1;
+    gp.out_w = yd->w;
+    gp.stride_h = 1;
+    gp.stride_w = conv->stride[1];
+    gp.pad_h = 0;
+    gp.pad_w = conv->pre_padding[1];
+    gp.dilation_h = 1;
+    gp.dilation_w = conv->dilation[1];
+    gp.groups = groups;
+    gp.alpha = *(const float *)alpha_ptr;
+    gp.beta = *(const float *)beta_ptr;
+    const int ntiles = conv_ceil_div(out_per_group, 64);
+    const unsigned int gx = (unsigned int)conv_ceil_div(yd->w, 64);
+    const unsigned int gy = (unsigned int)(groups * ntiles);
+    void *gargs[] = {&gp};
+    CUresult gr = cuLaunchKernel(handle->conv1d_grouped_f16, gx, gy,
+                                 (unsigned int)xd->n, 128, 1, 1, 0,
+                                 (CUstream)handle->stream, gargs, NULL);
+    if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG"))
+      fprintf(stderr,
+              "conv ext-group-hmma: launch %d (n %d c %d k %d g %d fw %d out %d "
+              "grid %ux%u)\n",
+              (int)gr, gp.n, xd->c, yd->c, groups, fw, yd->w, gx, gy);
+    if (gr == CUDA_SUCCESS)
+      return true;
+  }
+  unsigned int grid_x, grid_y = (unsigned int)yd->c, grid_z = (unsigned int)xd->n;
+  if (one_d) {
+    if (in_per_group * fw > 1024)
+      return false;
+    grid_x = (unsigned int)conv_ceil_div(yd->w, 128 * 8);
+  } else {
+    if (in_per_group * fh * fw > 1024)
+      return false;
+    grid_x = (unsigned int)(conv_ceil_div(yd->h, 16) * conv_ceil_div(yd->w, 64));
+  }
+  CUfunction function = NULL;
+  if (dtype == CUDNN_DATA_HALF)
+    function = one_d ? handle->conv1d_dw_f16 : handle->conv2d_dw_f16;
+  else
+    function = one_d ? handle->conv1d_dw_f32 : handle->conv2d_dw_f32;
+  if (!function)
+    return false;
+  nvk_conv_dw_params p;
+  memset(&p, 0, sizeof(p));
+  p.x = (uint64_t)(uintptr_t)x;
+  p.w = (uint64_t)(uintptr_t)w;
+  p.y = (uint64_t)(uintptr_t)y;
+  p.n = xd->n;
+  p.c = xd->c;
+  p.h = one_d ? 1 : xd->h;
+  p.width = xd->w;
+  p.k = yd->c;
+  p.fh = one_d ? 1 : fh;
+  p.fw = fw;
+  p.out_h = one_d ? 1 : yd->h;
+  p.out_w = yd->w;
+  p.stride_h = one_d ? 1 : conv->stride[0];
+  p.stride_w = conv->stride[1];
+  p.pad_h = one_d ? 0 : conv->pre_padding[0];
+  p.pad_w = conv->pre_padding[1];
+  p.dilation_h = one_d ? 1 : conv->dilation[0];
+  p.dilation_w = conv->dilation[1];
+  p.groups = groups;
+  p.alpha = *(const float *)alpha_ptr;
+  p.beta = *(const float *)beta_ptr;
+  void *args[] = {&p};
+  CUresult result = cuLaunchKernel(
+      function, grid_x, grid_y, grid_z, 128, 1, 1, 0,
+      (CUstream)handle->stream, args, NULL);
+  if (getenv("NVK_CUDNN_CONV_GEMM_DEBUG"))
+    fprintf(stderr,
+            "conv ext-dw: dtype %d fn %p launch %d (n %d c %d k %d g %d fh %d fw %d "
+            "out %dx%d s %d,%d p %d,%d d %d,%d grid %u,%u,%u)\n",
+            (int)dtype, (void *)function, (int)result, p.n, p.c, p.k, groups,
+            fh, fw, p.out_h, p.out_w, p.stride_h, p.stride_w, p.pad_h, p.pad_w,
+            p.dilation_h, p.dilation_w, grid_x, grid_y, grid_z);
+  return result == CUDA_SUCCESS;
+}
+
 static cudnnStatus_t conv_gemm_forward(cudnnHandle_t handle,
                                        const cudnnTensorDescriptor_t xd,
                                        const cudnnFilterDescriptor_t wd,
@@ -3371,6 +4242,12 @@ static cudnnStatus_t conv_gemm_forward(cudnnHandle_t handle,
                                        const void *x, const void *w, void *y,
                                        const void *alpha_ptr,
                                        const void *beta_ptr) {
+  if (xd->data_type != CUDNN_DATA_FLOAT) {
+    if (conv_nonfloat_forward(handle, xd, wd, yd, conv, x, w, y,
+                              alpha_ptr, beta_ptr))
+      return CUDNN_STATUS_SUCCESS;
+    return CUDNN_STATUS_NOT_SUPPORTED;
+  }
   const int n = xd->n, c = xd->c;
   const int nf = wd->dimensions[0], fh = wd->dimensions[2], fw = wd->dimensions[3];
   const int64_t K = (int64_t)c * fh * fw;
@@ -3702,6 +4579,11 @@ static cudnnStatus_t execute_convolution(
     if (fast == CUDNN_STATUS_SUCCESS)
       return fast;
   }
+  if (direction == NVK_CUDNN_CONV_FORWARD && conv->group_count > 1) {
+    if (conv_dw_forward(handle, xd, wd, yd, conv, x, w, (void *)y,
+                        alpha, beta))
+      return CUDNN_STATUS_SUCCESS;
+  }
   if (direction == NVK_CUDNN_CONV_INPUT_GRADIENT && handle->conv1d_igemm_dx) {
     /* ConvTranspose1d：dx[ci][i] = Σ_{co,kw} w[co][ci][kw] * dy[co][i*s - p0 + kw]，
      * 直接在内核里按 stride 取 dy，省掉 col2im 那套缓冲。关掉：NVK_CUDNN_CONV_IGEMM=0。
@@ -3754,6 +4636,13 @@ static cudnnStatus_t execute_convolution(
         return CUDNN_STATUS_SUCCESS;
     }
   }
+  if (direction == NVK_CUDNN_CONV_INPUT_GRADIENT &&
+      conv_igemm_dx_try(handle, xd, wd, yd, conv, y, w, (void *)x,
+                        alpha, beta))
+    return CUDNN_STATUS_SUCCESS;
+  if (direction == NVK_CUDNN_CONV_FILTER_GRADIENT &&
+      conv_igemm_dw_try(handle, xd, wd, yd, conv, x, (void *)w, y, alpha, beta))
+    return CUDNN_STATUS_SUCCESS;
   return launch_conv_kernel(handle, x, w, y, xd, wd, yd, conv, alpha, beta,
                             direction, count);
 }
