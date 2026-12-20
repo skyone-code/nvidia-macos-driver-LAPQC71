@@ -66,6 +66,7 @@ llama-server -m /path/to/model.gguf --port 8080   # 本地 API
 | [`targets/sm_75/README.md`](targets/sm_75/README.md) | 发行 SDK 树布局与用法 |
 | [`cuda/pytorch/README.md`](cuda/pytorch/README.md) | PyTorch 2.8 构建配方、补丁与验收 |
 | [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md) | GeekAudio 原版 README：显卡支持表、统一安装包、训练/微调说明 |
+| [docs/CUDA-CONV-FFT-FASTPATH-2026-12-21.md](docs/CUDA-CONV-FFT-FASTPATH-2026-12-21.md) | cuDNN 卷积 / cuFFT 快路径适配记录：cubin 编译参数、小尺寸 ConvTranspose 回退、验收数据 |
 | `cuda/GPU-PORTING.md`、`cuda/GPU-EVIDENCE.md` | 显卡移植指南与硬件证据 |
 | `cuda/COMPATIBILITY.md` | API 测试覆盖 |
 | [LAPQC71 驱动仓库](https://github.com/skyone-code/nvidia-macos-driver-LAPQC71) | 驱动本体、一键安装、TECHNOTES 工程记录 |

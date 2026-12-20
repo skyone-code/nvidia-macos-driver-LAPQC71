@@ -103,6 +103,9 @@ JIT down to sm_75. Compiler output and GPU execution are verified separately.
 - PyTorch acceptance: `cuda/pytorch/tests/run-all.sh` —
   linalg 22/22 (incl. slogdet/pinv), cross-dtype elementwise 11/11,
   NVRTC jiterator chain.
+- cuDNN convolution / cuFFT fast paths: see the
+  [2026-12-21 adaptation record](../docs/CUDA-CONV-FFT-FASTPATH-2026-12-21.md)
+  for cubin build flags, small transposed-conv fallback and benchmark results.
 
 ## Build a release
 
