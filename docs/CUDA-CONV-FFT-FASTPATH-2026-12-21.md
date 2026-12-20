@@ -101,7 +101,9 @@ if (!one_d && fh == 3 && fw == 3 &&
 
 - 仓库 `targets/sm_75` 和发行包 `3.4.6/Hackintosh-cuda-userland-v1.0.4-sm75` 已包含修复后的库与 cubin；包已从 `targets/sm_75` 重新 stage，`VERSION` 记录 CUDA 库轮次提交 `d5cb4650`，`SHA256SUMS` 全量校验通过，zip 已重打并更新 `.zip.sha256`。
 - 重新打包后的包内 `libcudnn_nvk.dylib`：`3dece19ee21bb20e2f235fbf61e83bdba31dae9b4cdbb556e37f1bd3bc7482ee`；`conv2d_f32.sm_75.cubin`：`2c8ad580dea9053eb9f18c4dc00b460432d544bda490649227c70b49ec3f071c`。`verify.sh` 已在本机复跑通过（vector_add PASS=4 / cublaslt PASS=12 / gemm_ex PASS=67 / batched PASS=6）。
-- 系统安装目录 `/Library/SkyOneCode/cuda-sm75` **尚未更新**（需要管理员权限）。重新安装发行包后 App 才会实际使用新库：
+- 系统安装目录 `/Library/SkyOneCode/cuda-sm75` 已于 2026-12-21 通过发行包 `install.sh` 覆盖更新；安装目录中的 `libcudnn_nvk.dylib` 与 `conv2d_f32.sm_75.cubin` 哈希与发行包一致，`verify.sh` 通过。
+- 安装后复跑回归：`cudnn_conv_igemm_ext_new` 35 项全 PASS；`cudnn_conv_igemm_bwd --quick`、`cudnn_conv_igemm_graph`、`cudnn_conv_igemm_bwd_graph` 全 PASS；`conv_check` 实测 1.66 ms/iter（GPU 频率波动）。
+- 重新安装发行包后 App 即可实际使用新库：
 
 ```sh
 sudo bash "/Users/skyone/nvidia-macos/90-共享/发行包/3.4.6/Hackintosh-cuda-userland-v1.0.4-sm75/install.sh"
