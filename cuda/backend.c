@@ -192,6 +192,23 @@ struct CudaVkContext {
     VkPhysicalDeviceBufferDeviceAddressFeatures address_features;
     VkPhysicalDeviceTimelineSemaphoreFeatures timeline_features;
     struct CudaVkFunctions vk;
+    int nvk_direct;
+    int (*nvmtl_cuda_launch)(VkCommandBuffer, VkCuFunctionNVX,
+                             const uint32_t *, const uint32_t *,
+                             uint32_t, uint32_t, const void *const *);
+    void (*nvmtl_cuda_barrier)(VkCommandBuffer);
+    VkResult (*nvmtl_cuda_submit)(VkQueue, uint32_t,
+                                  const VkCommandBuffer *, VkFence);
+    void (*nvmtl_cuda_pipeline_barrier)(VkCommandBuffer, uint32_t, uint32_t,
+                                        uint32_t, uint32_t);
+    void (*nvmtl_cuda_pipeline_barrier_v2)(VkCommandBuffer, uint64_t, uint64_t,
+                                           uint64_t, uint64_t);
+    void (*nvmtl_cuda_copy_buffer)(VkCommandBuffer, VkBuffer, VkBuffer,
+                                   uint32_t, const VkBufferCopy *);
+    void (*nvmtl_cuda_fill_buffer)(VkCommandBuffer, VkBuffer,
+                                   VkDeviceSize, VkDeviceSize, uint32_t);
+    void (*nvmtl_cuda_execute_commands)(VkCommandBuffer, uint32_t,
+                                        const VkCommandBuffer *);
     struct CudaVkSubmission *submission_head;
     struct CudaVkSubmission *submission_tail;
     uint64_t submitted_serial;
@@ -923,9 +940,16 @@ flush_pending_submissions(CudaVkContext *context, char *error, size_t error_capa
             .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
             .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT,
         };
-        context->vk.CmdPipelineBarrier(release, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                       VK_PIPELINE_STAGE_HOST_BIT,
-                                       0, 1, &to_host, 0, NULL, 0, NULL);
+        if (context->nvk_direct && context->nvmtl_cuda_pipeline_barrier) {
+            context->nvmtl_cuda_pipeline_barrier(
+                release, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_PIPELINE_STAGE_HOST_BIT,
+                to_host.srcAccessMask, to_host.dstAccessMask);
+        } else {
+            context->vk.CmdPipelineBarrier(release, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                           VK_PIPELINE_STAGE_HOST_BIT,
+                                           0, 1, &to_host, 0, NULL, 0, NULL);
+        }
         if (context->vk.EndCommandBuffer(release) == VK_SUCCESS) {
             context->pending_command_buffers[buffer_count++] = release;
             context->pending_submissions[count - 1]->release_command_buffer = release;
@@ -946,12 +970,18 @@ flush_pending_submissions(CudaVkContext *context, char *error, size_t error_capa
         result = context->vk.CreateFence(context->device, &fence_info, NULL, &shared->fence);
     }
     if (result == VK_SUCCESS) {
-        VkSubmitInfo submit = {
-            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .commandBufferCount = buffer_count,
-            .pCommandBuffers = context->pending_command_buffers,
-        };
-        result = context->vk.QueueSubmit(context->queue, 1, &submit, shared->fence);
+        if (context->nvk_direct && context->nvmtl_cuda_submit) {
+            result = context->nvmtl_cuda_submit(
+                context->queue, buffer_count,
+                context->pending_command_buffers, shared->fence);
+        } else {
+            VkSubmitInfo submit = {
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                .commandBufferCount = buffer_count,
+                .pCommandBuffers = context->pending_command_buffers,
+            };
+            result = context->vk.QueueSubmit(context->queue, 1, &submit, shared->fence);
+        }
         leak_trace_dump(0, context->completed_serial,
                         context->pending_submission_count,
                         context->submitted_serial - context->completed_serial);
@@ -2258,6 +2288,33 @@ cuda_vk_context_create(CudaVkContext **out,
         return -1;
     }
 
+    {
+        void *sym_pipeline_v2 = dlsym(context->icd_library, "nvmtl_nvk_cuda_pipeline_barrier_v2");
+        if (sym_pipeline_v2)
+            memcpy(&context->nvmtl_cuda_pipeline_barrier_v2, &sym_pipeline_v2,
+                   sizeof(sym_pipeline_v2));
+        void *sym_launch = dlsym(context->icd_library, "nvmtl_nvk_cuda_launch_v1");
+        void *sym_barrier = dlsym(context->icd_library, "nvmtl_nvk_cuda_barrier_v1");
+        void *sym_submit = dlsym(context->icd_library, "nvmtl_nvk_cuda_submit_v1");
+        void *sym_pipeline = dlsym(context->icd_library, "nvmtl_nvk_cuda_pipeline_barrier_v1");
+        void *sym_copy = dlsym(context->icd_library, "nvmtl_nvk_cuda_copy_buffer_v1");
+        void *sym_fill = dlsym(context->icd_library, "nvmtl_nvk_cuda_fill_buffer_v1");
+        void *sym_exec = dlsym(context->icd_library, "nvmtl_nvk_cuda_execute_commands_v1");
+        if (sym_launch && sym_barrier && sym_submit && sym_pipeline &&
+            sym_copy && sym_fill && sym_exec) {
+            memcpy(&context->nvmtl_cuda_launch, &sym_launch, sizeof(sym_launch));
+            memcpy(&context->nvmtl_cuda_barrier, &sym_barrier, sizeof(sym_barrier));
+            memcpy(&context->nvmtl_cuda_submit, &sym_submit, sizeof(sym_submit));
+            memcpy(&context->nvmtl_cuda_pipeline_barrier, &sym_pipeline, sizeof(sym_pipeline));
+            memcpy(&context->nvmtl_cuda_copy_buffer, &sym_copy, sizeof(sym_copy));
+            memcpy(&context->nvmtl_cuda_fill_buffer, &sym_fill, sizeof(sym_fill));
+            memcpy(&context->nvmtl_cuda_execute_commands, &sym_exec, sizeof(sym_exec));
+            const char *direct_env = getenv("NVK_CUDA_DIRECT");
+            context->nvk_direct = !(direct_env && direct_env[0] &&
+                                    strcmp(direct_env, "0") == 0);
+        }
+    }
+
     PFN_vkCreateInstance create_instance = (PFN_vkCreateInstance)
         context->GetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
     if (!create_instance) {
@@ -3373,9 +3430,15 @@ transfer_barrier(CudaVkContext *context, VkCommandBuffer command_buffer,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                              VK_PIPELINE_STAGE_TRANSFER_BIT;
     }
-    context->vk.CmdPipelineBarrier(command_buffer, source_stages,
-                                   destination_stages, 0, 1, &barrier,
-                                   0, NULL, 0, NULL);
+    if (context->nvk_direct && context->nvmtl_cuda_pipeline_barrier) {
+        context->nvmtl_cuda_pipeline_barrier(
+            command_buffer, source_stages, destination_stages,
+            barrier.srcAccessMask, barrier.dstAccessMask);
+    } else {
+        context->vk.CmdPipelineBarrier(command_buffer, source_stages,
+                                       destination_stages, 0, 1, &barrier,
+                                       0, NULL, 0, NULL);
+    }
 }
 
 static int
@@ -3407,8 +3470,13 @@ submit_copy_command(CudaVkContext *context,
         .dstOffset = destination_offset,
         .size = size,
     };
-    context->vk.CmdCopyBuffer(command_buffer, source->buffer,
-                              destination->buffer, 1, &region);
+    if (context->nvk_direct && context->nvmtl_cuda_copy_buffer) {
+        context->nvmtl_cuda_copy_buffer(command_buffer, source->buffer,
+                                        destination->buffer, 1, &region);
+    } else {
+        context->vk.CmdCopyBuffer(command_buffer, source->buffer,
+                                  destination->buffer, 1, &region);
+    }
     transfer_barrier(context, command_buffer, 0);
 
     VkResult result = context->vk.EndCommandBuffer(command_buffer);
@@ -3787,18 +3855,31 @@ record_fill_row(CudaVkBuffer *buffer, VkCommandBuffer command_buffer,
 
     if (prefix != 0) {
         VkBufferCopy region = { .dstOffset = offset, .size = prefix };
-        context->vk.CmdCopyBuffer(command_buffer, staging->buffer,
-                                  buffer->buffer, 1, &region);
+        if (context->nvk_direct && context->nvmtl_cuda_copy_buffer)
+            context->nvmtl_cuda_copy_buffer(command_buffer, staging->buffer,
+                                            buffer->buffer, 1, &region);
+        else
+            context->vk.CmdCopyBuffer(command_buffer, staging->buffer,
+                                      buffer->buffer, 1, &region);
     }
-    if (middle != 0)
-        context->vk.CmdFillBuffer(command_buffer, buffer->buffer,
-                                  offset + prefix, middle, word);
+    if (middle != 0) {
+        if (context->nvk_direct && context->nvmtl_cuda_fill_buffer)
+            context->nvmtl_cuda_fill_buffer(command_buffer, buffer->buffer,
+                                            offset + prefix, middle, word);
+        else
+            context->vk.CmdFillBuffer(command_buffer, buffer->buffer,
+                                      offset + prefix, middle, word);
+    }
     if (suffix != 0) {
         VkBufferCopy region = {
             .dstOffset = offset + prefix + middle, .size = suffix,
         };
-        context->vk.CmdCopyBuffer(command_buffer, staging->buffer,
-                                  buffer->buffer, 1, &region);
+        if (context->nvk_direct && context->nvmtl_cuda_copy_buffer)
+            context->nvmtl_cuda_copy_buffer(command_buffer, staging->buffer,
+                                            buffer->buffer, 1, &region);
+        else
+            context->vk.CmdCopyBuffer(command_buffer, staging->buffer,
+                                      buffer->buffer, 1, &region);
     }
 }
 
@@ -4518,13 +4599,20 @@ cuda_vk_launch_async(CudaVkFunction *function,
         const char *text = getenv("NVK_CUDA_KERNEL_PRE_BARRIER");
         pre_barrier = text && text[0] && strcmp(text, "0") != 0;
     }
-    if (pre_barrier || host_barriers)
-        context->vk.CmdPipelineBarrier(command_buffer,
-                                       (host_barriers ? VK_PIPELINE_STAGE_HOST_BIT : 0) |
-                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                                           VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                       0, 1, &host_to_device, 0, NULL, 0, NULL);
+    if (pre_barrier || host_barriers) {
+        const VkPipelineStageFlags pre_src =
+            (host_barriers ? VK_PIPELINE_STAGE_HOST_BIT : 0) |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_TRANSFER_BIT;
+        if (context->nvk_direct && context->nvmtl_cuda_pipeline_barrier)
+            context->nvmtl_cuda_pipeline_barrier(
+                command_buffer, pre_src, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                host_to_device.srcAccessMask, host_to_device.dstAccessMask);
+        else
+            context->vk.CmdPipelineBarrier(command_buffer, pre_src,
+                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                           0, 1, &host_to_device, 0, NULL, 0, NULL);
+    }
 
 
     if (kernel_trace) {
@@ -4547,7 +4635,15 @@ cuda_vk_launch_async(CudaVkFunction *function,
         .paramCount = parameter_count,
         .pParams = params,
     };
-    context->vk.CmdCuLaunchKernelNVX(command_buffer, &launch_info);
+    if (context->nvk_direct && context->nvmtl_cuda_launch) {
+        const uint32_t grid[3] = {grid_x, grid_y, grid_z};
+        const uint32_t block[3] = {block_x, block_y, block_z};
+        (void)context->nvmtl_cuda_launch(command_buffer, function->handle,
+                                         grid, block, shared_memory_bytes,
+                                         (uint32_t)parameter_count, params);
+    } else {
+        context->vk.CmdCuLaunchKernelNVX(command_buffer, &launch_info);
+    }
     if (kernel_trace)
         context->vk.CmdWriteTimestamp(command_buffer,
                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -4562,19 +4658,23 @@ cuda_vk_launch_async(CudaVkFunction *function,
         no_kernel_barrier = text && text[0] && strcmp(text, "0") != 0;
     }
     if (!no_kernel_barrier || host_barriers) {
-        VkMemoryBarrier device_to_host = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-            .dstAccessMask = host_barriers ? VK_ACCESS_HOST_READ_BIT
-                                           : VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                                                 VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-        };
-        context->vk.CmdPipelineBarrier(command_buffer,
-                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                       host_barriers ? VK_PIPELINE_STAGE_HOST_BIT
-                                                     : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                                                           VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                       0, 1, &device_to_host, 0, NULL, 0, NULL);
+        if (context->nvk_direct && context->nvmtl_cuda_barrier && !host_barriers) {
+            context->nvmtl_cuda_barrier(command_buffer);
+        } else {
+            VkMemoryBarrier device_to_host = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = host_barriers ? VK_ACCESS_HOST_READ_BIT
+                                               : VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                                     VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            };
+            context->vk.CmdPipelineBarrier(command_buffer,
+                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                           host_barriers ? VK_PIPELINE_STAGE_HOST_BIT
+                                                         : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                                               VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                           0, 1, &device_to_host, 0, NULL, 0, NULL);
+        }
     }
     if (kernel_trace) {
         kernel_trace->before_submit_valid =
@@ -4655,21 +4755,45 @@ cuda_vk_graph_record(CudaVkContext *context, const CudaVkGraphKernel *kernels,
             context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command_buffer);
             return 1;
         }
-        VkCuLaunchInfoNVX launch_info = {
-            .sType = VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX,
-            .function = k->function->handle,
-            .gridDimX = k->grid[0], .gridDimY = k->grid[1], .gridDimZ = k->grid[2],
-            .blockDimX = k->block[0], .blockDimY = k->block[1], .blockDimZ = k->block[2],
-            .sharedMemBytes = k->shared,
-            .paramCount = k->parameter_count,
-            .pParams = k->params,
-        };
-        context->vk.CmdCuLaunchKernelNVX(command_buffer, &launch_info);
-        context->vk.CmdPipelineBarrier(command_buffer,
-                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                                           VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                       0, 1, &after_kernel, 0, NULL, 0, NULL);
+        if (context->nvk_direct && context->nvmtl_cuda_launch) {
+            (void)context->nvmtl_cuda_launch(
+                command_buffer, k->function->handle,
+                k->grid, k->block, k->shared,
+                (uint32_t)k->parameter_count, k->params);
+        } else {
+            VkCuLaunchInfoNVX launch_info = {
+                .sType = VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX,
+                .function = k->function->handle,
+                .gridDimX = k->grid[0], .gridDimY = k->grid[1], .gridDimZ = k->grid[2],
+                .blockDimX = k->block[0], .blockDimY = k->block[1], .blockDimZ = k->block[2],
+                .sharedMemBytes = k->shared,
+                .paramCount = k->parameter_count,
+                .pParams = k->params,
+            };
+            context->vk.CmdCuLaunchKernelNVX(command_buffer, &launch_info);
+        }
+        if (context->nvk_direct && context->nvmtl_cuda_pipeline_barrier_v2) {
+            context->nvmtl_cuda_pipeline_barrier_v2(
+                command_buffer,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        } else if (context->nvk_direct && context->nvmtl_cuda_pipeline_barrier) {
+            context->nvmtl_cuda_pipeline_barrier(
+                command_buffer,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                after_kernel.srcAccessMask, after_kernel.dstAccessMask);
+        } else {
+            context->vk.CmdPipelineBarrier(command_buffer,
+                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                               VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                           0, 1, &after_kernel, 0, NULL, 0, NULL);
+        }
     }
     result = context->vk.EndCommandBuffer(command_buffer);
     if (result != VK_SUCCESS) {
@@ -4696,7 +4820,10 @@ cuda_vk_graph_execute(CudaVkContext *context, void *recording,
         return -1;
     }
     VkCommandBuffer secondary = (VkCommandBuffer)recording;
-    context->vk.CmdExecuteCommands(context->open_command_buffer, 1, &secondary);
+    if (context->nvk_direct && context->nvmtl_cuda_execute_commands)
+        context->nvmtl_cuda_execute_commands(context->open_command_buffer, 1, &secondary);
+    else
+        context->vk.CmdExecuteCommands(context->open_command_buffer, 1, &secondary);
     return submit_recorded_command(context, VK_NULL_HANDLE, NULL, NULL, NULL, NULL,
                                    submission_serial, error, error_capacity);
 }
