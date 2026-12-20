@@ -4,6 +4,7 @@
 
 - `1249cebd add fp16/bf16 convolution and backward kernels plus small batched FFT fast paths`
 - `1fc60d31 preserve fast fp contraction in cudnn cubins and avoid tiny transposed conv fast path`
+- `d5cb4650 document cudnn convolution and FFT fast path adaptation`
 
 本次记录的是把新内核接入 SkyMS 的 RVC / SVC 推理、实时和训练时，在本仓库发现并修复的两个问题，以及验收数据和复现注意事项。
 
@@ -14,7 +15,7 @@
 | PTX 编译参数 | `cuda/kernels/cudnn/build_ptx.sh` | `-ffp-contract=off` 改回 `-ffp-contract=fast`，并重新生成 `conv2d_f32.sm_75.ptx/.cubin` |
 | 小尺寸 ConvTranspose 回退 | `cuda/cudnn_api.c` (`conv_igemm_dx_try`) | 新增 stride-2、3×3、小输出尺寸的旧路径回退 |
 | 编译产物 | `cuda/build-sm75/libcudnn_nvk.dylib`、`targets/sm_75/lib/libcudnn_nvk.dylib`、`targets/sm_75/share/nvk-cuda/kernels/cudnn/conv2d_f32.sm_75.cubin` | 与修复后的源码/cubin 同步 |
-| 发行包 | `90-共享/发行包/3.4.6/Hackintosh-cuda-userland-v1.0.4-sm75` | 替换 `libcudnn_nvk.dylib` 和 `conv2d_f32.sm_75.cubin`，更新 `SHA256SUMS` |
+| 发行包 | `90-共享/发行包/3.4.6/Hackintosh-cuda-userland-v1.0.4-sm75` | 从 `targets/sm_75` 重新 stage 完整目录与 zip；更新 `VERSION`、`SHA256SUMS` 与 `.zip.sha256` |
 
 ## 1. `-ffp-contract=fast`：避免原有 f32 卷积回退
 
@@ -86,7 +87,7 @@ if (!one_d && fh == 3 && fw == 3 &&
 | f16 conv1d `1x512x400 k512 k10` | 约 `5.83ms -> 0.452ms` |
 | f32 conv2d `8x64x224x224 k3` | `25.8ms -> 26.1ms`（基本持平） |
 | f32 conv1d `1x512x400 k512 k10` | `1.176ms -> 1.146ms`（基本持平） |
-| bf16 conv2d `8x64x224x224 k3` | `15.12ms -> 14.80ms`（尚未见明显收益，原因未定位） |
+| bf16 conv2d `8x64x224x224 k3` | `15.12ms -> 14.80ms`（sm75 无原生 BF16 Tensor Core HMMA；该路径走 FP32 核心 tiled FMA，受 FP32 算力和转换开销限制，与旧标量路径接近属预期） |
 
 ### RVC / SVC 端到端
 
@@ -98,7 +99,8 @@ if (!one_d && fh == 3 && fw == 3 &&
 
 ## 4. 当前安装状态与注意事项
 
-- 仓库 `targets/sm_75` 和发行包 `3.4.6/Hackintosh-cuda-userland-v1.0.4-sm75` 已包含修复后的库与 cubin，`SHA256SUMS` 已更新，`verify.sh` 通过。
+- 仓库 `targets/sm_75` 和发行包 `3.4.6/Hackintosh-cuda-userland-v1.0.4-sm75` 已包含修复后的库与 cubin；包已从 `targets/sm_75` 重新 stage，`VERSION` 记录 CUDA 库轮次提交 `d5cb4650`，`SHA256SUMS` 全量校验通过，zip 已重打并更新 `.zip.sha256`。
+- 重新打包后的包内 `libcudnn_nvk.dylib`：`3dece19ee21bb20e2f235fbf61e83bdba31dae9b4cdbb556e37f1bd3bc7482ee`；`conv2d_f32.sm_75.cubin`：`2c8ad580dea9053eb9f18c4dc00b460432d544bda490649227c70b49ec3f071c`。`verify.sh` 已在本机复跑通过（vector_add PASS=4 / cublaslt PASS=12 / gemm_ex PASS=67 / batched PASS=6）。
 - 系统安装目录 `/Library/SkyOneCode/cuda-sm75` **尚未更新**（需要管理员权限）。重新安装发行包后 App 才会实际使用新库：
 
 ```sh
