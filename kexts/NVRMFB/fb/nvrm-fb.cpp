@@ -629,10 +629,11 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool proxyFind();
     bool proxyMap();
     bool fInternal = false;     // NVKMS static display info: laptop panel (eDP/LVDS)
-    // Variable refresh rate (boot-arg nvfbvrr=1): the display supports it, WindowServer asked for it, and the vertical range
-    // the EDID gives. fVrrOn follows the last kIOFBVariableRefreshRate set and is carried by every full mode set.
+    // Variable refresh rate (boot-arg nvfbvrr=1, live debug.nvrmfb_vrr): the display supports it, WindowServer asked for
+    // it, and the vertical range the EDID gives. fVrrCapable is the connector/EDID answer; fVrrSupported is that answer
+    // gated by the runtime switch. fVrrOn follows the last kIOFBVariableRefreshRate set and is carried by every full mode set.
     uintptr_t fGammaScale[3] = { 0x10000, 0x10000, 0x10000 };   // 'gslr' 'gslg' 'gslb': 1.0 in 16.16 until WindowServer sets one
-    bool fVrrSupported = false, fVrrOn = false; unsigned fVrrMinHz = 0, fVrrMaxHz = 0;
+    bool fVrrCapable = false, fVrrSupported = false, fVrrOn = false; unsigned fVrrMinHz = 0, fVrrMaxHz = 0;
     // 10-bit and HDR10 (boot-args nvfb10bit=1, nvfbhdr=1). fHdrCapable: the display's EDID lists PQ. fHdrActive: the mode on the
     // head (or being set) is an HDR10 timing. fScan30: the scanout surface is X2B10G10R10 (told to the accelerator in the
     // nvScanoutInfo reply). fHdrMeta: the mastering metadata WindowServer last sent (kIOFBHDRMetaDataAttribute).
@@ -649,7 +650,9 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     static bool vrrAllowed();
     IOReturn setVrr(bool on);
     friend void nvrmfbColorChanged(bool needsModeset);   // a debug.nvrmfb_color_* sysctl changed: apply to every lit head
+    friend void nvrmfbDisplayChanged(int which);         // a debug.nvrmfb_{hdr,tenbit,vrr} sysctl changed: re-advertise
     bool applyVibrance();
+    void republishDisplaySetting(int which);
     NVRMBacklightHandler *fBacklight = nullptr;   // the panel's brightness control, see NVRMBacklightHandler
     void publishBacklight();
     struct NvKmsKapiDisplayMode fMode = {};
@@ -740,6 +743,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool edidModeFor(const IODetailedTimingInformationV2 *d, struct NvKmsKapiDisplayMode *m);
     unsigned addKmsRefreshModes(unsigned n);
     unsigned addDsrModes(unsigned n);
+    unsigned addIntegerScaleModes(unsigned n);
     unsigned addDerivedRateModes(unsigned n);
     unsigned addRotatedDesktops(unsigned n);
     void computeScanoutCaps(NvU32 pitchAlign);
@@ -953,7 +957,9 @@ public:
         if (!fNDT) {
             unsigned n = 0;
             if (fModeSet && fCurId != kModeId && fCurDT.pixelClock) { fDT[0] = fCurDT; fDT[0].detailedTimingModeID = (UInt32)fCurId; n = 1; }
-            fNDT = addKmsRefreshModes(n);
+            n = addKmsRefreshModes(n);
+            n = addIntegerScaleModes(n);   // must be in the first list macOS reads, or it is never shown
+            fNDT = n;
         }
         return (listBootMode() ? 1 : 0) + fNDT; }
     IOReturn getDisplayModes(IODisplayModeID *allDisplayModes) override {
@@ -1276,7 +1282,8 @@ template <typename C> static void nvrmAutoColorFormat(C *, long) {}
 // debug.nvrmfb_color_* sysctls. All default to "automatic": NVKMS decides, as before. They apply to every head.
 static NvU32 gSurroundMask = 0, gSurroundMaskOrig = 0;   // boot-arg nvfbsurround; the active mask is 0 while the group is degraded
 static bool gRotScale = false;                 // boot-arg nvfbrotscale
-static bool gHdrOn = false, gTenBit = false;   // boot-args nvfbhdr / nvfb10bit
+static int gHdrOn = 0, gTenBit = 0, gVrrOn = 0, gIntScale = 0;   // boot-args nvfbhdr / nvfb10bit / nvfbvrr / nvfbintscale; live through debug.nvrmfb_*
+static void nvrmfbInstallSysctl(void);
 static int gColorBpc = 0, gColorFormat = (int)kNvrmColorFormatAuto, gColorRange = 0, gVibrance = 0;
 // The fallbacks below let this file compile against an NVKMS interface without the fields, and then the colour controls do
 // nothing at all: every build did exactly that while the archives came from a tree missing 620-color-range.patch. A build
@@ -1530,6 +1537,8 @@ bool NVRMNVDAFramebuffer::kapiInit()
         fSpareIndex = gNDpy > 0;
         if (!fStandby) return false;
         fDpyLost = true;
+        // Also a headless placeholder until a display activates it: RTD3 must not count it as a lit head.
+        setProperty("NVRMPhantom", (unsigned long long)1, 32);
         if (gNDpy <= 0 && fIndex == 0) fDevBlind = true;   // its device was allocated with nothing attached
         // IOGraphics can map this aperture while it is offline. This timing
         // only sizes the allocation and is never submitted to a connector.
@@ -1540,7 +1549,8 @@ bool NVRMNVDAFramebuffer::kapiInit()
     } else {
         fHotplugBorn = (int)fIndex >= gNDpyBoot;
         struct nvrm_dpy_rec *r = &gDpy[fIndex];
-        fDisplay = r->handle; fConnector = r->connector; fInternal = r->internal; fVrrSupported = r->vrr && vrrAllowed();
+        fDisplay = r->handle; fConnector = r->connector; fInternal = r->internal;
+        fVrrCapable = r->vrr; fVrrSupported = fVrrCapable && vrrAllowed();
         if (fInternal) FBLOG("fb%u: display 0x%x is internal -- reporting kIOConnectionBuiltIn", fIndex, fDisplay);
         takeEdid(r->edid, r->edidSize);
         FBLOG("fb%u: EDID %u B, panel %ux%u mm (imageWidth/imageHeight)", fIndex, (unsigned)fEdidSize,
@@ -2753,6 +2763,7 @@ bool NVRMNVDAFramebuffer::activateStandby()
     takeEdid(sink.edid, sink.edidSize);
     fDpyLost = false;
     fStandby = false;
+    removeProperty("NVRMPhantom");
     publishTimingCaps();
     publishStartupTiming();
     publishDisplayAudioProperties();
@@ -3842,10 +3853,16 @@ void NVRMNVDAFramebuffer::parseBootArgs()
     if (PE_parse_boot_argn("nvfbformat", &v, sizeof v) && nvrmColorFormatValid(v)) gColorFormat = (int)v;
     if (PE_parse_boot_argn("nvfbrange", &v, sizeof v) && nvrmColorRangeValid(v)) gColorRange = (int)v;
     if (PE_parse_boot_argn("nvfbvib", &v, sizeof v) && v <= 200) gVibrance = (int)v - 100;
-    gHdrOn = PE_parse_boot_argn("nvfbhdr", &v, sizeof v) && v;
+    gHdrOn = PE_parse_boot_argn("nvfbhdr", &v, sizeof v) ? 1 : 0;
     gRotScale = PE_parse_boot_argn("nvfbrotscale", &v, sizeof v) && v;
-    gTenBit = PE_parse_boot_argn("nvfb10bit", &v, sizeof v) && v;
-    if (gHdrOn || gTenBit) FBLOG("%s%s", gTenBit ? "10-bit scanout on mode changes (nvfb10bit=1) " : "", gHdrOn ? "HDR10 advertised for PQ displays (nvfbhdr=1)" : "");
+    gTenBit = PE_parse_boot_argn("nvfb10bit", &v, sizeof v) ? 1 : 0;
+    gVrrOn = PE_parse_boot_argn("nvfbvrr", &v, sizeof v) ? 1 : 0;
+    gIntScale = PE_parse_boot_argn("nvfbintscale", &v, sizeof v) ? 1 : 0;
+    if (gHdrOn || gTenBit || gVrrOn || gIntScale)
+        FBLOG("%s%s%s%s", gTenBit ? "10-bit scanout on mode changes (nvfb10bit=1) " : "",
+              gHdrOn ? "HDR10 advertised for PQ displays (nvfbhdr=1) " : "",
+              gVrrOn ? "variable refresh advertised (nvfbvrr=1) " : "",
+              gIntScale ? "integer-scaled desktops offered (nvfbintscale=1)" : "");
     if (gColorBpc || gColorFormat != 3 || gColorRange || gVibrance)
         FBLOG("colour controls: bpc %d format %d range %d vibrance %d", gColorBpc, gColorFormat, gColorRange, gVibrance);
 }
@@ -3919,6 +3936,7 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     setProperty("IOFBMemorySize", (unsigned long long)(8ull << 30), 64);
     IORecursiveLock *sl = startLock();
     if (!sl) { FBLOG("start lock alloc failed -- refusing to start"); return false; }
+    nvrmfbInstallSysctl();
     parseBootArgs();
     IORecursiveLockLock(sl); bool kapiOk = kapiInit();
     if (kapiOk) kapiOk = configureControllerIdentity(provider);
@@ -4381,7 +4399,14 @@ bool NVRMNVDAFramebuffer::dtIsCurrent(const IODetailedTimingInformationV2 &d) co
 }
 void NVRMNVDAFramebuffer::dtSurfaceSize(const IODetailedTimingInformationV2 *d, NvU32 *w, NvU32 *h)
 {
-    *w = d->horizontalActive; *h = d->verticalActive;
+    // A non-rotated scaled mode's surface is the source image before the head scaler (horizontalScaled/verticalScaled),
+    // not the scanout raster (horizontalActive/verticalActive). Rotated modes stay raster-sized because WindowServer
+    // composites the turned desktop into raster-oriented frames itself.
+    if (d->horizontalScaled && d->verticalScaled && !(d->scalerFlags & kIOScaleRotateFlags)) {
+        *w = d->horizontalScaled; *h = d->verticalScaled;
+    } else {
+        *w = d->horizontalActive; *h = d->verticalActive;
+    }
 }
 static void dtRasterTurned(const IODetailedTimingInformationV2 *d, NvU32 *w, NvU32 *h)
 {
@@ -5043,6 +5068,44 @@ unsigned NVRMNVDAFramebuffer::addDerivedRateModes(unsigned n)
     if (n != base) FBLOG("fb%u: %u derived refresh rate(s) added (nvfbderived=1)", fIndex, n - base);
     return n;
 }
+// Integer scaling (boot-arg nvfbintscale=1, live debug.nvrmfb_intscale): for every native-raster refresh rate, offer the
+// exact 1/2, 1/3 and 1/4 desktops (both axes divisible) so the head scaler maps each desktop pixel to an N x N block.
+// IDs are 0x50000 | factor << 12 | refresh rate, clear of macOS's own, KMS (0x1xxxx), DSR (0x2xxxx), rotated (0x3xxxx),
+// derived-rate (0x4xxxx) and surround IDs.
+unsigned NVRMNVDAFramebuffer::addIntegerScaleModes(unsigned n)
+{
+    const unsigned cap = sizeof fDT / sizeof fDT[0], base = n;
+    if (!gIntScale || !fBootW || !fBootH) return n;
+    for (unsigned s = 0; s < base; s++) {
+        const IODetailedTimingInformationV2 src = fDT[s];
+        if (src.horizontalActive != fBootW || src.verticalActive != fBootH || src.horizontalScaled || src.verticalScaled || !src.pixelClock) continue;
+        const UInt64 tot = (UInt64)(src.horizontalActive + src.horizontalBlanking) * (src.verticalActive + src.verticalBlanking);
+        const unsigned hz = tot ? (unsigned)((src.pixelClock + tot / 2) / tot) : 0;
+        if (!hz || hz > 0xfff) continue;
+        for (unsigned factor = 2; factor <= kNvrmIntScaleMax && n < cap; factor++) {
+            unsigned dw = 0, dh = 0;
+            if (!nvrmIntegerScaleSize(fBootW, fBootH, factor, &dw, &dh)) continue;
+            NvU32 pitch = 0;
+            if (!nvrmCheckedPitch(dw, fPitchAlign, &pitch) || !fMemBytes || (NvU64)pitch * dh > fMemBytes) continue;
+            bool listed = false;
+            for (unsigned j = 0; j < n && !listed; j++) {
+                const IODetailedTimingInformationV2 &d = fDT[j];
+                if (d.horizontalActive != fBootW || d.verticalActive != fBootH || d.horizontalScaled != dw || d.verticalScaled != dh) continue;
+                const UInt64 dt = (UInt64)(d.horizontalActive + d.horizontalBlanking) * (d.verticalActive + d.verticalBlanking);
+                const unsigned dhz = dt ? (unsigned)((d.pixelClock + dt / 2) / dt) : 0;
+                if (dhz + 1 >= hz && dhz <= hz + 1) listed = true;
+            }
+            if (listed) continue;
+            IODetailedTimingInformationV2 b = src;
+            b.horizontalScaled = dw; b.verticalScaled = dh;
+            b.scalerFlags = src.scalerFlags & (UInt32)~kIOScaleRotateFlags;
+            b.detailedTimingModeID = 0x50000u | (factor << 12) | hz;
+            fDT[n++] = b;
+        }
+    }
+    if (n != base) FBLOG("fb%u: %u integer-scaled desktop(s) added (nvfbintscale=1)", fIndex, n - base);
+    return n;
+}
 unsigned NVRMNVDAFramebuffer::addDsrModes(unsigned n)
 {
     const unsigned cap = sizeof fDT / sizeof fDT[0], base = n;
@@ -5122,6 +5185,7 @@ IOReturn NVRMNVDAFramebuffer::setDetailedTimings(OSArray *array)
     publishRotatedSizes();
     fNewIdOnce = 0;
     n = addKmsRefreshModes(n);
+    n = addIntegerScaleModes(n);   // before DSR's larger desktops; stable IDs keep the selection across rebuilds
     { UInt32 dsr = 0; if (PE_parse_boot_argn("nvfbdsr", &dsr, sizeof dsr) && dsr) n = addDsrModes(n); }
     { UInt32 der = 0; if (PE_parse_boot_argn("nvfbderived", &der, sizeof der) && der) n = addDerivedRateModes(n); }   // opt-in, #478
     n = addRotatedDesktops(n);
@@ -5473,6 +5537,7 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_flip_n, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt6
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_flip_us_max, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gFlipUsMax, "the slowest pure flip, us");
 static bool gFbSysctl = false;
 void nvrmfbColorChanged(bool needsModeset);
+void nvrmfbDisplayChanged(int which);
 static int nvrmfbColorSysctl SYSCTL_HANDLER_ARGS
 {
     int v = *(int *)arg1;
@@ -5490,6 +5555,21 @@ SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_color_bpc, CTLTYPE_INT | CTLFLAG_RW | CTLFL
 SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_color_format, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gColorFormat, 1, nvrmfbColorSysctl, "I", "output colour format: 0 RGB, 1 YCbCr 4:2:2, 2 YCbCr 4:4:4, 3 automatic");
 SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_color_range, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gColorRange, 2, nvrmfbColorSysctl, "I", "output range: 0 automatic, 1 full, 2 limited");
 SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_color_vibrance, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gVibrance, 3, nvrmfbColorSysctl, "I", "saturation gain in percent, -100 (grey) to 100 (double); 0 off");
+static int nvrmfbDisplaySysctl SYSCTL_HANDLER_ARGS
+{
+    int v = *(int *)arg1;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || req->newptr == 0) return err;
+    if (v != 0 && v != 1) return EINVAL;
+    if (v == *(int *)arg1) return 0;
+    *(int *)arg1 = v;
+    nvrmfbDisplayChanged(arg2);   // 0 HDR10, 1 10-bit scanout, 2 variable refresh
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_hdr, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gHdrOn, 0, nvrmfbDisplaySysctl, "I", "HDR10 offered on PQ displays: 0 off, 1 on");
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_tenbit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gTenBit, 1, nvrmfbDisplaySysctl, "I", "10-bit scanout offered on mode changes: 0 off, 1 on");
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_vrr, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gVrrOn, 2, nvrmfbDisplaySysctl, "I", "variable refresh advertised to WindowServer: 0 off, 1 on");
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_intscale, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gIntScale, 3, nvrmfbDisplaySysctl, "I", "integer-scaled desktops offered: 0 off, 1 on");
 static void nvrmfbInstallSysctl(void)
 {
     if (gFbSysctl) return; gFbSysctl = true;
@@ -5508,6 +5588,8 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_late); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_deferred); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_auto);
     sysctl_register_oid(&sysctl__debug_nvrmfb_color_bpc); sysctl_register_oid(&sysctl__debug_nvrmfb_color_format);
     sysctl_register_oid(&sysctl__debug_nvrmfb_color_range); sysctl_register_oid(&sysctl__debug_nvrmfb_color_vibrance);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_hdr); sysctl_register_oid(&sysctl__debug_nvrmfb_tenbit);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vrr); sysctl_register_oid(&sysctl__debug_nvrmfb_intscale);
 }
 
 bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
@@ -6074,8 +6156,7 @@ IOReturn NVRMNVDAFramebuffer::setHdrMeta(const void *meta)
 }
 bool NVRMNVDAFramebuffer::vrrAllowed()
 {
-    UInt32 on = 0;
-    return PE_parse_boot_argn("nvfbvrr", &on, sizeof on) && on;
+    return gVrrOn != 0;
 }
 // Switch variable refresh on or off for the lit head: a commit that carries only that flag. Not lit yet: it is remembered
 // and the next full mode set applies it.
@@ -6100,6 +6181,29 @@ IOReturn NVRMNVDAFramebuffer::setVrr(bool on)
     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
     if (!ok) { fVrrOn = !on; return kIOReturnError; }
     return kIOReturnSuccess;
+}
+// Re-advertise the timing range after a live HDR10 / 10-bit / VRR switch and tell IOGraphics to re-read the modes. VRR is
+// taken away from the lit head before fVrrSupported drops, so the head commits VRR off instead of keeping the last flag.
+void NVRMNVDAFramebuffer::republishDisplaySetting(int which)
+{
+    if (which == 2) {
+        if (!vrrAllowed() && fVrrOn) (void)setVrr(false);
+        fVrrSupported = fVrrCapable && vrrAllowed();
+    }
+    if (which == 3) { fNDT = 0; fNewIdOnce = 0; }   // rebuild the mode list with/without the integer-scaled desktops
+    if (fTimingCapsPublished) publishTimingCaps();
+    (void)deliverFramebufferNotification(kIOFBNotifyDisplayModeDidChange, (void *)(uintptr_t)which);
+    const int on = which == 0 ? gHdrOn : which == 1 ? gTenBit : which == 2 ? gVrrOn : gIntScale;
+    FBLOG("fb%u: display setting %s -> %s, timing range republished (HDR %d, 10-bit %d, VRR %d, integer %d)",
+          fIndex, which == 0 ? "HDR10" : which == 1 ? "10-bit" : which == 2 ? "VRR" : "integer scaling",
+          on ? "on" : "off", gHdrOn, gTenBit, gVrrOn, gIntScale);
+}
+void nvrmfbDisplayChanged(int which)
+{
+    for (unsigned i = 0; i < 16; i++) {
+        NVRMNVDAFramebuffer *fb = gFBs[i];
+        if (fb) fb->republishDisplaySetting(which);
+    }
 }
 // Vibrance without a mode set: the primary layer's colour matrix, in a commit that carries only that.
 bool NVRMNVDAFramebuffer::applyVibrance()

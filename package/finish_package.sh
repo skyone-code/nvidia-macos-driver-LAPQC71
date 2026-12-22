@@ -1,6 +1,7 @@
 #!/bin/bash
 # finish_package.sh <pkgroot> --nvencvt <libnvencvt.dylib> --air-dis <nvmtl-air-dis> --nmsmn <NMSMN.kext> <ryzenadj> <sha256>
 #                   [--boost <nvmtl-boost>] [--vulkan-loader <loader out dir>] [--ai <Hackintosh-cuda zip>] [--trust <NMTrust.kext>]
+#                   [--nvmtl <dir built by tools/nvmtl-smi/build.sh>]
 # The package build's last stage, in one fixed order: the video codec library, the Ryzen power parts, the optional boost
 # daemon and Vulkan loader, then sums_complete.sh, then check_package.sh. Each staging script refreshes its own SHA256SUMS
 # lines; nothing here rewrites the whole list, so a file the base tree carries without a line still fails the check instead
@@ -10,7 +11,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=${1:?usage: finish_package.sh <pkgroot> --nvencvt <lib> --air-dis <bin> --nmsmn <kext> <ryzenadj> <sha256> [--boost <bin>] [--vulkan-loader <dir>]}
 shift
-NVENC=; AIRDIS=; NKEXT=; NBIN=; NSHA=; BOOST=; VLOAD=; AIZIP=; TRUST=
+NVENC=; AIRDIS=; NKEXT=; NBIN=; NSHA=; BOOST=; VLOAD=; AIZIP=; TRUST=; NVMTL=
 while [ $# -gt 0 ]; do
   case "$1" in
     --nvencvt) NVENC=${2:?}; shift 2;;
@@ -20,6 +21,7 @@ while [ $# -gt 0 ]; do
     --vulkan-loader) VLOAD=${2:?}; shift 2;;
     --ai) AIZIP=${2:?}; shift 2;;
     --trust) TRUST=${2:?}; shift 2;;
+    --nvmtl) NVMTL=${2:?}; shift 2;;
     *) echo "finish_package: unknown argument $1" >&2; exit 2;;
   esac
 done
@@ -61,6 +63,14 @@ if [ -z "$TRUST" ]; then
 fi
 if [ -n "$TRUST" ]; then bash "$HERE/stage_nmtrust.sh" "$ROOT" "$TRUST"
 else echo "finish_package: NOTE no NMTrust.kext given or found beside NMSMN: this package cannot offer code signing on"; fi
+# build_release_inputs.sh builds the telemetry suite into <out>/nvmtl; accept --nvmtl or find it beside
+# the kexts directory (<out>/nvmtl from <out>/kexts/nmsmn/NMSMN.kext).
+if [ -z "$NVMTL" ]; then
+  guess="$(dirname "$(dirname "$(dirname "$NKEXT")")")/nvmtl"
+  [ ! -x "$guess/nvmtl-smi" ] || NVMTL=$guess
+fi
+if [ -n "$NVMTL" ]; then bash "$HERE/stage_nvmtl.sh" "$ROOT" "$NVMTL"
+else echo "finish_package: NOTE no nvmtl build directory given or found: this package will not carry nvmtl-smi/nvidia-smi/libnvidia-ml"; fi
 cp "$HERE/sums_complete.sh" "$ROOT/sums_complete.sh"
 bash "$HERE/sums_refresh.sh" "$ROOT" sums_complete.sh
 bash "$HERE/check_package.sh" "$ROOT"

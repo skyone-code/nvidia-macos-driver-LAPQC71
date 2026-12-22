@@ -102,6 +102,9 @@ rollback_install() {
   # the version record follows the files it describes, or Send logs names a version that is not installed
   if [ -f "$BK/driver-version" ]; then cp -p "$BK/driver-version" /Library/NullMoth/driver-version || failed=1
   else rm -f /Library/NullMoth/driver-version || failed=1; fi
+  if [ -f "$(dirname "$0")/nvmtl_tools.sh" ]; then
+    /bin/bash "$(dirname "$0")/nvmtl_tools.sh" restore "$BK" || failed=1
+  fi
   return "$failed"
 }
 step() { echo; echo "== $*"; }; ok() { echo "   ok  $*"; }
@@ -479,6 +482,7 @@ for b in NVMTLDriver.bundle NVIDIAShared.bundle nvmtl nvmtl-allow.txt; do [ ! -e
 [ ! -d /Library/NullMoth/kexts ] || backup_copy "cached accelerators" ditto /Library/NullMoth/kexts "$BK/kexts"
 [ ! -f /Library/NullMoth/os-major ] || backup_copy "OS record" cp -p /Library/NullMoth/os-major "$BK/os-major"
 [ ! -f /Library/NullMoth/driver-version ] || backup_copy "version record" cp -p /Library/NullMoth/driver-version "$BK/driver-version"
+[ ! -f "$HERE/nvmtl_tools.sh" ] || /bin/bash "$HERE/nvmtl_tools.sh" backup "$BK" || die "back up the telemetry tools"
 # Back up the firmware from wherever it actually is. This version reads it from $FW, but a release
 # before the move kept it in $FWOLD, so on an upgrade $FW does not exist yet and backing up only $FW
 # saved nothing. Both restore paths (rollback_install and the boot-guard fallback) are gated on
@@ -531,11 +535,12 @@ for c in aircache spvcache; do
 done
 # A user's own settings survive updates: the lines between these two markers in nvrm610.conf are put back after the
 # copy below. An RTX 3050 (GA106, GH #130) ran only with NVMTL_NO_SURFACE_PAGEOFF=1 and uncached command pools, and every
-# update wrote the file fresh and dropped them. Only driver knobs (NVMTL_/NVK_/NVRM_ with plain values, and the bare NVK recipe switch BOOST=[01]) are kept; a value may carry , = * so that
+# update wrote the file fresh and dropped them. Only driver knobs (NVMTL_/NVK_/NVRM_ with plain values, including the
+# user's per-application keys NVMTL_APP_BUNDLE_*/NVMTL_APP_EXE_*, and the bare NVK recipe switch BOOST=[01]) are kept; a value may carry , = * so that
 # the per-application frame-rate list (NVMTL_FPS_LIMIT=Game=60,*=0) survives, and no shell metacharacter.
 MYCONF_START='# --- my settings, kept on update ---'; MYCONF_END='# --- end my settings ---'
 [ ! -f "$GB/nvmtl/nvrm610.conf" ] || sed -n "/^$MYCONF_START\$/,/^$MYCONF_END\$/p" "$GB/nvmtl/nvrm610.conf" \
-  | grep -E "^($MYCONF_START|$MYCONF_END|(NVMTL|NVK|NVRM)_[A-Z0-9_]+=[A-Za-z0-9._,=*-]{0,160}|BOOST=[01])\$" > "$T/my-conf" || : > "$T/my-conf"
+  | grep -E "^($MYCONF_START|$MYCONF_END|(NVMTL|NVK|NVRM)_[A-Za-z0-9_.-]+=[A-Za-z0-9._,=*-]{0,160}|BOOST=[01])\$" > "$T/my-conf" || : > "$T/my-conf"
 for b in NVMTLDriver.bundle nvmtl; do rm -rf "$GB/$b" && ditto "$HERE/Library/GPUBundles/$b" "$GB/$b" || die "copy $b (restore from $BK)"; done
 # Packages up to 2.8.1 installed NVIDIAShared.bundle, which held two of NVIDIA's closed compiler libraries. This package
 # does not carry it (the plugin only ever used it when a developer switch was set), and an update takes the old copy away.
@@ -693,6 +698,9 @@ if [ -d "$HERE/licenses" ]; then rm -rf /Library/NullMoth/licenses && ditto "$HE
 # /Library/NullMoth must stay traversable by every user: ARM apps' nm-arm lives under it and runs as the user. A root
 # shell with umask 077 (the Mac app's privileged steps) left it 700 in 2.7, which hid nm-arm from its own user.
 mkdir -p /Library/NullMoth && chmod 755 /Library/NullMoth || echo "   note: /Library/NullMoth could not be made readable (ARM apps may not start)"
+if [ -f "$HERE/nvmtl_tools.sh" ]; then
+  /bin/bash "$HERE/nvmtl_tools.sh" install "$HERE" || die "install the telemetry tools (restore from $BK)"
+fi
 if [ -f "$HERE/VERSION" ]; then mkdir -p /Library/NullMoth && tr -cd '0-9.\n' < "$HERE/VERSION" | head -n 1 > /Library/NullMoth/driver-version.tmp \
   && chmod 644 /Library/NullMoth/driver-version.tmp && mv /Library/NullMoth/driver-version.tmp /Library/NullMoth/driver-version; fi
 

@@ -227,13 +227,18 @@ static int num(CFTypeRef v, int dflt)
 // HEVC Main 4:4:4 as a requested profile. The encoder has produced 4:4:4 since the input format could select it; what a
 // client such as the Screen Sharing host needs is to NAME the profile: it sets ProfileLevel to HEVC_Main444_AutoLevel and
 // VideoToolbox only offers it to an encoder that lists the profile. The constants are not in the public SDK headers, so
-// their strings are spelled out. Behind NVMTL_NVENC_HEVC_444=1; off, the encoder lists exactly what it listed before.
+// their strings are spelled out. Behind NVMTL_NVENC_HEVC_444=1 (or NVENCVT_HEVC_444=1, which is what the system-wide
+// /usr/local/etc/nvencvt.conf accepts); off, the encoder lists exactly what it listed before.
 #define NV_PROFILE_MAIN444   CFSTR("HEVC_Main444_AutoLevel")
 #define NV_PROFILE_MAIN44410 CFSTR("HEVC_Main44410_AutoLevel")
+static bool env_is_1(const char *name)
+{
+    const char *e = getenv(name);
+    return e && e[0] == '1' && !e[1];
+}
 static bool hevc444_enabled(void)
 {
-    const char *e = getenv("NVMTL_NVENC_HEVC_444");
-    return e && e[0] == '1' && !e[1];
+    return env_is_1("NVMTL_NVENC_HEVC_444") || env_is_1("NVENCVT_HEVC_444");
 }
 static CFArrayRef profiles(bool hevc)
 {

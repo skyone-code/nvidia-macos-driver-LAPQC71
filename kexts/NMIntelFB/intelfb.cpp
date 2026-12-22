@@ -33,6 +33,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <kern/thread_call.h>
 #include <sys/sysctl.h>
@@ -55,6 +56,37 @@ extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS;
 char gIfbStepStr[48] = "none";
 SYSCTL_STRING(_debug, OID_AUTO, nmintelfb_step, CTLFLAG_RD | CTLFLAG_LOCKED, gIfbStepStr, sizeof gIfbStepStr,
               "last step the Intel panel driver reached (nmhybrid)");
+static unsigned long long gVblIrqCount, gVblTimerCount;
+SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_vbl_irq, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&gVblIrqCount,
+            "VBL interrupts delivered by the Intel display pipe");
+SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_vbl_timer, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&gVblTimerCount,
+            "VBL callbacks delivered by the software timer fallback");
+static unsigned long long gPresCount, gPresPending, gPresLate, gVblToPresLastUs, gVblToPresMaxUs, gVblToPresTotalUs;
+SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_pres_count, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&gPresCount,
+            "presented frames through the panel-owned buffers");
+SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_pres_pending, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&gPresPending,
+            "presents that replaced a still-pending flip (frame arrived before the previous one was scanned out)");
+SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_pres_late, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&gPresLate,
+            "presents that arrived 6.9 ms or more after the last VBL");
+SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_pres_us, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&gVblToPresLastUs,
+            "time from the last VBL callback to the latest present, in us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_pres_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&gVblToPresMaxUs,
+            "longest time from a VBL callback to a present, in us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_pres_total_us, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&gVblToPresTotalUs,
+            "sum of VBL-to-present times, in us");
+static bool gVblSysctlRegistered = false;
+static void vblRegisterSysctl() {
+    if (gVblSysctlRegistered) return;
+    gVblSysctlRegistered = true;
+    sysctl_register_oid(&sysctl__debug_nmintelfb_vbl_irq);
+    sysctl_register_oid(&sysctl__debug_nmintelfb_vbl_timer);
+    sysctl_register_oid(&sysctl__debug_nmintelfb_pres_count);
+    sysctl_register_oid(&sysctl__debug_nmintelfb_pres_pending);
+    sysctl_register_oid(&sysctl__debug_nmintelfb_pres_late);
+    sysctl_register_oid(&sysctl__debug_nmintelfb_pres_us);
+    sysctl_register_oid(&sysctl__debug_nmintelfb_pres_max_us);
+    sysctl_register_oid(&sysctl__debug_nmintelfb_pres_total_us);
+}
 
 // display firmware hand-over: a root helper writes the verified file here (package/nm_dmc_push); debug.nmintelfb_dmc_want names the
 // file this GPU needs
@@ -86,6 +118,7 @@ uint8_t displayVersion(uint16_t dev)
 
 constexpr uint32_t PLANE_CTL(int p)    { return 0x70180u + (uint32_t)p * 0x1000u; }
 constexpr uint32_t PLANE_STRIDE(int p) { return 0x70188u + (uint32_t)p * 0x1000u; }
+constexpr uint32_t PLANE_POS(int p)    { return 0x7018Cu + (uint32_t)p * 0x1000u; }
 constexpr uint32_t PLANE_SIZE(int p)   { return 0x70190u + (uint32_t)p * 0x1000u; }
 constexpr uint32_t PLANE_SURF(int p)   { return 0x7019Cu + (uint32_t)p * 0x1000u; }
 constexpr uint32_t TRANSCONF(int p)    { return 0x70008u + (uint32_t)p * 0x1000u; }
@@ -100,6 +133,37 @@ constexpr uint32_t VSYNC(int t)        { return 0x60014u + (uint32_t)t * 0x1000u
 constexpr uint32_t FRMCOUNT(int p)     { return 0x70040u + (uint32_t)p * 0x1000u; }
 // the surface the plane is scanning out right now (Linux PLANE_SURFLIVE, display 9+); PLANE_SURF is the one being armed
 constexpr uint32_t PLANE_SURFLIVE(int p) { return 0x701ACu + (uint32_t)p * 0x1000u; }
+// Skylake/Coffee Lake pipe scaler 1 (Linux SKL_PS_*): PS_1A base 0x68180, PS_1B base 0x68980 (0x800 per pipe)
+constexpr uint32_t PS_CTRL(int p)    { return 0x68180u + (uint32_t)p * 0x800u; }
+constexpr uint32_t PS_PWR_GATE(int p){ return 0x68160u + (uint32_t)p * 0x800u; }
+constexpr uint32_t PS_WIN_POS(int p) { return 0x68170u + (uint32_t)p * 0x800u; }
+constexpr uint32_t PS_WIN_SZ(int p)  { return 0x68174u + (uint32_t)p * 0x800u; }
+constexpr uint32_t PS_VPHASE(int p)  { return 0x68188u + (uint32_t)p * 0x800u; }
+constexpr uint32_t PS_HPHASE(int p)  { return 0x68194u + (uint32_t)p * 0x800u; }
+constexpr uint32_t kPsScalerEn = 1u << 31;
+constexpr uint32_t kPsBindingPlane1 = 1u << 25;   // binding value 1 = primary plane (plane 1)
+constexpr uint32_t kPsScalerModeHq = 1u << 28;    // SKL/KBL single-scaler HQ mode (DYN needs programmed coefficients)
+// panel modes: all keep the eDP native raster and only change the source surface; the Intel pipe scaler maps
+// source -> native raster. Widths stay 16:9 and pitches are multiples of 64 bytes so the hybrid DMA path accepts them.
+struct NMPanelMode { uint16_t w, h; };
+const NMPanelMode kPanelModes[] = {
+    { 1920, 1080 },   // firmware's own mode (no scaler)
+    { 1600, 900 },
+    { 1440, 810 },
+    { 1280, 720 },
+    { 1024, 576 },
+};
+constexpr unsigned kPanelModeCount = sizeof(kPanelModes) / sizeof(kPanelModes[0]);
+static inline uint16_t nmScalerPhase(uint32_t src, uint32_t dst)
+{
+    // Linux skl_scaler_calc_phase(1, hscale, false): fixed-point 16.16 scale = src/dst
+    const int32_t scale = (int32_t)(((uint64_t)src << 16) / dst);
+    int32_t phase = -0x8000 + scale / 2;
+    uint16_t trip = 0;
+    if (phase < 0) phase = 0x10000 + phase;
+    else trip = 1;   // PS_PHASE_TRIP
+    return (uint16_t)((((uint32_t)phase >> 2) & (0x7fffu << 1)) | trip);
+}
 // graphics translation table invalidate after entries change (Linux GFX_FLSH_CNTL_GEN6, enable bit 0)
 [[maybe_unused]] constexpr uint32_t kGfxFlshCntl = 0x101008u;
 uint64_t ggttRead(void *ctx, uint64_t idx) { return ((volatile uint64_t *)ctx)[idx]; }
@@ -133,8 +197,9 @@ int ifbStandDownWhy()
     return nmh_stand_down_why(nvoff, remove, starts, NVRM_GUARD_LIMIT);
 }
 
-// PLANE_CTL (display 11+): enable bit 31, format bits 27:23 (8 = XRGB 8:8:8:8, Linux PLANE_CTL_FORMAT_XRGB_8888 on
-// ICL+), tiling bits 12:10 (0 = linear)
+// PLANE_CTL: enable bit 31, tiling bits 12:10 (0 = linear).
+// Format: display 11+ uses bits 27:23 (8 = XRGB 8:8:8:8, Linux PLANE_CTL_FORMAT_XRGB_8888 on ICL+);
+// Skylake/Coffee Lake/Comet Lake (display 9) use bits 27:24 (4 = XRGB 8:8:8:8, Linux PLANE_CTL_FORMAT_XRGB_8888_SKL).
 constexpr uint32_t kEnable = 1u << 31;
 // the two power states NVRMFB registers: off, and on + usable
 IOPMPowerState kPowerStates[2] = {
@@ -142,10 +207,12 @@ IOPMPowerState kPowerStates[2] = {
     { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
 };
 constexpr uint32_t fmtOf(uint32_t ctl)  { return (ctl >> 23) & 0x1F; }
+constexpr uint32_t fmtOfVer(uint32_t ctl, uint8_t ver) { return ver <= 10 ? ((ctl >> 24) & 0xF) : fmtOf(ctl); }
+constexpr uint32_t fmtXrgb(uint8_t ver) { return ver <= 10 ? 4u : 8u; }
 constexpr uint32_t tileOf(uint32_t ctl) { return (ctl >> 10) & 0x7; }
 }
 
-// Panel brightness through the south display PWM (PCH display versions 12-20: CNP, ICP, TGP, ADP, MTP).
+// Panel brightness through the south display PWM (PCH display versions 9-20: CNP, ICP, TGP, ADP, MTP).
 // Registers from Linux intel_backlight_regs.h (MIT): BXT_BLC_PWM_CTL 0xC8250 (bit 31 enable, bit 29 polarity),
 // BXT_BLC_PWM_FREQ 0xC8254 (period in raw-clock ticks), BXT_BLC_PWM_DUTY 0xC8258. The method (keep the period and
 // polarity the firmware programmed, scale only the duty, 64-bit product so long periods do not overflow, read the
@@ -155,13 +222,17 @@ constexpr uint32_t tileOf(uint32_t ctl) { return (ctl >> 10) & 0x7; }
 static const uint32_t kBlcPwmCtl = 0xC8250, kBlcPwmFreq = 0xC8254, kBlcPwmDuty = 0xC8258;
 static const uint32_t kBlcPwmEnable = 1u << 31;
 static const SInt32 kIntelMinBacklight = 5;   // never 0: some panels switch the backlight off completely
+static const SInt32 kIntelBacklightMax = 0xFFFF;   // same normalized range as the NVRM handler AppleBacklightDisplay is tested with
 class NMIntelFB;
 class NMIntelBacklight : public IODisplayParameterHandler {
     OSDeclareDefaultStructors(NMIntelBacklight)
     NMIntelFB *fFB = nullptr;
     thread_call_t fApply = nullptr;
+    OSDictionary *fParameters = nullptr;
     volatile SInt32 fPending = -1;
-    SInt32 fLevel = 100;
+    SInt32 fLevel = kIntelBacklightMax;
+    uint32_t fSetCount = 0;
+    static const OSSymbol *sBrightnessProbe, *sLinearBrightnessProbe;
     static void applyFire(thread_call_param_t me, thread_call_param_t);
 public:
     static NMIntelBacklight *withFB(NMIntelFB *fb, SInt32 level);
@@ -183,12 +254,16 @@ class NMIntelFB : public IOFramebuffer {
     struct Irq { IOFBInterruptProc proc = nullptr; OSObject *target = nullptr; void *ref = nullptr; };
     Irq fVbl, fConnect;
     thread_call_t fVblTimer = nullptr;
-    uint64_t fVblNext = 0, fVblCalls = 0;
+    IOFilterInterruptEventSource *fVblSrc = nullptr;
+    bool fVblHw = false;
+    uint64_t fVblNext = 0, fVblCalls = 0, fLastVblAbs = 0;
     volatile bool fStopping = false;
     static void vblFire(thread_call_param_t p0, thread_call_param_t) {
         NMIntelFB *me = (NMIntelFB *)p0;
         if (me->fStopping) return;
+        me->fLastVblAbs = mach_absolute_time();
         if (me->fVbl.proc) { me->fVbl.proc(me->fVbl.target, me->fVbl.ref); me->fVblCalls++; }
+        gVblTimerCount++;
         uint64_t period; nanoseconds_to_absolutetime(me->fFrameNs, &period);
         uint64_t now = mach_absolute_time();
         me->fVblNext = (me->fVblNext && me->fVblNext + period > now) ? me->fVblNext + period : now + period;
@@ -197,7 +272,91 @@ class NMIntelFB : public IOFramebuffer {
     void armVbl() {
         fVblTimer = thread_call_allocate(vblFire, this);
         if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(fFrameNs / 1000), kMicrosecondScale, &d); fVblNext = d; thread_call_enter_delayed(fVblTimer, d); }
-        IFBLOG("vbl timer %s", fVblTimer ? "armed (60 Hz)" : "ALLOCATE FAILED");
+        IFBLOG("vbl timer %s (%llu Hz)", fVblTimer ? "armed" : "ALLOCATE FAILED",
+               (unsigned long long)(fFrameNs ? 1000000000ull / fFrameNs : 0));
+    }
+    // Real VBL from the Intel display pipe (Gen8/Gen9 register layout, display version <= 10). The software timer
+    // above drifts against the panel's own vblank; a late tick makes WindowServer miss a whole refresh.
+    bool vblIrqFilter(IOFilterInterruptEventSource *) {
+        if (!fRegs || fPipe < 0 || fPipe > 2) return false;
+        const uint32_t master = rd(0x44200u) & ~0x80000000u;
+        if (!(master & (1u << (16 + fPipe)))) return false;
+        wr(0x44200u, 0);                                  // Linux's gen8_master_intr_disable: guarantees re-arm edge
+        const uint32_t base = 0x44400u + 0x10u * (uint32_t)fPipe;
+        uint32_t iir = rd(base + 8u);
+        if (iir) wr(base + 8u, iir);
+        if (master & (1u << 20)) { uint32_t v = rd(0x44448u); if (v) wr(0x44448u, v); }
+        if (master & (1u << 22)) { uint32_t v = rd(0x44468u); if (v) wr(0x44468u, v); }
+        wr(0x44200u, 0x80000000u);
+        (void)rd(0x44200u);
+        if (!(iir & 1u)) return false;
+        gVblIrqCount++;
+        return true;
+    }
+    void vblIrqAction(IOInterruptEventSource *, int) {
+        if (fStopping) return;
+        // One callback per work-loop pass: coalesced interrupts mean several vblanks passed and WindowServer should
+        // see the latest one, not a burst of back-to-back VBLs.
+        fLastVblAbs = mach_absolute_time();
+        if (fVbl.proc) { fVbl.proc(fVbl.target, fVbl.ref); fVblCalls++; }
+    }
+    bool vblHwStart() {
+        if (fVer > 10 || fPipe < 0 || fPipe > 2 || !fPCI || !fRegs) return false;
+        int idx = -1, type = 0;
+        for (int i = 0; i < 8; i++) {
+            int t = 0;
+            if (fPCI->getInterruptType(i, &t) != kIOReturnSuccess) break;
+            if (idx < 0) { idx = i; type = t; }
+            if (t & kIOInterruptTypePCIMessaged) { idx = i; type = t; break; }
+        }
+        if (idx < 0) { IFBLOG("vbl irq: the Intel device reports no interrupt source"); return false; }
+        IOWorkLoop *wl = getWorkLoop();
+        if (!wl) { IFBLOG("vbl irq: no work loop"); return false; }
+        fVblSrc = IOFilterInterruptEventSource::filterInterruptEventSource(this,
+            OSMemberFunctionCast(IOInterruptEventAction, this, &NMIntelFB::vblIrqAction),
+            OSMemberFunctionCast(IOFilterInterruptAction, this, &NMIntelFB::vblIrqFilter), fPCI, idx);
+        if (!fVblSrc || wl->addEventSource(fVblSrc) != kIOReturnSuccess) {
+            IFBLOG("vbl irq: could not attach interrupt source %d", idx);
+            if (fVblSrc) { fVblSrc->release(); fVblSrc = nullptr; }
+            return false;
+        }
+        fPCI->setMemoryEnable(true);
+        wr(0x44200u, 0);                                  // master off while programming
+        wr(0x44444u, 0xffffffffu); wr(0x44448u, 0xffffffffu); wr(0x4444cu, 0);   // port: masked
+        wr(0x44464u, 0xffffffffu); wr(0x44468u, 0xffffffffu); wr(0x4446cu, 0);   // misc: masked
+        wr(0x444e4u, 0xffffffffu); wr(0x444e8u, 0xffffffffu); wr(0x444ecu, 0);   // PCU: masked
+        const uint32_t base = 0x44400u + 0x10u * (uint32_t)fPipe;
+        wr(base + 4u, ~1u);                               // IMR: mask everything except VBLANK
+        wr(base + 8u, 0xffffffffu);                       // clear stale status
+        (void)rd(base + 8u);
+        wr(base + 12u, 1u);                               // IER: VBLANK only
+        (void)rd(base + 12u);
+        wr(0x44200u, 0x80000000u);                        // GEN8_MASTER_IRQ_CONTROL
+        (void)rd(0x44200u);
+        fVblSrc->enable();
+        fVblHw = true;
+        vblRegisterSysctl();
+        IFBLOG("vbl irq armed (source %d %s, pipe %c)", idx, (type & kIOInterruptTypePCIMessaged) ? "MSI" : "level", 'A' + fPipe);
+        return true;
+    }
+    void vblHwStop() {
+        if (fRegs && fPipe >= 0 && fPipe <= 2) {
+            wr(0x44200u, 0);
+            const uint32_t base = 0x44400u + 0x10u * (uint32_t)fPipe;
+            wr(base + 12u, 0); wr(base + 8u, 0xffffffffu);
+            (void)rd(0x44200u);
+        }
+        if (fVblSrc) {
+            fVblSrc->disable();
+            if (IOWorkLoop *wl = getWorkLoop()) wl->removeEventSource(fVblSrc);
+            fVblSrc->release(); fVblSrc = nullptr;
+        }
+        fVblHw = false;
+    }
+    void startVbl() {
+        vblRegisterSysctl();
+        if (vblHwStart()) return;
+        armVbl();
     }
 #ifdef NMINTELFB_VIRTUAL
     IOBufferMemoryDescriptor *fVBuf = nullptr;
@@ -222,7 +381,9 @@ private:
     volatile uint8_t *fRegs = nullptr;
     IOPhysicalAddress fApertureBase = 0;
     IOPhysicalLength fApertureLen = 0;
-    uint32_t fWidth = 0, fHeight = 0, fRowBytes = 0, fSurf = 0, fRefresh16 = 60 << 16;
+    uint32_t fWidth = 0, fHeight = 0, fRowBytes = 0, fSurf = 0, fRefresh16 = 60 << 16;   // native panel raster/surface
+    uint32_t fModeW = 0, fModeH = 0, fModeRowBytes = 0;   // selected desktop surface (<= native; scaled by the pipe scaler)
+    unsigned fCurMode = 1;                                // 1-based index into kPanelModes
     uint64_t fFrameNs = 16666667ull;   // vblank period; measured from the pipe's frame counter on real hardware
     // transcoder timing (active, total, sync start/end) for getTimingInfoForDisplayMode
     uint32_t fHT = 0, fVT = 0, fHSS = 0, fHSE = 0, fVSS = 0, fVSE = 0;
@@ -230,6 +391,10 @@ private:
     int fPipe = -1;
     uint8_t fVer = 0;
     uint32_t fStrideReg = 0;                     // PLANE_STRIDE as the firmware left it, restored when going back to the boot surface
+    uint8_t fEdid[128] = {}; uint16_t fEdidSize = 0;   // panel EDID read over eDP AUX; what makes macOS offer scaled resolutions and physical size
+    int8_t fAuxPort = -1;                               // eDP DDI that answered the panel
+    bool fAuxBlSupported = false, fAuxBl16 = false;     // panel advertises standard eDP AUX brightness control
+    void readPanelEdid();
 
     // hybrid path, level 2 (nm_hybrid.h): the composited surface's pages are mapped into unused graphics-table entries and
     // the plane is flipped to them. Level 1 needs nothing here: NVAccel copies into fSurfMap.
@@ -239,10 +404,17 @@ private:
     uint64_t fGsmEntries = 0;
     struct nmh_ring fRing;
     uint32_t fHyPitch = 0, fHyHeight = 0;
+    uint32_t fBootModeW = 0, fBootModeH = 0;   // geometry the boot surface was last programmed for
+    unsigned fScalerLogs = 0;
     [[maybe_unused]] uint32_t fHyFlips = 0;
     bool hybridSetup(uint32_t pitch, uint32_t height);
     bool hybridWaitLive(int slot);
+    void retireOwnedFlip();
     void hybridWriteSurf(uint32_t surf, uint32_t strideReg);
+    void hybridScaler(bool on, uint32_t srcW, uint32_t srcH);
+    void hybridProgramBootSurface();
+    void hybridResetForMode();
+    void hybridModeProperties();
     void hybridHome();
     IOReturn hybridImport(NMHybridReq *q);
     // level 3: buffers this driver owns (nm_hybrid.h, struct nmh_own)
@@ -309,16 +481,25 @@ public:
     bool isConsoleDevice() override { return true; }
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
     const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
-    IOItemCount getDisplayModeCount() override { return 1; }
-    IOReturn getDisplayModes(IODisplayModeID *modes) override { modes[0] = 1; return kIOReturnSuccess; }
+    IOItemCount getDisplayModeCount() override { return kPanelModeCount; }
+    IOReturn getDisplayModes(IODisplayModeID *modes) override {
+        if (!modes) return kIOReturnBadArgument;
+        for (unsigned i = 0; i < kPanelModeCount; i++) modes[i] = (IODisplayModeID)(i + 1);
+        return kIOReturnSuccess;
+    }
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override;
     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi) override;
-    IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { *mode = 1; *depth = 0; return kIOReturnSuccess; }
+    IOReturn getDDCBlock(IOIndex connectIndex, UInt32 blockNumber, IOSelect blockType, IOOptionBits options, UInt8 *data, IOByteCount *length) override;
+    IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
+        if (mode) *mode = (IODisplayModeID)fCurMode;
+        if (depth) *depth = 0;
+        return kIOReturnSuccess;
+    }
     IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { return getCurrentDisplayMode(mode, depth); }
     // WindowServer showed the panel at 0.00 Hz without this (virtual panel)
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
-        if (mode != 1 || !info) return kIOReturnUnsupportedMode;
+        if (mode < 1 || (unsigned)mode > kPanelModeCount || !info) return kIOReturnUnsupportedMode;
         bzero(info, sizeof(*info));
         info->appleTimingID = kIOTimingIDInvalid;
         if (!fPclk || fHT <= fWidth || fVT <= fHeight) return kIOReturnSuccess;
@@ -328,10 +509,27 @@ public:
         d.horizontalSyncOffset = fHSS > fWidth ? fHSS - fWidth : 0; d.horizontalSyncPulseWidth = fHSE > fHSS ? fHSE - fHSS : 0;
         d.verticalActive = fHeight; d.verticalBlanking = fVT - fHeight;
         d.verticalSyncOffset = fVSS > fHeight ? fVSS - fHeight : 0; d.verticalSyncPulseWidth = fVSE > fVSS ? fVSE - fVSS : 0;
+        // scaled modes keep the native raster; the desktop (surface) is the scaled size the pipe scaler maps up
+        if (mode > 1) {
+            d.horizontalScaled = kPanelModes[mode - 1].w;
+            d.verticalScaled = kPanelModes[mode - 1].h;
+        }
         info->flags = kIODetailedTimingValid;
         return kIOReturnSuccess;
     }
-    IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override { return (mode == 1 && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupported; }
+    IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
+        if (mode < 1 || (unsigned)mode > kPanelModeCount || depth != 0) return kIOReturnUnsupported;
+        if ((unsigned)mode == fCurMode) return kIOReturnSuccess;
+        const NMPanelMode &m = kPanelModes[mode - 1];
+        hybridResetForMode();
+        fCurMode = (unsigned)mode;
+        fModeW = m.w; fModeH = m.h; fModeRowBytes = (uint32_t)m.w * 4;
+        IFBLOG("display mode %u: %ux%u (panel raster %ux%u, pipe scaler %s)", (unsigned)mode, fModeW, fModeH, fWidth, fHeight,
+               fModeW == fWidth ? "off" : "on");
+        hybridModeProperties();
+        hybridProgramBootSurface();
+        return kIOReturnSuccess;
+    }
     IOItemCount getConnectionCount() override { return 1; }
     IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override;
     IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **iref) override {
@@ -379,8 +577,8 @@ public:
         default: return IOFramebuffer::setAttributeForConnection(idx, attribute, value);
         }
     }
-    IOReturn connectFlags(IOIndex, IODisplayModeID, IOOptionBits *flags) override {
-        if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+    IOReturn connectFlags(IOIndex, IODisplayModeID mode, IOOptionBits *flags) override {
+        if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
         return kIOReturnSuccess;
     }
     IODeviceMemory *getVRAMRange() override { return getApertureRange(kIOFBSystemAperture); }
@@ -429,6 +627,103 @@ SYSCTL_PROC(_debug, OID_AUTO, nmintelfb_sample, CTLTYPE_STRING | CTLFLAG_RD | CT
             nmintelfb_sample_sysctl, "A", "64 pixels of the virtual panel: non-black and varied counts");
 #endif
 
+#ifndef NMINTELFB_VIRTUAL
+// In hybrid mode the real panel lives under NVRMDisplay, so GFX0 has no IOFramebuffer of its own. AppleGPUWrangler
+// still creates a GPU record for the Intel PCI device, and WindowServer's GPUWranglerWaitForPublish blocks 60 s waiting
+// for that record to be published. This stub is a real IOFramebuffer on GFX0 with no connections and no modes: it keeps
+// the native Intel driver off and gives GPUWrangler a framebuffer to attach to the Intel record, without registering a
+// second display with WindowServer.
+class NMIntelFBGuard : public IOFramebuffer {
+    OSDeclareDefaultStructors(NMIntelFBGuard)
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override;
+    bool start(IOService *provider) override;
+    IOReturn enableController() override { return kIOReturnSuccess; }
+    bool isConsoleDevice() override { return false; }
+    IODeviceMemory *getApertureRange(IOPixelAperture) override { return nullptr; }
+    const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
+    IOItemCount getDisplayModeCount() override { return 0; }
+    IOReturn getDisplayModes(IODisplayModeID *) override { return kIOReturnSuccess; }
+    IOReturn getInformationForDisplayMode(IODisplayModeID, IODisplayModeInformation *) override { return kIOReturnUnsupportedMode; }
+    UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
+    IOReturn getPixelInformation(IODisplayModeID, IOIndex, IOPixelAperture, IOPixelInformation *) override { return kIOReturnUnsupportedMode; }
+    IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
+        if (mode) *mode = 0; if (depth) *depth = 0; return kIOReturnSuccess;
+    }
+    IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { return getCurrentDisplayMode(mode, depth); }
+    IOReturn getTimingInfoForDisplayMode(IODisplayModeID, IOTimingInformation *) override { return kIOReturnUnsupportedMode; }
+    IOReturn setDisplayMode(IODisplayModeID, IOIndex) override { return kIOReturnUnsupported; }
+    IOReturn getDDCBlock(IOIndex, UInt32, IOSelect, IOOptionBits, UInt8 *, IOByteCount *) override { return kIOReturnUnsupported; }
+    IOItemCount getConnectionCount() override { return 0; }
+    IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override {
+        if (attribute == kIOWindowServerActiveAttribute) { if (value) *value = 0; return kIOReturnSuccess; }
+        return IOFramebuffer::getAttribute(attribute, value);
+    }
+    IOReturn setAttribute(IOSelect attribute, uintptr_t value) override {
+        if (attribute == kIOWindowServerActiveAttribute) return kIOReturnSuccess;
+        return IOFramebuffer::setAttribute(attribute, value);
+    }
+    IOReturn getAttributeForConnection(IOIndex, IOSelect attribute, uintptr_t *value) override {
+        if (!value) return kIOReturnBadArgument;
+        switch (attribute) {
+        case kConnectionEnable: case kConnectionCheckEnable: case kConnectionFlags: *value = 0; return kIOReturnSuccess;
+        case kConnectionSupportsHLDDCSense: case kConnectionSupportsAppleSense: *value = 0; return kIOReturnSuccess;
+        case kConnectionDisplayParameterCount: *value = 0; return kIOReturnSuccess;
+        default: return kIOReturnUnsupported;
+        }
+    }
+    IOReturn setAttributeForConnection(IOIndex, IOSelect, uintptr_t) override { return kIOReturnSuccess; }
+    IOReturn registerForInterruptType(IOSelect, IOFBInterruptProc, OSObject *, void *, void **) override { return kIOReturnUnsupported; }
+    IOReturn unregisterInterrupt(void *) override { return kIOReturnSuccess; }
+    IOReturn setInterruptState(void *, UInt32) override { return kIOReturnSuccess; }
+    IOReturn setGammaTable(UInt32, UInt32, UInt32, void *) override { return kIOReturnSuccess; }
+    IOReturn setGammaTable(UInt32, UInt32, UInt32, void *, bool) override { return kIOReturnSuccess; }
+    IOReturn setCLUTWithEntries(IOColorEntry *, UInt32, UInt32, IOOptionBits) override { return kIOReturnSuccess; }
+    IOReturn setApertureEnable(IOPixelAperture, IOOptionBits) override { return kIOReturnSuccess; }
+};
+OSDefineMetaClassAndStructors(NMIntelFBGuard, IOFramebuffer)
+
+IOService *NMIntelFBGuard::probe(IOService *provider, SInt32 *score)
+{
+    if (version_major != 24 && version_major != 25) return nullptr;
+    UInt32 hy = 0;
+    if (!PE_parse_boot_argn("nmhybrid", &hy, sizeof hy) || !hy) return nullptr;
+    if (PE_parse_boot_argn("-nmintelfboff", nullptr, 0)) return nullptr;
+    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+    if (!pci || pci->configRead16(0x00) != 0x8086) return nullptr;
+    uint16_t dev = pci->configRead16(kIOPCIConfigDeviceID);
+    if (!displayVersion(dev)) return nullptr;
+    IFBLOG("hybrid guard: claiming 8086:%04x to keep the native Intel driver off", dev);
+    return this;
+}
+
+bool NMIntelFBGuard::start(IOService *provider)
+{
+    if (!IOFramebuffer::start(provider)) return false;
+    setProperty("NMIntelFBGuardStub", kOSBooleanTrue);
+    IFBLOG("hybrid guard: IGPU held with a headless IOFramebuffer stub (0 connections); the panel publishes through the NVRMDisplay nub");
+    return true;
+}
+#endif
+
+static IOPCIDevice *nmIntelFindIGPU()
+{
+    OSDictionary *m = IOService::serviceMatching("IOPCIDevice");
+    OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+    OSSafeReleaseNULL(m);
+    if (!it) return nullptr;
+    IOPCIDevice *found = nullptr;
+    while (IOService *o = OSDynamicCast(IOService, it->getNextObject())) {
+        IOPCIDevice *p = OSDynamicCast(IOPCIDevice, o); if (!p) continue;
+        if (p->configRead16(0x00) != 0x8086) continue;
+        if ((p->configRead32(0x08) >> 24) != 0x03) continue;   // PCI class 0x03: display controller
+        if (!displayVersion(p->configRead16(kIOPCIConfigDeviceID))) continue;
+        found = p; break;
+    }
+    it->release();
+    return found;
+}
+
 IOService *NMIntelFB::probe(IOService *provider, SInt32 *score)
 {
     if (version_major != 24 && version_major != 25) return nullptr;   /* the 2.x line supports macOS 15 (Darwin 24) and macOS 26 (Darwin 25) only */
@@ -438,8 +733,21 @@ IOService *NMIntelFB::probe(IOService *provider, SInt32 *score)
     // machine with no Intel GPU (frames composited on the NVIDIA card must arrive in this buffer)
     fVer = 0xFF; return IOFramebuffer::probe(provider, score);
 #endif
-    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
-    if (!pci) return nullptr;
+    IOPCIDevice *pci = nullptr;
+    if (provider->getProperty("nm-intel-panel")) {
+        // Hybrid mode: the real panel lives under the spare NVRMDisplay nub on GFX0 so GPUWrangler and WindowServer
+        // keep its display pipe on the NVIDIA accelerator; the Intel PCI device is only the MMIO owner.
+        pci = nmIntelFindIGPU();
+        if (!pci) { IFBLOG("hybrid nub: Intel GPU not found"); return nullptr; }
+    } else {
+        pci = OSDynamicCast(IOPCIDevice, provider);
+        if (!pci) return nullptr;
+        UInt32 hy = 0;
+        if (PE_parse_boot_argn("nmhybrid", &hy, sizeof hy) && hy) {
+            IFBLOG("hybrid: declining IGPU attachment; the NVRMDisplay nub carries the panel");
+            return nullptr;
+        }
+    }
     if (PE_parse_boot_argn("-nmintelfboff", nullptr, 0)) { IFBLOG("off by boot-arg"); return nullptr; }
     // One switch, default off: this framebuffer takes a laptop's panel from the firmware only when nmhybrid is 1 or 2
     { int lv = 0; const int present = PE_parse_boot_argn("nmhybrid", &lv, sizeof lv);
@@ -457,13 +765,117 @@ IOService *NMIntelFB::probe(IOService *provider, SInt32 *score)
     return IOFramebuffer::probe(provider, score);
 }
 
+// The panel's EDID over eDP AUX (DDC2 over I2C-over-AUX on DDI A). Without it AppleBacklightDisplay publishes vendor "unkn"
+// and no physical size, so Display settings lists only the one firmware mode and no scaled resolutions. Gen9 (SKL/KBL) AUX
+// control words have the same bit layout nmr_aux_raw already speaks for TGL/ADLP (CNL+ SKL sync lengths); read only.
+void NMIntelFB::readPanelEdid()
+{
+    if (fVer > 10) return;
+    struct nmr_ops ops = { this,
+        [](void *c, uint32_t o) { return ((NMIntelFB *)c)->rd(o); },
+        [](void *c, uint32_t o, uint32_t x) { ((NMIntelFB *)c)->wr(o, x); },
+        [](void *, unsigned us) { IODelay(us); },
+        nullptr, nullptr, 0, nullptr };
+    auto chunk = [&](unsigned port, unsigned off, uint8_t *dst, unsigned n) -> bool {
+        uint8_t ptr = (uint8_t)off;
+        if (nmr_aux_raw(&ops, port, 4, 0x50, &ptr, 1) != 1) return false;   // I2C write, middle of transaction, bus kept
+        return nmr_aux_raw(&ops, port, 1, 0x50, dst, n) == (int)n;         // I2C read, bus released
+    };
+    uint8_t edid[128]; int gotPort = -1;
+    for (unsigned port = 0; port < 3 && gotPort < 0; port++) {
+        bool ok = true;
+        for (unsigned i = 0; i < 8 && ok; i++) ok = chunk(port, i * 16, edid + i * 16, 16);
+        if (!ok) continue;
+        const uint8_t hdr[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+        if (memcmp(edid, hdr, sizeof hdr) != 0) continue;
+        uint8_t sum = 0; for (unsigned i = 0; i < 128; i++) sum = (uint8_t)(sum + edid[i]);
+        if (sum) continue;
+        gotPort = (int)port;
+    }
+    if (gotPort < 0) { IFBLOG("hybrid: panel EDID: no valid answer on eDP AUX (DDI A/B/C)"); return; }
+    memcpy(fEdid, edid, sizeof fEdid); fEdidSize = sizeof fEdid;
+    setProperty("IODisplayEDID", fEdid, fEdidSize);
+    fAuxPort = (int8_t)gotPort;
+    uint8_t dp[5] = {};
+    if (nmr_dpcd_rd(&ops, (unsigned)gotPort, 0x700, dp, 5) == 5) {
+        fAuxBlSupported = (dp[2] & 0x02) != 0;   // DP_EDP_BACKLIGHT_BRIGHTNESS_AUX_SET_CAP (0x702 bit 1)
+        fAuxBl16 = (dp[2] & 0x04) != 0;          // DP_EDP_BACKLIGHT_BRIGHTNESS_BYTE_COUNT (0x702 bit 2)
+        IFBLOG("backlight: eDP DPCD 0x700 %02x %02x %02x %02x %02x (AUX brightness %s%s)", dp[0], dp[1], dp[2], dp[3], dp[4],
+               fAuxBlSupported ? "supported" : "not advertised", fAuxBlSupported ? (fAuxBl16 ? ", 16-bit" : ", 8-bit") : "");
+        setProperty("NMIntelFBAuxBacklight", (unsigned long long)(fAuxBlSupported ? (fAuxBl16 ? 2 : 1) : 0), 32);
+        // Force the panel's backlight source back to the PWM pin: while DPCD 0x721 mode is DPCD/AUX (2), writes to the
+        // PCH PWM duty register change nothing on the physical backlight. Apple's/our brightness path drives PWM.
+        uint8_t ctl = 0, mode = 0;
+        bool pwmForced = false;
+        if (nmr_dpcd_rd(&ops, (unsigned)gotPort, 0x721, &mode, 1) == 1) {
+            const uint8_t pm = (uint8_t)(mode & ~0x03u);   // 00 = PWM control mode
+            if (pm != mode) {
+                if (nmr_dpcd_wr1(&ops, (unsigned)gotPort, 0x721, pm) == 1) {
+                    uint8_t back = 0;
+                    if (nmr_dpcd_rd(&ops, (unsigned)gotPort, 0x721, &back, 1) == 1 && back == pm) pwmForced = true;
+                    IFBLOG("backlight: DPCD 0x721 0x%02x -> 0x%02x (PWM mode, readback 0x%02x)", mode, pm, back);
+                }
+            } else { pwmForced = true; }
+        }
+        if (nmr_dpcd_rd(&ops, (unsigned)gotPort, 0x720, &ctl, 1) == 1) {
+            if (!(ctl & 0x01)) (void)nmr_dpcd_wr1(&ops, (unsigned)gotPort, 0x720, (uint8_t)(ctl | 0x01));
+            IFBLOG("backlight: DPCD 0x720 display control 0x%02x (backlight enable %s)", ctl, (ctl & 1) ? "on" : "was off, set on");
+        }
+        uint8_t hdr = 0;
+        if (nmr_dpcd_rd(&ops, (unsigned)gotPort, 0x344, &hdr, 1) == 1 && (hdr & 0x10u)) {
+            (void)nmr_dpcd_wr1(&ops, (unsigned)gotPort, 0x344, (uint8_t)(hdr & ~0x10u));   // Intel HDR TCON AUX brightness off
+            IFBLOG("backlight: Intel TCON 0x344 0x%02x -> 0x%02x (AUX brightness off)", hdr, (uint8_t)(hdr & ~0x10u));
+        }
+        setProperty("NMIntelFBPwmForced", (unsigned long long)(pwmForced ? 1 : 0), 32);
+    }
+    const unsigned v = ((unsigned)edid[8] << 8) | edid[9];
+    const unsigned prod = ((unsigned)edid[11] << 8) | edid[10];
+    IFBLOG("hybrid: panel EDID read on DDI %c: vendor %u product 0x%04x, %ux%u mm, EDID %u.%u", 'A' + gotPort, v, prod,
+           edid[21] * 10, edid[22] * 10, edid[18], edid[19]);
+}
+
+IOReturn NMIntelFB::getDDCBlock(IOIndex, UInt32 blockNumber, IOSelect blockType, IOOptionBits, UInt8 *data, IOByteCount *length)
+{
+    static uint32_t calls;
+    if (calls < 4) { calls++; IFBLOG("hybrid: getDDCBlock call %u: block %u type 0x%x len %llu (have %u)", calls, (unsigned)blockNumber, (unsigned)blockType, (unsigned long long)(length ? *length : 0), (unsigned)fEdidSize); }
+    if (blockType != kIODDCBlockTypeEDID || blockNumber != 1 || fEdidSize < 128 || !data || !length || *length < 128)
+        return kIOReturnUnsupported;
+    memcpy(data, fEdid, 128); *length = 128;
+    return kIOReturnSuccess;
+}
+
 bool NMIntelFB::adoptFirmwareMode()
 {
+    // Coffee Lake firmware hands off with plane 1 programmed and the pipe disabled (the last frame holds for the ~30 ms
+    // before Apple's driver starts). Re-enable that pipe while the eDP transcoder and power wells are still up, then adopt it.
+    int edpPipe = -1;
+    const uint32_t tdredp = rd(0x6F400u);
+    if (fVer <= 10 && (tdredp & kEnable)) {
+        const uint32_t sel = (tdredp >> 12) & 7;
+        if (sel <= 4) edpPipe = 0; else if (sel <= 7) edpPipe = (int)sel - 4;
+    }
     // the panel is on whichever pipe the firmware used; take the first pipe whose transcoder and plane 1 are both on
     for (int p = 0; p < 4; p++) {
         uint32_t conf = rd(TRANSCONF(p)), ctl = rd(PLANE_CTL(p));
-        if (!(conf & kEnable) || !(ctl & kEnable)) continue;
-        if (fmtOf(ctl) != 8) { IFBLOG("pipe %c: plane format %u is not XRGB8888 - leaving the firmware screen", 'A' + p, fmtOf(ctl)); return false; }
+        // a pipe this display does not have reads as all ones on some parts; it is not scanning anything out
+        if (conf == ~0u || ctl == ~0u) continue;
+        if (!(ctl & kEnable)) continue;
+        if (!(conf & kEnable)) {
+            if (fVer > 10) continue;
+            IFBLOG("pipe %c: firmware left the pipe off with plane 1 on - re-enabling it", 'A' + p);
+            wr(TRANSCONF(p), conf | kEnable);
+            (void)rd(TRANSCONF(p));
+            IOSleep(60);
+            const uint32_t r0 = rd(FRMCOUNT(p));
+            IOSleep(120);
+            const uint32_t r1 = rd(FRMCOUNT(p));
+            conf = rd(TRANSCONF(p));
+            if (!(conf & kEnable) || r1 == r0) {
+                IFBLOG("pipe %c: re-enable failed (conf 0x%08x, frames %u -> %u)", 'A' + p, conf, r0, r1);
+                continue;
+            }
+        }
+        if (fmtOfVer(ctl, fVer) != fmtXrgb(fVer)) { IFBLOG("pipe %c: plane format %u is not XRGB8888 - leaving the firmware screen", 'A' + p, fmtOfVer(ctl, fVer)); return false; }
         if (tileOf(ctl) != 0) { IFBLOG("pipe %c: plane is tiled (%u) - leaving the firmware screen", 'A' + p, tileOf(ctl)); return false; }
         uint32_t size = rd(PLANE_SIZE(p)), stride = rd(PLANE_STRIDE(p)) & 0x7FF;
         fStrideReg = rd(PLANE_STRIDE(p));
@@ -476,10 +888,32 @@ bool NMIntelFB::adoptFirmwareMode()
         if ((uint64_t)fSurf + (uint64_t)fRowBytes * fHeight > fApertureLen) {
             IFBLOG("pipe %c: surface at 0x%x is past the %llu MiB aperture", 'A' + p, fSurf, (unsigned long long)(fApertureLen >> 20)); return false;
         }
-        // the transcoder that feeds pipe p is p on these display versions (eDP on transcoder A in every recording)
-        fHT = (rd(HTOTAL(p)) >> 16) + 1; fVT = (rd(VTOTAL(p)) >> 16) + 1;
-        fHSS = (rd(HSYNC(p)) & 0xFFFF) + 1; fHSE = (rd(HSYNC(p)) >> 16) + 1;
-        fVSS = (rd(VSYNC(p)) & 0xFFFF) + 1; fVSE = (rd(VSYNC(p)) >> 16) + 1;
+        // Letting the pipe scan a wrong surface would black the panel: require real pixels in the firmware's buffer.
+        {
+            IODeviceMemory *pm = IODeviceMemory::withRange(fApertureBase + fSurf, (IOPhysicalLength)fRowBytes * fHeight);
+            IOMemoryMap *map = pm ? pm->map(kIOMapWriteCombineCache) : nullptr;
+            if (pm) pm->release();
+            bool lit = false; uint32_t sample = 0; uint64_t off = 0;
+            if (map) {
+                volatile uint32_t *q = (volatile uint32_t *)map->getVirtualAddress();
+                const IOByteCount words = map->getLength() / 4;
+                for (IOByteCount i = 0; i < words; i++) {
+                    const uint32_t v = q[i];
+                    if (v & 0x00FFFFFFu) { lit = true; sample = v; off = (uint64_t)i * 4; break; }
+                }
+                map->release();
+            }
+            if (!lit) {
+                IFBLOG("pipe %c: surface at 0x%x has no non-black pixels (sample 0x%08x at %llu) - refusing it", 'A' + p, fSurf, sample, off);
+                return false;
+            }
+            IFBLOG("pipe %c: surface preview 0x%08x at byte %llu", 'A' + p, sample, off);
+        }
+        // eDP on SKL/CFL uses the EDP transcoder's timing block (0x6F000), not transcoder A (0x60000).
+        const uint32_t tbase = (p == edpPipe) ? 0x6F000u : 0x60000u + (uint32_t)p * 0x1000u;
+        fHT = (rd(tbase) >> 16) + 1; fVT = (rd(tbase + 0x0C) >> 16) + 1;
+        fHSS = (rd(tbase + 0x08) & 0xFFFF) + 1; fHSE = (rd(tbase + 0x08) >> 16) + 1;
+        fVSS = (rd(tbase + 0x14) & 0xFFFF) + 1; fVSE = (rd(tbase + 0x14) >> 16) + 1;
         // refresh: count vblanks for 250 ms (a 30-240 Hz panel gives 7-60 counts); fall back to 60 Hz if it does not move
         uint32_t f0 = rd(FRMCOUNT(p)); uint64_t t0 = mach_absolute_time();
         IOSleep(250);
@@ -493,12 +927,16 @@ bool NMIntelFB::adoptFirmwareMode()
             fPclk = (uint64_t)fHT * fVT * mhz / 1000;
         } else fPclk = (uint64_t)fHT * fVT * 60;
         fPipe = p;
-        IFBLOG("pipe %c: %ux%u stride %u surface 0x%x totals %ux%u, %u vblanks in %llu ms -> %u.%02u Hz, pclk %llu", 'A' + p,
-               fWidth, fHeight, fRowBytes, fSurf, fHT, fVT, frames, (unsigned long long)(ns / 1000000),
+        fModeW = fWidth; fModeH = fHeight; fModeRowBytes = fRowBytes; fCurMode = 1;
+        IFBLOG("pipe %c: %ux%u stride %u surface 0x%x totals %ux%u (%s timing), %u vblanks in %llu ms -> %u.%02u Hz, pclk %llu", 'A' + p,
+               fWidth, fHeight, fRowBytes, fSurf, fHT, fVT, p == edpPipe ? "eDP" : "pipe", frames, (unsigned long long)(ns / 1000000),
                fRefresh16 >> 16, ((fRefresh16 & 0xFFFF) * 100) >> 16, (unsigned long long)fPclk);
         return true;
     }
-    IFBLOG("no pipe is scanning out - the firmware left the panel off; leaving it to the firmware framebuffer");
+    IFBLOG("no pipe is scanning out - the firmware left the panel off; leaving it to the firmware framebuffer (pci cmd 0x%04x)", fPCI ? fPCI->configRead16(kIOPCIConfigCommand) : 0);
+    for (int p = 0; p < 4; p++)
+        IFBLOG("pipe %c raw: pipeconf 0x%08x plane_ctl 0x%08x stride 0x%08x size 0x%08x surf 0x%08x live 0x%08x", 'A' + p,
+               rd(TRANSCONF(p)), rd(PLANE_CTL(p)), rd(PLANE_STRIDE(p)), rd(PLANE_SIZE(p)), rd(PLANE_SURF(p)), rd(PLANE_SURFLIVE(p)));
     return false;
 }
 
@@ -506,6 +944,7 @@ bool NMIntelFB::start(IOService *provider)
 {
 #ifdef NMINTELFB_VIRTUAL
     fWidth = 1920; fHeight = 1080; fRowBytes = 7680; fSurf = 0; fPipe = 0;
+    fModeW = 1920; fModeH = 1080; fModeRowBytes = 7680; fCurMode = 1;
     fHT = 2200; fVT = 1125; fHSS = 2008; fHSE = 2052; fVSS = 1084; fVSE = 1089; fPclk = 148500000ull;   // CEA 1080p60
     fVBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
                                                              (mach_vm_size_t)fRowBytes * fHeight, 0xFFFFFFFFFFFFF000ull);
@@ -529,6 +968,7 @@ bool NMIntelFB::start(IOService *provider)
     return true;
 #endif
     fPCI = OSDynamicCast(IOPCIDevice, provider);
+    if (!fPCI && provider->getProperty("nm-intel-panel")) fPCI = nmIntelFindIGPU();
     if (!fPCI) return false;
     // nmhybriddelay=<s>: wait before taking the panel (some machines froze without it). Bounded at 120 s; the guard's
     // verdict is read again afterwards, because a long wait is exactly when it can change.
@@ -549,6 +989,7 @@ bool NMIntelFB::start(IOService *provider)
     fApertureBase = ap->getPhysicalAddress(); fApertureLen = ap->getLength();
     ifbStep(NMH_STEP_MMIO);
     if (!adoptFirmwareMode()) { OSSafeReleaseNULL(fMMIO); fRegs = nullptr; return false; }
+    readPanelEdid();
     ifbStep(NMH_STEP_ADOPT);
     // Head 4 of the NVIDIA accelerator (NVAccel): WindowServer composites this panel on the NVIDIA card and the
     // display pipe copies each frame into fSurfMap.
@@ -569,6 +1010,11 @@ bool NMIntelFB::start(IOService *provider)
     }
     setProperty("IOFBDependentID", 0x4E56524D00000001ull, 64);
     setProperty("IOFBDependentIndex", 4ull, 32);
+    if (fPclk && fWidth <= fHSS && fHSS < fHSE && fHSE <= fHT && fHeight <= fVSS && fVSS < fVSE && fVSE <= fVT) {
+        UInt32 k5[13] = { 0x4b350001u, (UInt32)fPclk, fWidth, fHSS, fHSE, fHT, fHeight, fVSS, fVSE, fVT,
+                          fRefresh16 >> 16, 1, 1 };
+        if (OSData *d = OSData::withBytes(k5, sizeof k5)) { setProperty("NVRMTiming", d); d->release(); }
+    }
     resumeCapture();
     tcStart();
     { int a = 0; fDmcOn = PE_parse_boot_argn("nmhybriddmc", &a, sizeof a) && a == 1;
@@ -589,8 +1035,9 @@ bool NMIntelFB::start(IOService *provider)
     setProperty("NMIntelFBHybridLevel", (unsigned long long)fHyLevel, 32);
     setProperty("NMIntelFBPipe", (unsigned long long)fPipe, 32);
     setProperty("NMIntelFBDisplayVersion", fVer, 32);
+    hybridModeProperties();
     setProperty("built-in", kOSBooleanTrue);   // the panel is the laptop's own (kConnectionFlags says so too)
-    armVbl();
+    startVbl();
     registerPowerDriver(this, kPowerStates, 2);
     IFBLOG("built-in panel published (%ux%u)", fWidth, fHeight);
     return true;
@@ -616,6 +1063,7 @@ void NMIntelFB::startUnwind()
     if (gVirt == this) { sysctl_unregister_oid(&sysctl__debug_nmintelfb_sample); gVirt = nullptr; }
 #endif
     // thread_call_cancel_wait is not exported to kexts: cancel and retry the free until the callback is out (as NVRMFB)
+    vblHwStop();
     if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
     if (fBacklight) { fBacklight->terminate(kIOServiceSynchronous); fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); }
     fPwmPeriod = 0;
@@ -634,31 +1082,37 @@ void NMIntelFB::stop(IOService *provider)
 IODeviceMemory *NMIntelFB::getApertureRange(IOPixelAperture aperture)
 {
     if (aperture != kIOFBSystemAperture) return nullptr;
+    // the boot surface mapped by fSurfMap is always the native panel raster, even while a smaller desktop is selected
     return IODeviceMemory::withRange(fApertureBase + fSurf, (IOPhysicalLength)fRowBytes * fHeight);
 }
 
 IOReturn NMIntelFB::getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info)
 {
-    if (mode != 1 || !info) return kIOReturnBadArgument;
+    if (mode < 1 || (unsigned)mode > kPanelModeCount || !info) return kIOReturnBadArgument;
+    const NMPanelMode &m = kPanelModes[mode - 1];
     bzero(info, sizeof(*info));
-    info->maxDepthIndex = 0; info->nominalWidth = fWidth; info->nominalHeight = fHeight;
-    info->refreshRate = fRefresh16; info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+    info->maxDepthIndex = 0; info->nominalWidth = m.w; info->nominalHeight = m.h;
+    info->refreshRate = fRefresh16;
+    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
     return kIOReturnSuccess;
 }
 
 IOReturn NMIntelFB::getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi)
 {
-    if (mode != 1 || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
+    if (mode < 1 || (unsigned)mode > kPanelModeCount || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
+    const NMPanelMode &m = kPanelModes[mode - 1];
     bzero(pi, sizeof(*pi));
-    pi->bytesPerRow = fRowBytes; pi->bytesPerPlane = 0; pi->bitsPerPixel = 32; pi->pixelType = kIORGBDirectPixels;
+    pi->bytesPerRow = (uint32_t)m.w * 4; pi->bytesPerPlane = 0; pi->bitsPerPixel = 32; pi->pixelType = kIORGBDirectPixels;
     pi->componentCount = 3; pi->bitsPerComponent = 8;
     pi->componentMasks[0] = 0x00FF0000; pi->componentMasks[1] = 0x0000FF00; pi->componentMasks[2] = 0x000000FF;
     strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof(pi->pixelFormat));
-    pi->activeWidth = fWidth; pi->activeHeight = fHeight;
+    pi->activeWidth = m.w; pi->activeHeight = m.h;
     return kIOReturnSuccess;
 }
 
 OSDefineMetaClassAndStructors(NMIntelBacklight, IODisplayParameterHandler)
+const OSSymbol *NMIntelBacklight::sBrightnessProbe = nullptr;
+const OSSymbol *NMIntelBacklight::sLinearBrightnessProbe = nullptr;
 
 NMIntelBacklight *NMIntelBacklight::withFB(NMIntelFB *fb, SInt32 level)
 {
@@ -666,7 +1120,9 @@ NMIntelBacklight *NMIntelBacklight::withFB(NMIntelFB *fb, SInt32 level)
     if (!h || !h->init()) { OSSafeReleaseNULL(h); return nullptr; }
     h->fFB = fb;   // not retained: the framebuffer owns this handler and terminates it in stop()
     h->fApply = thread_call_allocate(applyFire, h);
-    h->fLevel = level < 0 ? 0 : level > 100 ? 100 : level;
+    h->fLevel = level < 0 ? 0 : level > kIntelBacklightMax ? kIntelBacklightMax : level;
+    if (!sBrightnessProbe) sBrightnessProbe = OSSymbol::withCStringNoCopy("brightness-probe");
+    if (!sLinearBrightnessProbe) sLinearBrightnessProbe = OSSymbol::withCStringNoCopy("linear-brightness-probe");
     if (!h->fApply) { h->release(); return nullptr; }
     return h;
 }
@@ -674,33 +1130,65 @@ NMIntelBacklight *NMIntelBacklight::withFB(NMIntelFB *fb, SInt32 level)
 void NMIntelBacklight::free()
 {
     if (fApply) { thread_call_cancel(fApply); while (!thread_call_free(fApply)) { thread_call_cancel(fApply); IOSleep(1); } fApply = nullptr; }
+    OSSafeReleaseNULL(fParameters);
     IODisplayParameterHandler::free();
 }
 
 // The display may have no IODisplayParameters yet; IODisplay::setProperties() only accepts parameters listed there.
+// CoreDisplay converts between user and linear brightness by writing one probe and reading the other; without the
+// probes CoreBrightness finds no usable backlight device (NVRMBacklightHandler does the same).
 bool NMIntelBacklight::setDisplay(IODisplay *display)
 {
     if (!display) return false;
     OSObject *old = display->copyProperty(gIODisplayParametersKey);
     OSDictionary *cur = OSDynamicCast(OSDictionary, old);
-    OSDictionary *params = cur ? OSDictionary::withDictionary(cur) : OSDictionary::withCapacity(2);
+    OSDictionary *params = cur ? OSDictionary::withDictionary(cur) : OSDictionary::withCapacity(4);
     OSSafeReleaseNULL(old);
     if (!params) return false;
-    IODisplay::addParameter(params, gIODisplayBrightnessKey, 0, 100);
+    IODisplay::addParameter(params, gIODisplayBrightnessKey, 0, kIntelBacklightMax);
     IODisplay::setParameter(params, gIODisplayBrightnessKey, fLevel);
-    IODisplay::addParameter(params, gIODisplayLinearBrightnessKey, 0, 100);
+    IODisplay::addParameter(params, gIODisplayLinearBrightnessKey, 0, kIntelBacklightMax);
     IODisplay::setParameter(params, gIODisplayLinearBrightnessKey, fLevel);
+    IODisplay::addParameter(params, sBrightnessProbe, 0, kIntelBacklightMax);
+    IODisplay::setParameter(params, sBrightnessProbe, fLevel);
+    IODisplay::addParameter(params, sLinearBrightnessProbe, 0, kIntelBacklightMax);
+    IODisplay::setParameter(params, sLinearBrightnessProbe, fLevel);
     display->setProperty(gIODisplayParametersKey, params);
-    params->release();
-    IFBLOG("backlight: brightness parameters on %s, panel at %d%%", display->getName(), (int)fLevel);
+    if (OSData *ed = OSDynamicCast(OSData, fFB->getProperty("IODisplayEDID"))) {
+        if (ed->getLength() >= 128) {
+            const uint8_t *e = (const uint8_t *)ed->getBytesNoCopy();
+            const UInt32 vendor = ((UInt32)e[8] << 8) | e[9];
+            const UInt32 product = ((UInt32)e[11] << 8) | e[10];
+            display->setProperty("IODisplayEDID", (OSObject *)ed);
+            display->setProperty("DisplayVendorID", (unsigned long long)vendor, 32);
+            display->setProperty("DisplayProductID", (unsigned long long)product, 32);
+            display->setProperty("DisplaySerialNumber", (unsigned long long)0, 32);
+            IFBLOG("backlight: EDID attached to %s: vendor 0x%04x product 0x%04x", display->getName(), (unsigned)vendor, (unsigned)product);
+        }
+    }
+    OSDictionary *replaced = fParameters;
+    fParameters = params;   // params arrives retained; kept for syncing the other parameters
+    OSSafeReleaseNULL(replaced);
+    IFBLOG("backlight: brightness parameters on %s, level %d/%d", display->getName(), (int)fLevel, (int)kIntelBacklightMax);
     return true;
 }
 
 // IODisplay calls this with the framebuffer lock held, so the register write runs from a thread call.
 bool NMIntelBacklight::doIntegerSet(OSDictionary *, const OSSymbol *paramName, UInt32 value)
 {
-    if (paramName != gIODisplayBrightnessKey && paramName != gIODisplayLinearBrightnessKey) return false;
-    fPending = value > 100 ? 100 : (SInt32)value;
+    const bool probe = paramName == sBrightnessProbe || paramName == sLinearBrightnessProbe;
+    if (!probe && paramName != gIODisplayBrightnessKey && paramName != gIODisplayLinearBrightnessKey) return false;
+    const SInt32 level = value > (UInt32)kIntelBacklightMax ? kIntelBacklightMax : (SInt32)value;
+    if (probe) {
+        // No transfer function is reported by the panel; preserve the normalized request without applying it.
+        return fParameters && IODisplay::setParameter(fParameters,
+            paramName == sBrightnessProbe ? sLinearBrightnessProbe : sBrightnessProbe, level);
+    }
+    if (fSetCount < 8) IFBLOG("backlight: request %s=%d/%d (was %d)", paramName->getCStringNoCopy(), (int)level, (int)kIntelBacklightMax, (int)fLevel);
+    fSetCount++;
+    if (fParameters) IODisplay::setParameter(fParameters,
+        paramName == gIODisplayBrightnessKey ? gIODisplayLinearBrightnessKey : gIODisplayBrightnessKey, level);
+    fPending = level;
     thread_call_enter(fApply);
     return true;
 }
@@ -711,36 +1199,47 @@ void NMIntelBacklight::applyFire(thread_call_param_t p, thread_call_param_t)
     SInt32 v;
     do { v = me->fPending; } while (!OSCompareAndSwap((UInt32)v, (UInt32)-1, (volatile UInt32 *)&me->fPending));
     if (v < 0) return;
-    uint32_t percent = (uint32_t)(v < kIntelMinBacklight ? kIntelMinBacklight : v);
-    if (me->fFB->setPanelPercent(percent)) me->fLevel = v;
-    else IFBLOG("backlight: setting %u%% did not stick", percent);
+    SInt32 percent = (SInt32)(((uint64_t)v * 100 + kIntelBacklightMax / 2) / kIntelBacklightMax);
+    if (percent < kIntelMinBacklight) percent = kIntelMinBacklight;
+    if (me->fFB->setPanelPercent((uint32_t)percent)) {
+        me->fLevel = v;
+        if (me->fSetCount <= 40) IFBLOG("backlight: applied %d%% (PWM duty register)", percent);
+    } else IFBLOG("backlight: setting %d%% did not stick", percent);
 }
 
 bool NMIntelFB::setPanelPercent(uint32_t percent)
 {
-    if (!fRegs || !fPwmPeriod || fStopping) return false;
-    uint32_t duty = (uint32_t)((uint64_t)fPwmPeriod * percent / 100);
-    wr(kBlcPwmDuty, duty);
-    return rd(kBlcPwmDuty) == duty;
+    if (!fRegs || fStopping) return false;
+    bool pwmOk = false;
+    if (fPwmPeriod) {
+        uint32_t duty = (uint32_t)((uint64_t)fPwmPeriod * percent / 100);
+        wr(kBlcPwmDuty, duty);
+        pwmOk = rd(kBlcPwmDuty) == duty;
+    }
+    if (!pwmOk) IFBLOG("backlight: %u%% PWM %s", percent, fPwmPeriod ? "readback mismatch" : "no period");
+    return pwmOk;
 }
 
 // Brightness only when the firmware enabled the PWM with a usable period; otherwise the panel keeps the level it has.
 void NMIntelFB::publishBacklight()
 {
     uint32_t ctl = rd(kBlcPwmCtl), period = rd(kBlcPwmFreq), duty = rd(kBlcPwmDuty);
-    if (ctl == ~0u || period == ~0u || !(ctl & kBlcPwmEnable) || !period || duty > period) {
+    const bool pwmOk = !(ctl == ~0u || period == ~0u || !(ctl & kBlcPwmEnable) || !period || duty > period);
+    if (!pwmOk) {
         IFBLOG("backlight: PWM ctl 0x%08x period %u duty %u - not enabled by the firmware, no brightness control", ctl, period, duty);
         return;
     }
     fPwmPeriod = period;
-    SInt32 level = (SInt32)((uint64_t)duty * 100 / period);
+    SInt32 level = (SInt32)((uint64_t)duty * kIntelBacklightMax / period);
     fBacklight = NMIntelBacklight::withFB(this, level);
     if (!fBacklight) { fPwmPeriod = 0; IFBLOG("backlight: handler allocation failed"); return; }
     fBacklight->setName("backlight");
     if (!fBacklight->attach(this)) { OSSafeReleaseNULL(fBacklight); fPwmPeriod = 0; IFBLOG("backlight: handler attach failed"); return; }
     fBacklight->registerService(kIOServiceSynchronous);
     setProperty("NMIntelFBPwmPeriod", period, 32);
-    IFBLOG("backlight: PWM period %u, panel at %d%% - brightness keys and slider through AppleBacklightDisplay", period, (int)level);
+    IFBLOG("backlight: PWM %s period %u, panel at %d/%d (was %u%%), AUX %s - brightness keys and slider through AppleBacklightDisplay",
+           pwmOk ? "on" : "off", period, (int)level, (int)kIntelBacklightMax, (unsigned)((uint64_t)duty * 100 / (period ? period : 1)),
+           fAuxBlSupported ? (fAuxBl16 ? "16-bit" : "8-bit") : "unsupported");
 }
 
 // AppleBacklightDisplay::probe takes only an LCD connection; without a backlight handler the panel stays a plain display.
@@ -779,7 +1278,7 @@ IOReturn NMIntelFB::getAttributeForConnection(IOIndex idx, IOSelect attr, uintpt
 bool NMIntelFB::ggttMap()
 {
     if (fGsm) return true;
-    if (!nmh_gen_ok(fVer)) return false;
+    if (!nmh_gen_owned_ok(fVer)) return false;
     const uint64_t len = fMMIO ? fMMIO->getLength() : 0;
     if (len < (16ull << 20)) { IFBLOG("hybrid: BAR0 is %llu MiB, the table is expected in the upper half of 16 MiB", (unsigned long long)(len >> 20)); return false; }
     const unsigned ggms = (fPCI->configRead16(0x50) >> 6) & 3;
@@ -787,38 +1286,160 @@ bool NMIntelFB::ggttMap()
     if (!gsmBytes || gsmBytes > len / 2) { IFBLOG("hybrid: graphics table size field %u does not fit BAR0", ggms); return false; }
     fGsm = (volatile uint64_t *)(fRegs + len / 2);
     fGsmEntries = gsmBytes / 8;
+    IFBLOG("hybrid: graphics table %llu MiB at BAR0+0x%llx (display version %u)", (unsigned long long)(gsmBytes >> 20),
+           (unsigned long long)(len / 2), fVer);
     return true;
 }
 
 bool NMIntelFB::hybridSetup(uint32_t pitch, uint32_t height)
 {
-    if (fHyReady) return true;
+    if (fHyReady) return fHyPitch == pitch && fHyHeight == height;
     if (fHyBad) return false;
 #define HYFAIL(...) do { fHyBad = true; IFBLOG("hybrid: import unavailable: " __VA_ARGS__); return false; } while (0)
-    if (!nmh_gen_ok(fVer)) HYFAIL("display version %u", fVer);
+    if (!nmh_gen_owned_ok(fVer)) HYFAIL("display version %u", fVer);
     if (!ggttMap()) HYFAIL("the graphics table is not reachable");
-    const uint64_t slotPages = nmh_pages_for(pitch, height), need = slotPages * (NMH_SLOTS + (fHyLevel >= NMH_OWNED ? NMH_OWN_BUFS : 0));
+    // The firmware's own plane surface must be a present PTE in the table we are about to add entries to. If the
+    // BAR0 offset or GGTT size were wrong this read is zero/garbage, and refusing here is what keeps the table intact.
+    const uint64_t fwIdx = (uint64_t)fSurf >> 12;
+    if (fwIdx >= fGsmEntries || (fGsm[fwIdx] & 1ull) == 0 || (fGsm[fwIdx] >> 12) == 0)
+        HYFAIL("the firmware surface PTE at entry %llu is 0x%llx (table has %llu entries) - wrong table layout",
+               (unsigned long long)fwIdx, (unsigned long long)(fwIdx < fGsmEntries ? fGsm[fwIdx] : 0ull),
+               (unsigned long long)fGsmEntries);
+    // Level 4 only needs the owned buffers; the four import slots are never used (Gen9 cannot import directly).
+    const unsigned nslots = fHyLevel >= NMH_OWNED ? NMH_OWN_BUFS : NMH_SLOTS;
+    const uint64_t slotPages = nmh_pages_for(pitch, height), need = slotPages * nslots;
     const uint64_t top = fGsmEntries > 512 ? fGsmEntries - 512 : 0;      // keep clear of the top 2 MiB
     const uint64_t fwLo = fSurf >> 12, fwHi = (((uint64_t)fSurf + (uint64_t)fRowBytes * fHeight) - 1) >> 12;
-    const int64_t firstS = nmh_find_free_run(ggttRead, (void *)fGsm, top, 65536, need, fwLo, fwHi);
-    if (firstS < 0) HYFAIL("no run of %llu unused entries in the top 256 MiB of %llu entries", (unsigned long long)need, (unsigned long long)fGsmEntries);
+    // A boot may leave the top 256 MiB fragmented; scan the whole table (minus the reserved tail and the firmware
+    // surface) for an all-equal free run. Only such uniform runs count as unused, so a live mapping is never taken.
+    const int64_t firstS = nmh_find_free_run(ggttRead, (void *)fGsm, top, top, need, fwLo, fwHi);
+    if (firstS < 0) HYFAIL("no run of %llu unused entries in %llu entries (%ux%u)", (unsigned long long)need,
+                          (unsigned long long)fGsmEntries, pitch, height);
     const uint64_t first = (uint64_t)firstS;
     if ((first + need) * NMH_PAGE > (1ull << 32)) HYFAIL("range ends past the 32-bit plane address");
-    nmh_ring_init(&fRing, first * NMH_PAGE, slotPages * NMH_PAGE);
+    // Keep the existing ring slot numbering (owned slots are NMH_SLOTS + i). With only three slots mapped, the
+    // logical base is moved back by the unused import slots so slot NMH_SLOTS lands on the first real entry.
+    uint64_t base = first * NMH_PAGE;
+    if (fHyLevel >= NMH_OWNED) {
+        const uint64_t lead = (uint64_t)NMH_SLOTS * slotPages;
+        if (first < lead) HYFAIL("free run at entry %llu is too low for a %llu-entry logical base", (unsigned long long)first,
+                                 (unsigned long long)lead);
+        base = (first - lead) * NMH_PAGE;
+    }
+    nmh_ring_init(&fRing, base, slotPages * NMH_PAGE);
     ifbStep(NMH_STEP_RING);
     fHyPitch = pitch; fHyHeight = height; fHyReady = true;
-    IFBLOG("hybrid: import ring %d slots x %llu KiB at table offset 0x%llx (entries %lld..%lld of %llu)", NMH_SLOTS,
-           (unsigned long long)(slotPages * 4), (unsigned long long)fRing.base, (long long)first, (long long)(first + need - 1),
-           (unsigned long long)fGsmEntries);
+    IFBLOG("hybrid: ring %u slots x %llu KiB (%ux%u) mapped at entries %lld..%lld of %llu (base 0x%llx)",
+           nslots, (unsigned long long)(slotPages * 4), pitch, height, (long long)first,
+           (long long)(first + need - 1), (unsigned long long)fGsmEntries, (unsigned long long)fRing.base);
     return true;
 #undef HYFAIL
 }
 
+// Skylake/Coffee Lake pipe scaler 1 bound to the primary plane: maps a smaller desktop surface to the native
+// eDP raster while the pipe timing stays untouched. Register fields/bits from Linux i915 skl_scaler.c / i915_reg.h.
+void NMIntelFB::hybridScaler(bool on, uint32_t srcW, uint32_t srcH)
+{
+    if (!fRegs || fPipe < 0 || fPipe > 2) return;
+    if (!on) {
+        wr(PS_CTRL(fPipe), 0);
+        (void)rd(PS_CTRL(fPipe));
+        return;
+    }
+    const uint16_t hphase = nmScalerPhase(srcW, fWidth);
+    const uint16_t vphase = nmScalerPhase(srcH, fHeight);
+    wr(PS_CTRL(fPipe), kPsScalerEn | kPsBindingPlane1 | kPsScalerModeHq);   // HQ mode, medium filter, primary plane
+    wr(PS_VPHASE(fPipe), (uint32_t)vphase);                      // low 16 = RGB/UV phase, high 16 (Y) = 0
+    wr(PS_HPHASE(fPipe), (uint32_t)hphase);
+    wr(PS_WIN_POS(fPipe), 0);                                    // destination x = 0, y = 0
+    wr(PS_WIN_SZ(fPipe), (fWidth << 16) | fHeight);              // destination = native raster
+}
+
+void NMIntelFB::hybridModeProperties()
+{
+    const unsigned hz = fRefresh16 >> 16;
+    char b[64];
+    snprintf(b, sizeof b, "%ux%u@%uHz%s", fModeW, fModeH, hz, fModeW == fWidth && fModeH == fHeight ? " native" : " iGPU-scaled");
+    setProperty("NMIntelFBCurrentMode", b);
+    setProperty("NMIntelFBIgpuRole", "scanout-only");
+}
+
+void NMIntelFB::hybridProgramBootSurface()
+{
+    if (!fRegs || fPipe < 0 || fPipe > 2 || !fModeW || !fModeH) return;
+    if (fBootModeW == fModeW && fBootModeH == fModeH) return;
+    const bool scaled = fModeW != fWidth || fModeH != fHeight;
+    hybridScaler(scaled, fModeW, fModeH);
+    wr(PLANE_POS(fPipe), 0);
+    wr(PLANE_SIZE(fPipe), ((fModeW - 1) & 0xFFFFu) | (((fModeH - 1) & 0xFFFFu) << 16));
+    const uint32_t strideReg = (fStrideReg & ~0x7FFu) | ((fModeRowBytes / 64) & 0x7FFu);
+    wr(PLANE_STRIDE(fPipe), strideReg);
+    wr(PLANE_SURF(fPipe), fSurf);
+    (void)rd(PLANE_SURF(fPipe));
+    fBootModeW = fModeW; fBootModeH = fModeH;
+    IFBLOG("hybrid: boot surface %ux%u stride 0x%08x (scaler %s)", fModeW, fModeH, strideReg, scaled ? "on" : "off");
+    if (fScalerLogs < 12) {
+        fScalerLogs++;
+        IFBLOG("hybrid: regs PS_CTRL 0x%08x PS_WIN_POS 0x%08x PS_WIN_SZ 0x%08x PS_HPHASE 0x%08x PS_VPHASE 0x%08x | "
+               "PLANE_CTL 0x%08x POS 0x%08x SIZE 0x%08x STRIDE 0x%08x SURF 0x%08x LIVE 0x%08x",
+               rd(PS_CTRL(fPipe)), rd(PS_WIN_POS(fPipe)), rd(PS_WIN_SZ(fPipe)), rd(PS_HPHASE(fPipe)), rd(PS_VPHASE(fPipe)),
+               rd(PLANE_CTL(fPipe)), rd(PLANE_POS(fPipe)), rd(PLANE_SIZE(fPipe)), rd(PLANE_STRIDE(fPipe)),
+               rd(PLANE_SURF(fPipe)), rd(PLANE_SURFLIVE(fPipe)));
+    }
+}
+
+void NMIntelFB::hybridResetForMode()
+{
+    if (!fRegs || fPipe < 0 || fPipe > 2) { fHyReady = false; fHyBad = false; fHyPitch = fHyHeight = 0; fBootModeW = fBootModeH = 0; return; }
+    if (fHyReady && (fOwnReady || fRing.live != -1 || fRing.pending != NMH_NONE)) hybridHome();
+    if (fOwnReady) {
+        if (!nmh_own_may_free(&fOwn)) {
+            IFBLOG("hybrid: mode switch deferred: an owned buffer is still in use");
+            return;
+        }
+        ownRelease();
+    }
+    nmh_ring_init(&fRing, 0, 0);
+    fHyReady = false; fHyBad = false; fHyPitch = fHyHeight = 0; fBootModeW = fBootModeH = 0;
+}
+
 void NMIntelFB::hybridWriteSurf(uint32_t surf, uint32_t strideReg)
 {
-    wr(PLANE_STRIDE(fPipe), strideReg);
+    if (surf == fSurf) {
+        // the boot surface is always the native panel raster: restore plane size and disable the pipe scaler
+        hybridScaler(false, 0, 0);
+        wr(PLANE_POS(fPipe), 0);
+        wr(PLANE_SIZE(fPipe), ((fWidth - 1) & 0xFFFFu) | (((fHeight - 1) & 0xFFFFu) << 16));
+        wr(PLANE_STRIDE(fPipe), strideReg);
+        fBootModeW = fWidth; fBootModeH = fHeight;
+    } else {
+        const bool scaled = fModeW != fWidth || fModeH != fHeight;
+        hybridScaler(scaled, fModeW, fModeH);
+        wr(PLANE_POS(fPipe), 0);
+        wr(PLANE_SIZE(fPipe), ((fModeW - 1) & 0xFFFFu) | (((fModeH - 1) & 0xFFFFu) << 16));
+        wr(PLANE_STRIDE(fPipe), strideReg);
+        fBootModeW = fBootModeH = 0;
+    }
     wr(PLANE_SURF(fPipe), surf);        // writing the surface register arms the update for the next vertical blank
     (void)rd(PLANE_SURF(fPipe));
+    if (fScalerLogs < 12) {
+        fScalerLogs++;
+        IFBLOG("hybrid: regs PS_CTRL 0x%08x PS_WIN_POS 0x%08x PS_WIN_SZ 0x%08x PS_HPHASE 0x%08x PS_VPHASE 0x%08x | "
+               "PLANE_CTL 0x%08x POS 0x%08x SIZE 0x%08x STRIDE 0x%08x SURF 0x%08x LIVE 0x%08x",
+               rd(PS_CTRL(fPipe)), rd(PS_WIN_POS(fPipe)), rd(PS_WIN_SZ(fPipe)), rd(PS_HPHASE(fPipe)), rd(PS_VPHASE(fPipe)),
+               rd(PLANE_CTL(fPipe)), rd(PLANE_POS(fPipe)), rd(PLANE_SIZE(fPipe)), rd(PLANE_STRIDE(fPipe)),
+               rd(PLANE_SURF(fPipe)), rd(PLANE_SURFLIVE(fPipe)));
+    }
+}
+
+// Retire a flip that has already reached the plane without blocking: the next owned buffer can then reuse
+// the buffer that was on screen before it. The presentation itself does not wait for the vblank -- WindowServer
+// is paced by its own vblank callback and waiting here made every frame lose one refresh period.
+void NMIntelFB::retireOwnedFlip()
+{
+    if (fRing.pending == NMH_NONE) return;
+    const int rc = nmh_flip_poll(&fRing, rd(PLANE_SURFLIVE(fPipe)), fSurf, 1);
+    if (rc == 1 && fOwn.queued >= 0) nmh_own_landed(&fOwn);
 }
 
 // polls the live register for up to 40 ms (about two frames at 60 Hz); the flip lands at the next vertical blank
@@ -852,13 +1473,27 @@ void NMIntelFB::hybridHome()
 bool NMIntelFB::ownSetup()
 {
     if (fOwnReady) return true;
-    if (fHyLevel < NMH_OWNED || !hybridSetup(fRowBytes, fHeight)) return false;
-    if (nmh_pages_for(fRowBytes, fHeight) * NMH_PAGE != fRing.slot_bytes) { IFBLOG("hybrid: owned buffers unavailable: ring slots were sized for another pitch"); return false; }
+    if (fHyLevel < NMH_OWNED) return false;
+    // Size the ring for the selected desktop mode, not the native raster: a 1280x720 mode needs 900 pages per
+    // buffer instead of 2025, so the three owned buffers fit even when the GGTT is fragmented.
+    if (fHyReady && (fHyPitch != fModeRowBytes || fHyHeight != fModeH))
+        hybridResetForMode();
+    if (!hybridSetup(fModeRowBytes, fModeH)) return false;
+    if (nmh_pages_for(fModeRowBytes, fModeH) * NMH_PAGE != fRing.slot_bytes) {
+        IFBLOG("hybrid: owned buffers unavailable: ring slots were sized for another mode"); return false;
+    }
     const uint64_t pages = fRing.slot_bytes / NMH_PAGE;
     for (int i = 0; i < NMH_OWN_BUFS; i++) {
-        IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut, (mach_vm_size_t)fRing.slot_bytes, 0xFFFFFFFFFFFFF000ull);
+        // Prefer physically contiguous 8 MiB buffers: the CE then copies one burst instead of walking a 500-run SG
+        // list, which was taking 3-4 ms per frame. Fall back to ordinary pages when no contiguous block is available.
+        IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, (mach_vm_size_t)fRing.slot_bytes, 0xFFFFFFFFFFFFF000ull);
+        if (b && b->prepare() != kIOReturnSuccess) { b->release(); b = nullptr; }
+        if (!b) b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut, (mach_vm_size_t)fRing.slot_bytes, 0xFFFFFFFFFFFFF000ull);
         if (!b || b->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(b); ownRelease(); IFBLOG("hybrid: owned buffers unavailable: allocation failed"); return false; }
         bzero(b->getBytesNoCopy(), b->getLength());
+        // The CPU never writes these pages again; write the zeroing back once so no dirty cache line can ever land
+        // over a copy-engine frame. Per-frame flushes in ACQUIRE were redundant after this.
+        b->performOperation(kIOMemoryIncoherentIOFlush, 0, (IOByteCount)fRing.slot_bytes);
         fOwnMd[i] = b;
         fOwnPages[i] = (unsigned long long *)IOMalloc((size_t)(pages * sizeof(unsigned long long)));
         if (!fOwnPages[i]) { ownRelease(); IFBLOG("hybrid: owned buffers unavailable: no memory for the page list"); return false; }
@@ -880,10 +1515,17 @@ bool NMIntelFB::ownSetup()
 }
 void NMIntelFB::ownRelease()
 {
+    const uint64_t pages = fRing.slot_bytes / NMH_PAGE;
     for (int i = 0; i < NMH_OWN_BUFS; i++) {
+        if (fGsm && fHyReady && fOwnPages[i] && pages) {
+            const uint64_t at = fRing.base / NMH_PAGE + (uint64_t)(NMH_SLOTS + i) * pages;
+            for (uint64_t p = 0; p < pages; p++) fGsm[at + p] = 0;
+        }
         if (fOwnMd[i]) { fOwnMd[i]->complete(); fOwnMd[i]->release(); fOwnMd[i] = nullptr; }
         if (fOwnPages[i]) { IOFree(fOwnPages[i], (size_t)(fOwnPageCount * sizeof(unsigned long long))); fOwnPages[i] = nullptr; }
     }
+    if (fGsm) wr(kGfxFlshCntl, 1);
+    nmh_own_init(&fOwn);
     fOwnReady = false;
 }
 
@@ -1206,10 +1848,10 @@ IOReturn NMIntelFB::hybridImport(NMHybridReq *q)
     }
     if (fHyLevel < NMH_IMPORT || !fRegs || fPipe < 0) { q->result = fHyLevel < NMH_IMPORT ? NMH_E_LEVEL : NMH_E_PROVIDER; return kIOReturnUnsupported; }
     if (q->op == NMH_OP_QUERY) {
-        q->result = nmh_import_check(fHyLevel, fVer, q->format, q->width, q->height, q->pitch, fWidth, fHeight);
+        q->result = nmh_import_check(fHyLevel, fVer, q->format, q->width, q->height, q->pitch, fModeW, fModeH);
         if (q->result != NMH_OK) return kIOReturnUnsupported;
-        if (!(fHyLevel >= NMH_OWNED ? hybridSetup(fRowBytes, fHeight) : hybridSetup(q->pitch, q->height))) { q->result = NMH_E_NOSPACE; return kIOReturnUnsupported; }
-        if (nmh_pages_for(q->pitch, q->height) * NMH_PAGE != fRing.slot_bytes) { q->result = NMH_E_SIZE; return kIOReturnUnsupported; }
+        if (!hybridSetup(fModeRowBytes, fModeH)) { q->result = NMH_E_NOSPACE; return kIOReturnUnsupported; }
+        if (nmh_pages_for(q->pitch, q->height) * NMH_PAGE > fRing.slot_bytes) { q->result = NMH_E_SIZE; return kIOReturnUnsupported; }
         int need = 0; uint32_t ev = 0;
         q->slot = nmh_ring_acquire(&fRing, q->surfaceId, &need, &ev);
         if (q->slot < 0) { q->result = NMH_E_BUSY; return kIOReturnBusy; }
@@ -1217,14 +1859,19 @@ IOReturn NMIntelFB::hybridImport(NMHybridReq *q)
         return kIOReturnSuccess;
     }
     if (q->op == NMH_OP_ACQUIRE || q->op == NMH_OP_PRESENT || q->op == NMH_OP_ABORT || q->op == NMH_OP_QUARANTINE) {
-        if (fHyLevel < NMH_OWNED || !ownSetup()) { q->result = NMH_E_NOSPACE; return kIOReturnUnsupported; }
+        if (fHyLevel < NMH_OWNED || !ownSetup()) {
+            // No owned ring: NVAccel falls back to copying into the boot surface. Put the plane/scaler into the
+            // selected mode's geometry too, so that fallback scans 1280-wide rows with a 1280-wide stride.
+            hybridProgramBootSurface();
+            q->result = NMH_E_NOSPACE; return kIOReturnUnsupported;
+        }
         if (q->op == NMH_OP_ACQUIRE) {
+            retireOwnedFlip();
             const int b = nmh_own_acquire(&fOwn);
             if (b < 0) { q->result = NMH_E_BUSY; return kIOReturnBusy; }
-            q->slot = b; q->kva = fOwnMd[b]->getBytesNoCopy(); q->pitch = fRowBytes;
+            q->slot = b; q->kva = fOwnMd[b]->getBytesNoCopy(); q->pitch = fModeRowBytes;
             if (q->flags & NMH_REQ_DEVICE_WRITES) {
-                // the copy engine will write these pages: no dirty CPU line may be left to land over its data
-                fOwnMd[b]->performOperation(kIOMemoryIncoherentIOFlush, 0, (IOByteCount)fRing.slot_bytes);
+                // flushed once at allocation (ownSetup): the CPU never dirties these pages again
                 q->pages = fOwnPages[b]; q->npages = fOwnPageCount;
             }
             return kIOReturnSuccess;
@@ -1232,23 +1879,57 @@ IOReturn NMIntelFB::hybridImport(NMHybridReq *q)
         if (q->slot < 0 || q->slot >= NMH_OWN_BUFS) { q->result = NMH_E_BUSY; return kIOReturnBadArgument; }
         if (q->op == NMH_OP_ABORT) { nmh_own_abort(&fOwn, q->slot); return kIOReturnSuccess; }
         if (q->op == NMH_OP_QUARANTINE) { nmh_own_quarantine(&fOwn, q->slot); IFBLOG("hybrid: owned buffer %d quarantined (a copy timed out; it is not used again)", q->slot); return kIOReturnSuccess; }
-        // PRESENT: flush, queue, flip, wait for the live register
-        fOwnMd[q->slot]->performOperation(kIOMemoryIncoherentIOFlush, 0, (IOByteCount)fRing.slot_bytes);
-        if (nmh_own_present(&fOwn, q->slot) != NMH_OK) { q->result = NMH_E_BUSY; return kIOReturnBusy; }
-        const int rs = NMH_SLOTS + q->slot;
-        if (nmh_flip_begin(&fRing, rs) != NMH_OK) { nmh_own_flip_failed(&fOwn); q->result = NMH_E_BUSY; return kIOReturnBusy; }
-        if (fRing.pending == NMH_NONE) { nmh_own_landed(&fOwn); return kIOReturnSuccess; }
-        hybridWriteSurf((uint32_t)nmh_slot_surf(&fRing, rs), fStrideReg);
-        if (!hybridWaitLive(rs)) {
-            fHyLevel = NMH_COPY;
-            hybridWriteSurf(fSurf, fStrideReg);
-            fRing.live = -3;
-            nmh_own_flip_failed(&fOwn);
-            q->result = NMH_E_STUCK;
-            IFBLOG("hybrid: fallback to copy: %s", nmh_why_name(NMH_E_STUCK));
-            return kIOReturnTimeout;
+        // PRESENT: flush, arm the plane for the next vertical blank and return. The hardware has one pending
+        // surface: a second write before the blank replaces the first, which is what a compositor wants (the
+        // latest frame wins). Waiting for the previous flip to land first made a frame that arrived before the
+        // blank miss it too, so it stayed on screen for two refreshes and a moving window jumped.
+        retireOwnedFlip();
+        if (fOwn.st[q->slot] != NMH_OB_WRITER) { q->result = NMH_E_BUSY; return kIOReturnBadArgument; }
+        // Timing probe: how long after the last VBL does WindowServer get the frame to the plane? > 6.9 ms misses a refresh.
+        if (fLastVblAbs) {
+            uint64_t dt = 0; absolutetime_to_nanoseconds(mach_absolute_time() - fLastVblAbs, &dt);
+            const unsigned long long us = dt / 1000ull;
+            gVblToPresLastUs = us; gVblToPresTotalUs += us;
+            if (us > gVblToPresMaxUs) gVblToPresMaxUs = us;
+            if (us >= 6900ull) gPresLate++;
         }
-        nmh_own_landed(&fOwn);
+        gPresCount++;
+        const int oldQ = fOwn.queued, oldP = fRing.pending;
+        if (oldP != NMH_NONE) gPresPending++;
+        const uint32_t oldSurf = oldP != NMH_NONE ? (uint32_t)nmh_slot_surf(&fRing, oldP) : 0;
+        // CPU-written slots must have their dirty lines written back before the plane reads them. A slot filled by the
+        // copy engine was already flushed at ACQUIRE (before the DMA) and the CPU never dirtied it since; flushing 8 MiB
+        // again here only costs time before the vblank.
+        if (!(q->flags & NMH_REQ_DEVICE_WRITES))
+            fOwnMd[q->slot]->performOperation(kIOMemoryIncoherentIOFlush, 0, (IOByteCount)fRing.slot_bytes);
+        fOwn.st[q->slot] = NMH_OB_QUEUED; fOwn.queued = q->slot;
+        const int rs = NMH_SLOTS + q->slot;
+        fRing.pending = rs; fRing.polls = 0;
+        const uint32_t newSurf = (uint32_t)nmh_slot_surf(&fRing, rs);
+        const uint32_t modeStrideReg = (fStrideReg & ~0x7FFu) | ((fModeRowBytes / 64) & 0x7FFu);
+        hybridWriteSurf(newSurf, modeStrideReg);
+        // If the old armed surface latched just before this write it is live now and must stay reserved; if the
+        // write replaced it, it will never be scanned and can go back to the free list. A blank that races the
+        // write is caught by reading SURFLIVE for a short moment.
+        int oldLatched = 0, newLatched = 0;
+        const int guard = oldP != NMH_NONE ? 20 : 1;
+        for (int i = 0; i < guard; i++) {
+            const uint32_t live = rd(PLANE_SURFLIVE(fPipe)) & ~0xFFFu;
+            if (oldP != NMH_NONE && live == oldSurf) { oldLatched = 1; break; }
+            if (live == newSurf) { newLatched = 1; break; }
+            if (i + 1 < guard) IODelay(10);
+        }
+        if (oldLatched && oldQ >= 0) {
+            if (fOwn.live >= 0 && fOwn.live != oldQ) fOwn.st[fOwn.live] = NMH_OB_FREE;
+            fOwn.st[oldQ] = NMH_OB_LIVE; fOwn.live = oldQ; fRing.live = oldP;
+        } else if (oldP != NMH_NONE && oldQ >= 0 && fOwn.st[oldQ] == NMH_OB_QUEUED) {
+            fOwn.st[oldQ] = NMH_OB_FREE;
+        }
+        if (newLatched) {
+            if (fOwn.live >= 0 && fOwn.live != q->slot) fOwn.st[fOwn.live] = NMH_OB_FREE;
+            fOwn.st[q->slot] = NMH_OB_LIVE; fOwn.live = q->slot; fOwn.queued = -1;
+            fRing.live = rs; fRing.pending = NMH_NONE; fRing.polls = 0;
+        }
         return kIOReturnSuccess;
     }
     if (!fHyReady || q->slot < 0 || q->slot >= NMH_SLOTS) { q->result = NMH_E_BUSY; return kIOReturnBadArgument; }
@@ -1303,7 +1984,7 @@ IOReturn NMIntelFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1
         if (!fSurfMap) return kIOReturnNotReady;
         r->kva = (void *)fSurfMap->getVirtualAddress();
         r->phys = 0; r->actualSize = 0;
-        r->width = fWidth; r->height = fHeight; r->pitch = fRowBytes;
+        r->width = fModeW; r->height = fModeH; r->pitch = fModeRowBytes;
         return kIOReturnSuccess;
     }
     return IOFramebuffer::callPlatformFunction(fn, wait, p1, p2, p3, p4);
@@ -1369,6 +2050,91 @@ bool NMIntelFBLoader::start(IOService *provider)
 void NMIntelFBLoader::stop(IOService *provider)
 {
     sysctl_unregister_oid(&sysctl__debug_nmintelfb_attach);
+    IOService::stop(provider);
+}
+#endif
+
+#ifndef NMINTELFB_VIRTUAL
+static int gHybridNubCreated = 0;
+class NMIntelFBHybridLoader : public IOService {
+    OSDeclareDefaultStructors(NMIntelFBHybridLoader)
+    thread_call_t fTimer = nullptr;
+    unsigned fTries = 0;
+    bool publishNub();
+    static void tick(thread_call_param_t p0, thread_call_param_t);
+public:
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+};
+OSDefineMetaClassAndStructors(NMIntelFBHybridLoader, IOService)
+
+bool NMIntelFBHybridLoader::publishNub()
+{
+    if (gHybridNubCreated) return true;
+    if (!nmIntelFindIGPU()) return false;
+    IOService *nub0 = nullptr, *nvrm = nullptr;
+    if (OSDictionary *m = IOService::serviceMatching("NVRMDisplay")) {
+        if (OSIterator *it = IOService::getMatchingServices(m)) {
+            while (IOService *n = OSDynamicCast(IOService, it->getNextObject())) {
+                OSNumber *fi = OSDynamicCast(OSNumber, n->getProperty("fb-index"));
+                if (fi && fi->unsigned32BitValue() == 0) { nub0 = n; nub0->retain(); break; }
+            }
+            it->release();
+        }
+        m->release();
+    }
+    if (nub0) { nvrm = nub0->getProvider(); if (nvrm) nvrm->retain(); }
+    if (!nub0 || !nvrm) { OSSafeReleaseNULL(nub0); OSSafeReleaseNULL(nvrm); return false; }
+    IOService *nub = OSDynamicCast(IOService, OSMetaClass::allocClassWithName("NVRMDisplay"));
+    if (!nub || !nub->init()) { if (nub) nub->release(); nub0->release(); nvrm->release(); return false; }
+    if (OSObject *pv = nub0->getProperty("gpu-id")) nub->setProperty("gpu-id", pv);
+    nub->setProperty("fb-index", 4ull, 32);
+    nub->setProperty("nm-intel-panel", kOSBooleanTrue);
+    nub0->release();
+    if (!nub->attach(nvrm)) { nub->release(); nvrm->release(); return false; }
+    nvrm->release();
+    nub->registerService();
+    nub->release();
+    gHybridNubCreated = 1;
+    IFBLOG("hybrid: Intel-panel NVRMDisplay nub published under NVRM");
+    return true;
+}
+
+void NMIntelFBHybridLoader::tick(thread_call_param_t p0, thread_call_param_t)
+{
+    NMIntelFBHybridLoader *me = (NMIntelFBHybridLoader *)p0;
+    if (!me || !me->fTimer) return;
+    me->fTries++;
+    if (me->publishNub()) return;
+    if (me->fTries >= 600) { IFBLOG("hybrid loader: gave up waiting for NVRMDisplay under NVRM"); return; }
+    uint64_t d = 0;
+    clock_interval_to_deadline(250000, kMicrosecondScale, &d);
+    thread_call_enter_delayed(me->fTimer, d);
+}
+
+bool NMIntelFBHybridLoader::start(IOService *provider)
+{
+    if (version_major != 24 && version_major != 25) return false;
+    if (!IOService::start(provider)) return false;
+    UInt32 hy = 0;
+    if (!PE_parse_boot_argn("nmhybrid", &hy, sizeof hy) || !hy) return true;
+    if (gHybridNubCreated) return true;
+    fTimer = thread_call_allocate(tick, this);
+    if (!fTimer) { IFBLOG("hybrid loader: no thread call"); return false; }
+    uint64_t d = 0;
+    clock_interval_to_deadline(100000, kMicrosecondScale, &d);
+    thread_call_enter_delayed(fTimer, d);
+    IFBLOG("hybrid loader: waiting for NVRM to publish its display device");
+    return true;
+}
+
+void NMIntelFBHybridLoader::stop(IOService *provider)
+{
+    if (fTimer) {
+        thread_call_cancel(fTimer);
+        while (!thread_call_free(fTimer)) { thread_call_cancel(fTimer); IOSleep(5); }
+        fTimer = nullptr;
+    }
     IOService::stop(provider);
 }
 #endif

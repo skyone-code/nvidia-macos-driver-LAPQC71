@@ -222,8 +222,10 @@ per-process GPU-time figure is not published by the accelerator and is an open f
 
 ## Idle power-down
 
-The opt-in D3cold monitor (boot-args `nvrtd3=1` and `nvrtd3res=<ACPI path>`, `kexts/NVRM/nv_rtd3.cpp`) powers the GPU's
-power resource off after 60 s with no lit head and no client. On a hybrid laptop it now counts the right things:
+The opt-in D3cold monitor (boot-arg `nvrtd3=1`, `kexts/NVRM/nv_rtd3.cpp`) powers the GPU's power resource off after 60 s
+with no lit head and no client. The resource is found automatically: `nvrtd3res=<ACPI path>` overrides it, otherwise the
+GPU's `_PR3` package is read, and when its references are not readable the PowerResource sibling of the GPU's ACPI node is
+used (`nv_rtd3_acpi.h`, `tools/test_nv_rtd3_acpi.py`). On a hybrid laptop it now counts the right things:
 
 - Clients include the user clients of the accelerator, where every Metal application attaches (before, only clients of the
   resource-manager service were counted, so a running app looked like an idle GPU).
@@ -232,8 +234,8 @@ power resource off after 60 s with no lit head and no client. On a hybrid laptop
 
 So the combinations are: `nmhybrid` off plus `nvrtd3=1`: the integrated GPU draws the desktop, the NVIDIA GPU powers off
 after 60 s without a Metal application and powers on when one starts. `nmhybrid` on: the GPU stays on, with or without
-`nvrtd3`. Not measured on hardware: the wake latency of the first Metal application, and whether the power resource path
-is right for a given laptop (the 1401 scan reports the candidates).
+`nvrtd3`. Not measured on hardware: the wake latency of the first Metal application, and whether `_PR3` / the sibling
+PowerResource is the right resource on the LAPQC71 (`nvrtd3res` remains the override; the 1401 scan reports the candidates).
 
 ## Mux switching (Advanced Optimus)
 

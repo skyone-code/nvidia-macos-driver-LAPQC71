@@ -193,6 +193,76 @@ never reads the word the relocation pass can go.
 **P8 Cyberpunk.** Only after P0..P7: `NVMTL_HWRT=1`, one run of the benchmark, compare to the recorded software-traversal
 number for the same settings with RT on. Flip the default only on that evidence.
 
+## Turing (SM75) status
+
+The same TTU opcode classes exist on SM75 (`ttucctl` 0x3d5, `ttuclose` 0x3d2 alternate, `ttugo` 0x3d3, `ttuld` 0x3d2,
+`ttumacrofuse` 0x9d4, `ttuopen` 0x3d0, `ttust` 0x3d1), with the same bit fields as SM120 in the disassembler's encoding
+table. What differs is the compiler and the acceleration-structure layout:
+
+- `sm75_instr_latencies.rs` has no `Op::TtuQuery` category; the probe patch adds it as `CoupledAlu`, and allows SM75 only
+  under an explicit probe environment variable (`nvk/hwrt/ttu-sm75-probe.patch`, applied after `ttu-nak`/`ttu-rq`).
+- `NVK_HWRT_TTU_OPEN_ONLY=1`: emits `TTUOPEN` + `TTUMACROFUSE(1)` + `TTULD.CLOSE` (to `TTU[0x300]`, RZ operands) + drain,
+  with no `TTUGO`; the NIR lowering substitutes a miss result because no result load runs. A single-lane, single-dispatch
+  probe on RTX 2070 Super Max-Q (TU106, SM75) passes with no fault: the SM75 RT core accepts the open/macro-fuse/close
+  protocol from this encoder.
+- `NVK_HWRT_TTU_SM75_FULL=1`: emits the unmodified 15-instruction SM120 query region (5 stores, GO, 6 loads including close).
+  On the same card it completes without fault, but the case-A probe (256 rays × 4 flag sets, 90 reference hits) returns a
+  miss for every ray. So the TTU instruction path executes on Turing, while the generation-1 SM120 structure layout is not
+  read as a valid BVH by Turing: its 128-byte nodes hold two 56-byte slots (`encode_wide_body.h`) and 64-byte triangle
+  leaves (`NVK_HWL_TRI_LEAF_SIZE`), whereas published Turing/Ampere microbenchmarks observe 128-byte nodes with up to 12
+  children and 128-byte triangle blocks (four 32-byte triangle records). Turing needs its own layout generation and
+  encoder; do not enable `NVK_HWRT_QUERY` on SM75 with the SM120 layout.
+- Next step: capture Turing bottom-level structures with the vendor Vulkan driver on a Windows/NVIDIA boot (the `hwrt_probe`
+  dump path is the reference; a minimal Vulkan dumper for Windows still needs to be built), then fit the Turing
+  header/node/leaf layout as in P1/P2 before adding an SM75 encoder.
+
+### Turing black-box progress (2026-12-23, paused until Windows dump)
+
+What is proven on RTX 2070 Super Max-Q (TU106, SM75) with the probe dylib in `/tmp/nvk_test`
+(temporary Mesa edits, not yet all folded into `ttu-sm75-probe.patch`):
+
+- `TTUOPEN` / `TTUMACROFUSE` / `TTUST` / `TTUGO` / `TTULD.CLOSE` execute on SM75. The root pointer written by `TTUST`
+  to slot 512 (`0x200`) is read and dereferenced by the TTU. `NVK_HWRT_TTU_STORE5/LOAD5` and
+  `NVK_HWRT_TTU_ROOT_HI/ROOT_ADD/OPEN_ONLY/SM75_FULL` are the probe switches currently in the temporary Mesa tree.
+- `NVK_HWRT_FORCE_MISS=1` (added to `nvk_nir_lower_ray_queries.c`) replaces the lowering's result with a miss shape while
+  keeping the query encoding; faults that survive this switch come from the TTU itself, not the software lowering.
+- Mutating the root 128 B buffer gives a clean TTU leaf-dereference oracle. With mode low-16 = `0x0080`
+  (`mode` at offset 0), header `origin` at bytes 4..15, `leafPtrLo` at 16..19 and `scale` at 20..31, a child record
+  with `word1 = 0x7FFFFFF3` makes the TTU dereference `leafPtrLo`; the MMU fault page tracks `leafPtrLo` exactly
+  (4 KB-aligned). `mode=0` and other low-16 modes tested so far never reach the leaf dereference.
+  `word1` low nibble `3` matches patent FIG.76 `leafType=3` (displaced micro-mesh, DMM): this oracle is taking the
+  DMM leaf path, not a normal triangle leaf hit.
+- Child slots are read at 8-byte stride from offset 32. On current tests slots 0..9 (offsets 32..111) act as child
+  records; slots 10/11 (112..127) do nothing, and non-8-byte-aligned offsets do nothing. Whether that is a Turing
+  format rule or a `mode=0x80` variant is unresolved. Patent US20230078932A1 FIG.75 describes 32 B header + up to
+  12 children (Ampere), so Turing may differ or `mode=0x80` selects a reduced layout.
+- Geometry probes: with `origin=(0.25,0.25,5)`, `scale=(1,1,1)` and ray direction `(0,0,-1)`, any tested
+  `word0` (0, 0x4210, 0x80000000, 0xFFFFFFFF, 0x55555555, 0xAAAAAAAA, ...) triggers the leaf dereference when the ray
+  passes exactly through the header origin (`origin.z <= ray.z` works, `origin.z > ray.z` misses). Moving the header
+  origin in X or Y by as little as 0.0001 makes every tested record miss; increasing `scale` up to 1e6 does not help.
+  Sweeping either 16-bit half of `word0` (with the other half fixed at 0/0x7fff/0xffff/0x8000/0x4000/0xc000/...) and
+  scanning both 16-bit halves of `word1` produced zero X-offset hits. 39 structured full-range box packings
+  (4/5/6/8/10/11/12/15/16-bit fields, signed/unsigned, min/max orders) also all miss.
+  Conclusion: no candidate `word0`/`word1` encoding yet produces a nonzero child box extent. The only hits so far are
+  the degenerate "ray exactly through the header origin" boundary. Do not treat these as a decoded box.
+- Prior negative evidence still stands: SM120 layout/BLAS/TLAS data all miss on Turing; the `NVK_HWRT_TTU_STORE5=256`
+  slot is not read (only `0x200` is); `mesa_shader_cache` must be disabled (`MESA_SHADER_CACHE_DISABLE=true`) and GPU
+  probes must run serially (parallel probes pollute fault results).
+
+Open items and resume plan:
+
+1. Get one real vendor-driver Turing BLAS/TLAS dump from Windows (Vulkan on the same RTX 2070 Super Max-Q):
+   build one triangle, a strip/multi-triangle BLAS, a 1-instance TLAS, and a multi-instance TLAS; dump the
+   acceleration-structure buffers plus build inputs (`AS` geometry descriptors, transforms). This is the fastest way
+   to pin header/box/child/leaf field positions and any per-node header word (mode/misc/leafPtrHi).
+2. Fit the fixed 128 B complet layout: header (mode/corner/scale/leafPtr), child record box bit fields, child count
+   (10 vs 12), leafType/data word, and leaf block layout (triangle block, instance block, DMM leaf pointer).
+3. Rebuild the SM75 encoder/layout in `nvk_hwrt_layout.h`/builder and rerun the P4 ray set; then decide whether
+   any `word` in the root node is a hardware self-address or needs relocation.
+4. Archive references: probe source and generators are in `nvk/hwrt/probe/turing/`
+   (`poke_probe.c`, `mkpack.py`, `mkframes.py`, `try_layoutA.py`, `gen_cases*.py`); patent OCR/figures and papers
+   remain in `/tmp` (`/tmp/ocr_p*.txt`, `/tmp/fig75*.png`, `/tmp/pat_dmm_full2.pdf`, `/tmp/merged_nodes.pdf`).
+
 ## Checks that run without a card
 
 ```

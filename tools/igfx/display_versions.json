@@ -376,6 +376,46 @@
   "b640": {
    "display_version": 14,
    "family": "ARL"
+  },
+  "3e91": {
+   "display_version": 9,
+   "family": "CFL"
+  },
+  "3e92": {
+   "display_version": 9,
+   "family": "CFL"
+  },
+  "3e98": {
+   "display_version": 9,
+   "family": "CFL"
+  },
+  "3e9b": {
+   "display_version": 9,
+   "family": "CFL"
+  },
+  "3e9a": {
+   "display_version": 9,
+   "family": "CFL"
+  },
+  "3ea5": {
+   "display_version": 9,
+   "family": "CFL"
+  },
+  "3ea6": {
+   "display_version": 9,
+   "family": "CFL"
+  },
+  "9bc4": {
+   "display_version": 9,
+   "family": "CML"
+  },
+  "9bc5": {
+   "display_version": 9,
+   "family": "CML"
+  },
+  "9bc8": {
+   "display_version": 9,
+   "family": "CML"
   }
  }
 }

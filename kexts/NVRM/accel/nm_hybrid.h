@@ -28,6 +28,7 @@
 #define NM_HYBRID_H
 
 #include <stdint.h>
+#include <string.h>
 #include "nv_iop_pixel.h"
 
 #define NMH_FMT_BGRA NV_IOP_FMT_BGRA
@@ -127,16 +128,38 @@ static inline int nmh_present(struct nmh_shadow *sh, const volatile uint32_t *sr
     for (y = 0; y < h; y++) {
         const volatile uint32_t *sp = src + (uint64_t)y * spr;
         volatile uint32_t *dp = dst + (uint64_t)y * dpr;
+        const uint32_t *spv = (const uint32_t *)(uintptr_t)sp;
+        uint32_t *dpv = (uint32_t *)(uintptr_t)dp;
         uint32_t *shp = (sh && sh->buf && sh->w == w && sh->h == h) ? sh->buf + (uint64_t)y * w : (uint32_t *)0;
         uint32_t x0 = 0, x1 = words;       /* [x0, x1) to store */
         if (usable) {
-            for (x0 = 0; x0 < words && sp[x0] == shp[x0]; x0++) {}
+            /* 64 bits at a time: a desktop frame is mostly unchanged, and the old word loop read every word twice. */
+            while (x0 < words) {
+                if (x0 + 2 <= words) {
+                    uint64_t a, b;
+                    memcpy(&a, spv + x0, sizeof a); memcpy(&b, shp + x0, sizeof b);
+                    if (a == b) { x0 += 2; continue; }
+                }
+                if (spv[x0] == shp[x0]) { x0++; continue; }
+                break;
+            }
             if (x0 == words) continue;
-            for (x1 = words; x1 > x0 && sp[x1 - 1] == shp[x1 - 1]; x1--) {}
+            while (x1 > x0) {
+                if (x1 - 2 >= x0) {
+                    uint64_t a, b;
+                    memcpy(&a, spv + x1 - 2, sizeof a); memcpy(&b, shp + x1 - 2, sizeof b);
+                    if (a == b) { x1 -= 2; continue; }
+                }
+                if (spv[x1 - 1] == shp[x1 - 1]) { x1--; continue; }
+                break;
+            }
         }
         if (from10) for (x = x0; x < x1; x++) dp[x] = nv_iop_l10r_to_x8r8g8b8(sp[x]);
-        else        for (x = x0; x < x1; x++) dp[x] = sp[x];
-        if (shp) for (x = x0; x < x1; x++) shp[x] = sp[x];
+        else {
+            memcpy(dpv + x0, spv + x0, (size_t)(x1 - x0) * sizeof(uint32_t));
+            if (shp) memcpy(shp + x0, spv + x0, (size_t)(x1 - x0) * sizeof(uint32_t));
+        }
+        if (from10 && shp) for (x = x0; x < x1; x++) shp[x] = sp[x];
         if (!st->rows) st->first = y;
         st->last = y; st->rows++; st->words += x1 - x0;
     }
@@ -154,6 +177,12 @@ static inline int nmh_present(struct nmh_shadow *sh, const volatile uint32_t *sr
 #define NMH_SLOTS 4
 #define NMH_PLANE_STRIDE_MAX 0x7FFu    /* PLANE_STRIDE bits 10:0, linear planes count 64-byte units */
 
+/* Gen9 (Skylake/Coffee Lake) uses the same 8 MiB upper-half BAR0 table and 64-bit PTE shape as Gen8 (Linux gen8_gmch_probe)
+ * for owned buffers / copy-engine presents. Direct import of an application's surface stays limited to 12/13. */
+static inline int nmh_gen_owned_ok(unsigned display_version)
+{
+    return display_version == 9 || display_version == 12 || display_version == 13;
+}
 static inline int nmh_gen_ok(unsigned display_version) { return display_version == 12 || display_version == 13; }
 
 /* the entry for one page, or 0 when the display GPU cannot reach that address (bits 45:12 only) */

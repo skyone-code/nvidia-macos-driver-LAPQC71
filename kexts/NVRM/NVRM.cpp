@@ -107,6 +107,7 @@ extern "C" void nvrm_power_resume(void);
 extern "C" int  nv_rtd3_before_system_resume(void);
 extern "C" int  nv_rtd3_power_off(IOACPIPlatformDevice *acpi);
 extern "C" int  nv_rtd3_power_on(IOACPIPlatformDevice *acpi);
+extern "C" void nv_rtd3_probe_acpi(IOACPIPlatformDevice *gpu);
 extern "C" nv_state_t *nv_xnu_gpu_state(void);
 extern "C" nv_state_t *nv_xnu_gpu_state_at(unsigned index);
 extern "C" void *nv_xnu_gpu_os_device_at(unsigned index);
@@ -2560,11 +2561,28 @@ void NVRM::gpuResume()
 }
 
 // Opt-in D3cold. The driver's own system-sleep and wake paths do the suspend and resume; nv_rtd3.cpp decides when.
+static IOACPIPlatformDevice *g_rtd3Acpi;
 static IOACPIPlatformDevice *rtd3Acpi(NVRM *n)
 {
-    IOService *s = n; IOACPIPlatformDevice *a = NULL;
-    for (int i = 0; s && i < 16 && !a; i++) { s = s->getProvider(); a = OSDynamicCast(IOACPIPlatformDevice, s); }
-    return a;
+    if (g_rtd3Acpi) return g_rtd3Acpi;
+    IOService *s = n;
+    for (int i = 0; s && i < 16; i++) {
+        s = s->getProvider();
+        if (!s) break;
+        // The GPU is under a PCIe root port, not directly on PCI0: use the ACPI path AppleACPIPCI
+        // leaves on the IOPCIDevice instead of walking the IOService provider chain (which only reaches \_SB.PCI0).
+        if (OSString *p = OSDynamicCast(OSString, s->getProperty("acpi-path"))) {
+            IORegistryEntry *e = IORegistryEntry::fromPath(p->getCStringNoCopy());
+            if (IOACPIPlatformDevice *a = OSDynamicCast(IOACPIPlatformDevice, e)) {
+                kprintf("NVRM-xnu: RTD3 GPU ACPI node %s (from acpi-path)\n", p->getCStringNoCopy());
+                g_rtd3Acpi = a;
+                return a;
+            }
+            OSSafeReleaseNULL(e);
+        }
+        if (IOACPIPlatformDevice *a = OSDynamicCast(IOACPIPlatformDevice, s)) return a;
+    }
+    return NULL;
 }
 static int rtd3Heads(void *) {
     // Every framebuffer: this GPU's own heads, and (hybrid switch on) another GPU's panel published as a head of ours.
@@ -2575,7 +2593,8 @@ static int rtd3Heads(void *) {
     if (it) {
         while (OSObject *o = it->getNextObject()) {
             IOService *s = OSDynamicCast(IOService, o); if (!s) continue;
-            if (s->metaCast("NVRMNVDAFramebuffer")) own++;
+            // A placeholder framebuffer published with no display connected (nvfbphantom=1) is not a lit head.
+            if (s->metaCast("NVRMNVDAFramebuffer") && !s->getProperty("NVRMPhantom")) own++;
             else if (OSNumber *id = OSDynamicCast(OSNumber, s->getProperty("IOFBDependentID"))) { if (id->unsigned64BitValue() == 0x4E56524D00000001ull) foreign++; }
         }
         it->release();
@@ -2607,28 +2626,32 @@ static int rtd3Clients(void *ctx) {
 // user client of another kind (the accelerator family's own clients), which this cannot classify and so keeps counting. The
 // wake test still uses rtd3Clients, which counts every opener.
 static int rtd3ClientsActive(void *ctx) {
-    IOService *n = (IOService *)ctx; int withWork = 0, idleOpen = 0, other = 0;
-    auto count = [&](OSIterator *it) {
+    IOService *n = (IOService *)ctx; int withWork = 0, idleOpen = 0, other = 0, accelOpen = 0;
+    auto count = [&](OSIterator *it, bool countOther) {
         while (OSObject *o = it->getNextObject()) {
             if (!OSDynamicCast(IOUserClient, o)) continue;
             NVRMUserClient *uc = OSDynamicCast(NVRMUserClient, o);
-            if (!uc) other++; else if (uc->hasWork()) withWork++; else idleOpen++;
+            if (!uc) { if (countOther) other++; else accelOpen++; }
+            else if (uc->hasWork()) withWork++; else idleOpen++;
         }
     };
-    if (OSIterator *it = n->getClientIterator()) { count(it); it->release(); }
+    if (OSIterator *it = n->getClientIterator()) { count(it, true); it->release(); }
+    // Apps (WindowServer, loginwindow, Dock, ...) open Apple's accelerator user clients just to enumerate Metal
+    // devices; those are ambient and hold the GPU on for ever if counted (issue #672). A new opener still wakes an
+    // off GPU through rtd3Clients() above; only actual NVRM channels count as work here.
     if (OSDictionary *m = IOService::serviceMatching("IOAccelerator")) {
         if (OSIterator *it = IOService::getMatchingServices(m)) {
             while (OSObject *o = it->getNextObject()) {
                 IOService *a = OSDynamicCast(IOService, o); const char *cn = a ? a->getMetaClass()->getClassName() : nullptr;
                 if (!cn || strncmp(cn, "NV", 2)) continue;
-                if (OSIterator *ci = a->getClientIterator()) { count(ci); ci->release(); }
+                if (OSIterator *ci = a->getClientIterator()) { count(ci, false); ci->release(); }
             }
             it->release();
         }
         m->release();
     }
-    static int lw = -1, li = -1, lo = -1;
-    if (withWork != lw || idleOpen != li || other != lo) { lw = withWork; li = idleOpen; lo = other; kprintf("NVRM-xnu: RTD3 clients: %d with a channel, %d open without work, %d of other kinds\n", withWork, idleOpen, other); }
+    static int lw = -1, li = -1, lo = -1, la = -1;
+    if (withWork != lw || idleOpen != li || other != lo || accelOpen != la) { lw = withWork; li = idleOpen; lo = other; la = accelOpen; kprintf("NVRM-xnu: RTD3 clients: %d with a channel, %d open without work, %d of other kinds, %d ambient accelerator openers\n", withWork, idleOpen, other, accelOpen); }
     return nv_rtd3_clients_active(withWork, other);
 }
 void NVRM::rtd3Arm()
@@ -2641,6 +2664,12 @@ void NVRM::rtd3Arm()
         [](void *c) { return nv_rtd3_power_on(rtd3Acpi((NVRM *)c)); },
         rtd3ClientsActive,
     };
+    IOACPIPlatformDevice *acpi = rtd3Acpi(this);
+    nv_rtd3_probe_acpi(acpi);   // nvrtd3=1 without nvrtd3res: read _PR3 / the PowerResource sibling
+    if (acpi && !getProperty("nm-dsdt")) {
+        const OSData *dsdt = acpi->getACPITableData("DSDT", 0);
+        if (dsdt) { setProperty("nm-dsdt", (OSObject *)dsdt); kprintf("NVRM-xnu: DSDT exported (%u bytes)\n", dsdt->getLength()); }
+    }
     nv_rtd3_arm(&ops);
 }
 

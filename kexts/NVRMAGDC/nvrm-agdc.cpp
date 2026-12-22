@@ -219,6 +219,25 @@ static void nvdaAgdcTargets(IOService **pci, IOService **fb)
     gAgdcFBRef = f; *fb = f; *pci = p;
 }
 
+static IOService *nvdaAgdcHybridIntelFB(IOService *pci)
+{
+    UInt32 hybrid = 0;
+    if (!PE_parse_boot_argn("nmhybrid", &hybrid, sizeof hybrid) || !hybrid) return nullptr;
+    // In hybrid mode NMIntelFB sits under the extra NVRMDisplay nub below GFX0 (so WindowServer keeps it on the
+    // NVIDIA GPU), not under the Intel PCI device; match the panel service itself rather than its provider.
+    OSDictionary *m = IOService::serviceMatching("NMIntelFB");
+    OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+    OSSafeReleaseNULL(m);
+    if (!it) return nullptr;
+    IOService *found = nullptr;
+    while (IOService *fb = OSDynamicCast(IOService, it->getNextObject())) {
+        if (fb->getProvider() == pci) continue;
+        fb->retain(); found = fb; break;
+    }
+    it->release();
+    return found;
+}
+
 static int gAgdcScanLogged = 0;
 #define SCANLOG(fmt, ...) do { if (gAgdcScanLogged < 8) { gAgdcScanLogged++; FBLOG("AGDC scan: " fmt " [%d/8]", ##__VA_ARGS__, gAgdcScanLogged); } } while (0)
 static void nvdaAgdcScan(IOService *pci)
@@ -248,6 +267,15 @@ static void nvdaAgdcScan(IOService *pci)
     for (unsigned i = n; i < kAgdcMaxFB; i++) if (tab[i]) {
         hole++; SCANLOG("slot %u (id %#llx) sits beyond a hole at slot %u: left out", i, (unsigned long long)tab[i]->getRegistryEntryID(), n);
         tab[i]->release(); tab[i] = nullptr;
+    }
+    // nmhybrid=1: NMIntelFB owns the laptop panel (there is no NVIDIA path to it), but WindowServer only builds a
+    // display pipe for a framebuffer named by an AGDC reply. Append it after the NVIDIA framebuffers so its slot index
+    // equals its NVAccel pipe index (IOAccelIndex 1 when the NVIDIA framebuffer is slot 0).
+    if (n > 0 && n < kAgdcMaxFB) {
+        if (IOService *igpu = nvdaAgdcHybridIntelFB(pci)) {
+            tab[n++] = igpu;
+            SCANLOG("hybrid: appended NMIntelFB id %#llx as slot %u", igpu->getRegistryEntryID(), n - 1);
+        }
     }
     for (unsigned i = 0; i < n; i++) gAgdcFB[i] = tab[i];
     gAgdcNFB = n;

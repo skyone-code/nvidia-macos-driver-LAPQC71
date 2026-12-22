@@ -43,10 +43,14 @@ extern "C" int nvrm_surfshare_rm(struct NVRMSurfShareRm *r)
 #include <sys/sysctl.h>
 #include <libkern/OSAtomic.h>
 extern "C" volatile unsigned long long nvrm_pageoff_last_runs, nvrm_pageoff_last_pages, nvrm_pageoff_coalesced, nvrm_pageoff_perpage;
+extern "C" volatile unsigned long long nvrm_pageoff_last_usec, nvrm_pageoff_max_usec, nvrm_pageoff_total_usec, nvrm_pageoff_count;
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_runs, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_last_runs, "runs in the last page-off");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_pages, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_last_pages, "pages in the last page-off");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_coalesced, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_coalesced, "page-offs copied per run");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_perpage, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_perpage, "page-offs copied per 4 KB page");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_usec, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_last_usec, "duration of the last copy-engine page-off in us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_max_usec, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_max_usec, "longest copy-engine page-off in us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_count, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_count, "copy-engine page-offs completed");
 static volatile SInt32 gSsSysctl = 0;
 extern "C" NV_STATUS nvrm_ce_copy_to_pages(void *nv, NvU32 hClient, NvU32 hMemory, const NvU64 *pages, NvU64 pageCount,
                                            NvU64 length, NvU64 *pUsec);
@@ -60,6 +64,8 @@ extern "C" int nvrm_surfshare_pageoff(struct NVRMSurfPageoff *p, void *nv)
     if (OSCompareAndSwap(0, 1, &gSsSysctl)) {
         sysctl_register_oid(&sysctl__debug_nvrm_pageoff_runs); sysctl_register_oid(&sysctl__debug_nvrm_pageoff_pages);
         sysctl_register_oid(&sysctl__debug_nvrm_pageoff_coalesced); sysctl_register_oid(&sysctl__debug_nvrm_pageoff_perpage);
+        sysctl_register_oid(&sysctl__debug_nvrm_pageoff_usec); sysctl_register_oid(&sysctl__debug_nvrm_pageoff_max_usec);
+        sysctl_register_oid(&sysctl__debug_nvrm_pageoff_count);
     }
     NvU64 us = 0;
     p->status = nvrm_ce_copy_to_pages(nv, c, m, (const NvU64 *)p->pages, p->pageCount, p->length, &us);

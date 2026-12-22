@@ -3,10 +3,10 @@
  * Copyright (c) 2026 NullMoth Systems.
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
- * Opt-in D3cold for a discrete laptop GPU: evaluates the platform power resource's _OFF and _ON methods through the
- * GPU's ACPI node (nv_rtd3_policy.h has the rules). Nothing here runs unless the boot argument nvrtd3=1 is set, and the
- * power resource's ACPI path comes from the boot argument string nvrtd3res (for example \_SB.PCI0.PEG1.PG01), because
- * the _PR3 package's references are not readable through the registry on every machine.
+ * Opt-in D3cold for a discrete laptop GPU: evaluates the platform power resource's _OFF and _ON methods
+ * (nv_rtd3_policy.h has the rules). Nothing here runs unless the boot argument nvrtd3=1 is set. The power resource's
+ * ACPI path comes from nvrtd3res when given; otherwise it is read from the GPU's _PR3 package, and if that package's
+ * references cannot be read, the PowerResource sibling of the GPU's ACPI node is used (nv_rtd3_acpi.h has the parser).
  *
  * The callers (the driver's idle and wake paths, owned by the power-management code) ask nv_rtd3_may_off first.
  */
@@ -16,9 +16,11 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include "nv_rtd3_policy.h"
+#include "nv_rtd3_acpi.h"
 
 static struct nv_rtd3 g_rtd3;
 static char g_res[96];
+static IOACPIPlatformDevice *g_res_dev;   // the PowerResource referenced by _PR3 or found beside the GPU, when known
 static int g_init;
 
 static void nv_rtd3_init(void)
@@ -27,9 +29,14 @@ static void nv_rtd3_init(void)
     g_init = 1;
     uint32_t v = 0;
     g_rtd3.enabled = PE_parse_boot_argn("nvrtd3", &v, sizeof v) && v == 1;
-    g_rtd3.have_resource = PE_parse_boot_argn("nvrtd3res", g_res, sizeof g_res) && g_res[0] == '\\';
+    char raw[128] = {};
+    g_rtd3.have_resource = 0;
+    if (PE_parse_boot_argn("nvrtd3res", raw, sizeof raw) && raw[0]) {
+        if (nv_rtd3_acpi_path_normalize(raw, g_res, sizeof g_res)) g_rtd3.have_resource = 1;
+        else if (g_rtd3.enabled) kprintf("NVRM-xnu: RTD3 nvrtd3res=\"%s\" is not a valid ACPI path; probing _PR3 instead\n", raw);
+    }
     if (g_rtd3.enabled)
-        kprintf("NVRM-xnu: RTD3 %s%s\n", g_rtd3.have_resource ? "resource " : "needs nvrtd3res=<ACPI path> to act", g_rtd3.have_resource ? g_res : "");
+        kprintf("NVRM-xnu: RTD3 %s%s\n", g_rtd3.have_resource ? "resource " : "probing _PR3 for the power resource", g_rtd3.have_resource ? g_res : "");
 }
 
 static bool evalMethod(IOACPIPlatformDevice *acpi, const char *method)
@@ -40,10 +47,150 @@ static bool evalMethod(IOACPIPlatformDevice *acpi, const char *method)
     char name[128];
     snprintf(name, sizeof name, "%s.%s", g_res, method);
     OSObject *o = nullptr;
-    IOReturn r = acpi->evaluateObject(name, &o);
+    IOReturn r = g_res_dev ? g_res_dev->evaluateObject(method, &o) : acpi->evaluateObject(name, &o);
     OSSafeReleaseNULL(o);
     kprintf("NVRM-xnu: RTD3 %s -> 0x%x\n", name, r);
     return r == kIOReturnSuccess;
+}
+
+/* ---- locating the power resource (nv_rtd3_acpi.h converts and ranks the paths) ---- */
+static bool pathOfAcpiDevice(IORegistryEntry *e, char *out, size_t cap)
+{
+    const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
+    char buf[512], full[528];
+    int len = (int)sizeof buf;
+    if (!e || !plane || !e->getPath(buf, &len, plane)) return false;
+    const char *reg = buf;
+    if (strncmp(reg, "IOACPIPlane:", 12) != 0 && reg[0]) {
+        snprintf(full, sizeof full, "IOACPIPlane:%s%s", reg[0] == '/' ? "" : "/", reg);
+        reg = full;
+    }
+    return nv_rtd3_acpi_path_from_ioreg(reg, out, cap) != 0;
+}
+
+// The _PR3 package is an array of references; depending on how Apple's evaluator hands them back an element is the
+// IOACPIPlatformDevice itself, a path string, or path bytes. All three are accepted. Other objects (integers, binary
+// references) are skipped and the PowerResource scan takes over.
+static bool pathFromPr3Object(OSObject *o, char *out, size_t cap, IOACPIPlatformDevice **devOut, unsigned depth)
+{
+    if (!o || depth > 4) return false;
+    if (IOACPIPlatformDevice *d = OSDynamicCast(IOACPIPlatformDevice, o)) {
+        // _PR3 is by definition a package of PowerResource references. macOS does not always register those
+        // resources in IOACPIPlane (LAPQC71: none visible), so keep the device even when its path is unavailable:
+        // evalMethod() can call _OFF/_ON on it directly.
+        if (!pathOfAcpiDevice(d, out, cap)) {
+            const char *nm = d->getName();
+            if (!nm || !nm[0]) return false;
+            strlcpy(out, nm, cap);
+        }
+        if (devOut) *devOut = d;
+        return true;
+    }
+    if (OSString *s = OSDynamicCast(OSString, o))
+        return nv_rtd3_acpi_path_normalize(s->getCStringNoCopy(), out, cap) != 0;
+    if (OSData *d = OSDynamicCast(OSData, o)) {
+        const uint8_t *b = (const uint8_t *)d->getBytesNoCopy();
+        const unsigned len = d->getLength();
+        if (!b || len < 2 || len >= 128) return false;
+        char tmp[128];
+        unsigned k = 0;
+        for (; k < len && b[k] && k < sizeof tmp - 1; k++) {
+            if (b[k] < 0x20 || b[k] > 0x7e) return false;
+            tmp[k] = (char)b[k];
+        }
+        tmp[k] = 0;
+        return k && nv_rtd3_acpi_path_normalize(tmp, out, cap) != 0;
+    }
+    if (OSArray *a = OSDynamicCast(OSArray, o)) {
+        for (unsigned i = 0; i < a->getCount(); i++)
+            if (pathFromPr3Object(a->getObject(i), out, cap, devOut, depth + 1)) return true;
+    }
+    return false;
+}
+
+
+static void findPowerResourceNearGpu(IOACPIPlatformDevice *gpu, char *pathOut, size_t cap, IOACPIPlatformDevice **devOut)
+{
+    char gpuPath[96];
+    if (!pathOfAcpiDevice(gpu, gpuPath, sizeof gpuPath)) { kprintf("NVRM-xnu: RTD3 GPU ACPI node has no path; pass nvrtd3res\n"); return; }
+    const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
+    IORegistryIterator *it = plane ? IORegistryIterator::iterateOver(plane, kIORegistryIterateRecursively) : nullptr;
+    if (!it) return;
+    char store[32][96];
+    const char *paths[32];
+    IOACPIPlatformDevice *devs[32];
+    unsigned n = 0;
+    while (n < 32) {
+        IORegistryEntry *e = it->getNextObject();
+        if (!e) break;
+        IOACPIPlatformDevice *d = OSDynamicCast(IOACPIPlatformDevice, e);
+        if (!d || d->getDeviceType() != IOACPIPlatformDevice::kTypePowerResource) continue;
+        if (!pathOfAcpiDevice(d, store[n], sizeof store[n])) continue;
+        paths[n] = store[n]; devs[n] = d; n++;
+    }
+    it->release();
+    if (!n || !nv_rtd3_acpi_pick_sibling(gpuPath, paths, n, pathOut, cap)) {
+        kprintf("NVRM-xnu: RTD3 no PowerResource next to GPU %s (%u PowerResource(s) seen); pass nvrtd3res\n", gpuPath, n);
+        return;
+    }
+    for (unsigned i = 0; i < n; i++) if (strcmp(store[i], pathOut) == 0) { *devOut = devs[i]; (*devOut)->retain(); break; }
+}
+
+// Called once by NVRM::rtd3Arm with the GPU's ACPI node; fills the power resource before nv_rtd3_arm checks it.
+extern "C" void nv_rtd3_probe_acpi(IOACPIPlatformDevice *gpu)
+{
+    nv_rtd3_init();
+    if (!g_rtd3.enabled || g_rtd3.have_resource || g_res_dev) return;
+    if (!gpu) { kprintf("NVRM-xnu: RTD3 no GPU ACPI node; pass nvrtd3res\n"); return; }
+    char gpuPath[96] = {};
+    if (pathOfAcpiDevice(gpu, gpuPath, sizeof gpuPath)) kprintf("NVRM-xnu: RTD3 probing GPU ACPI node %s\n", gpuPath);
+    const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
+    char chosen[96] = {};
+    IOACPIPlatformDevice *dev = nullptr;
+    IOACPIPlatformDevice *cand = gpu;
+    for (unsigned depth = 0; cand && depth < 3 && !chosen[0]; depth++) {
+        char candPath[96] = {};
+        pathOfAcpiDevice(cand, candPath, sizeof candPath);
+        OSObject *o = nullptr;
+        IOReturn r = cand->evaluateObject("_PR3", &o);
+        if (r == kIOReturnSuccess && o) {
+            OSArray *arr = OSDynamicCast(OSArray, o);
+            kprintf("NVRM-xnu: RTD3 _PR3 on %s returned %s (%u item(s))\n", candPath[0] ? candPath : cand->getName(),
+                    o->getMetaClass()->getClassName(), arr ? arr->getCount() : 1u);
+            if (pathFromPr3Object(o, chosen, sizeof chosen, &dev, 0)) {
+                if (dev) { dev->retain(); g_res_dev = dev; }
+                strlcpy(g_res, chosen, sizeof g_res);
+                g_rtd3.have_resource = 1;
+                kprintf("NVRM-xnu: RTD3 power resource from _PR3: %s%s\n", g_res, g_res_dev ? " (device)" : " (path)");
+            } else {
+                kprintf("NVRM-xnu: RTD3 _PR3 on %s -> 0x%x, no readable resource reference\n", candPath[0] ? candPath : cand->getName(), r);
+            }
+        } else if (depth == 0) {
+            kprintf("NVRM-xnu: RTD3 _PR3 on %s -> 0x%x\n", candPath[0] ? candPath : cand->getName(), r);
+        }
+        OSSafeReleaseNULL(o);
+        cand = plane ? OSDynamicCast(IOACPIPlatformDevice, cand->getParentEntry(plane)) : nullptr;
+    }
+    if (!chosen[0]) {
+        findPowerResourceNearGpu(gpu, chosen, sizeof chosen, &dev);
+        if (chosen[0]) {
+            g_res_dev = dev;
+            strlcpy(g_res, chosen, sizeof g_res);
+            g_rtd3.have_resource = 1;
+            kprintf("NVRM-xnu: RTD3 power resource beside GPU: %s%s\n", g_res, g_res_dev ? " (device)" : " (path)");
+        }
+    }
+    if (!chosen[0]) {
+        // LAPQC71 firmware has no _PR3 and macOS exposes no PowerResource at all; the firmware puts _OFF/_ON on the
+        // GPU's own ACPI device (what SSDT-DDGPU calls). Use that device directly for the last-resort path.
+        if (pathOfAcpiDevice(gpu, chosen, sizeof chosen)) {
+            gpu->retain();
+            g_res_dev = gpu;
+            strlcpy(g_res, chosen, sizeof g_res);
+            g_rtd3.have_resource = 1;
+            kprintf("NVRM-xnu: RTD3 no _PR3/PowerResource; using GPU ACPI node's own _OFF/_ON: %s\n", g_res);
+        }
+    }
 }
 
 extern "C" int nv_rtd3_may_off(int rm_suspended, int heads_lit, int clients, unsigned idle_s)

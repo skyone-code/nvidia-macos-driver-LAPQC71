@@ -43,5 +43,16 @@ arm("a first install (no old file) works", rc == 0 and out == "NVK_NEW=2\n", log
 rc, out, log = run(f"{M0}\nNVMTL_FPS_LIMIT=Game=60,*=0\nNVMTL_BAD=a;b\nNVMTL_BAD2=$(x)\nNVMTL_BAD3=a b\n{M1}\n", "NVK_NEW=2\n")
 arm("a per-application frame-rate list survives an update", rc == 0 and "NVMTL_FPS_LIMIT=Game=60,*=0" in out, out)
 arm("values with shell metacharacters or spaces are still dropped", "a;b" not in out and "$(x)" not in out and "a b" not in out, out)
+rc, out, log = run(
+    f"{M0}\n"
+    "NVMTL_APP_BUNDLE_com.example.game__NVK_LOCAL_MAP_SYSMEM=0\n"
+    "NVMTL_APP_EXE_Blender__NVMTL_METALFX_NATIVE_PROFILE=1\n"
+    "NVMTL_APP_BUNDLE_com.example.bad__NVK_X=1;rm\n"
+    f"{M1}\n",
+    "NVK_NEW=2\n")
+arm("user-defined per-application settings survive an update",
+    rc == 0 and "NVMTL_APP_BUNDLE_com.example.game__NVK_LOCAL_MAP_SYSMEM=0" in out
+    and "NVMTL_APP_EXE_Blender__NVMTL_METALFX_NATIVE_PROFILE=1" in out, out)
+arm("a malformed per-application setting is still dropped", "NVMTL_APP_BUNDLE_com.example.bad" not in out, out)
 print(f"{len(fails)} failed")
 sys.exit(1 if fails else 0)

@@ -10,6 +10,20 @@ if [ ! -f "$ROOT/$REL" ]; then echo "STOP: $REL is missing from the package"; ex
 codesign -v "$ROOT/$REL" >/dev/null 2>&1 || { echo "STOP: libnvencvt.dylib is not signed"; fail=1; }
 want=$(shasum -a 256 "$ROOT/$REL" | cut -d' ' -f1)
 grep -qE "^$want  (\./)?$REL\$" "$ROOT/SHA256SUMS" 2>/dev/null || { echo "STOP: SHA256SUMS has no matching line for libnvencvt.dylib"; fail=1; }
+# The telemetry tools are optional in minimal test trees, but a package that carries the NVML
+# library must carry the whole suite, built for x86_64, signed, and with the install name apps
+# will load from /Library/NullMoth/nvml.
+if [ -d "$ROOT/Library/NullMoth/nvml" ]; then
+  for f in Library/NullMoth/tools/nvmtl-smi Library/NullMoth/tools/nvidia-smi \
+           Library/NullMoth/nvml/libnvidia-ml.dylib \
+           Library/NullMoth/hud/nvmtl-hud.app/Contents/MacOS/nvmtl-hud; do
+    [ -f "$ROOT/$f" ] || { echo "STOP: $f is missing from the telemetry suite"; fail=1; continue; }
+    lipo -archs "$ROOT/$f" 2>/dev/null | grep -qx x86_64 || { echo "STOP: $f is not x86_64"; fail=1; }
+    codesign -v "$ROOT/$f" >/dev/null 2>&1 || { echo "STOP: $f is not signed"; fail=1; }
+  done
+  [ "$(otool -D "$ROOT/Library/NullMoth/nvml/libnvidia-ml.dylib" 2>/dev/null | tail -n 1)" = /Library/NullMoth/nvml/libnvidia-ml.dylib ] \
+    || { echo "STOP: libnvidia-ml.dylib has the wrong install name"; fail=1; }
+fi
 # The Vulkan loader is optional, but if the package carries one it must be x86_64, ship with its licence and be listed
 V="Library/NullMoth/vulkan"
 if [ -d "$ROOT/$V" ]; then

@@ -117,10 +117,37 @@ extern uint64_t (*nvmtl_res2_evict_hook)(uint64_t want);
 #include <IOKit/IOKitLib.h>
 #include "nvmtl_fps_limit.h"
 #include "nvmtl_shared_wc.h"
+#include "nvmtl_user_profile.h"
 // The keys the user's own block of nvrm610.conf set ("my settings, kept on update"): an application profile never
 // replaces them. The shipped lines above that block are defaults, which a profile does replace.
 static char g_conf_mine[64][48];
 static unsigned g_conf_nmine;
+// User-defined per-application settings (NVMTL_APP_BUNDLE_* / NVMTL_APP_EXE_* in the user's block).
+static nvmtl_user_profile_entry g_user_profiles[NVMTL_USER_PROFILE_MAX];
+static unsigned g_user_profiles_n;
+// Driver knobs this process already had after forgetting inherited ones, before nvrm610.conf was read. A user profile
+// leaves exactly these alone; a global line from the conf file is allowed to be overridden by the app-specific line.
+static char g_initial_env[64][48];
+static unsigned g_initial_env_n;
+static void nvmtl_conf_note_initial_env(void)
+{
+    extern char **environ;
+    for (char **e = environ; e && *e; e++) {
+        const char *kv = *e;
+        if (strncmp(kv, "NVMTL_", 6) && strncmp(kv, "NVK_", 4) && strncmp(kv, "NVRM_", 5)) continue;
+        const char *eq = strchr(kv, '='); if (!eq) continue;
+        const size_t n = (size_t)(eq - kv);
+        if (n >= sizeof g_initial_env[0] || g_initial_env_n >= 64) continue;
+        memcpy(g_initial_env[g_initial_env_n], kv, n); g_initial_env[g_initial_env_n][n] = 0;
+        g_initial_env_n++;
+    }
+}
+static int nvmtl_process_env_set(const char *key, void *ctx)
+{
+    (void)ctx;
+    for (unsigned i = 0; i < g_initial_env_n; i++) if (!strcmp(g_initial_env[i], key)) return 1;
+    return 0;
+}
 static void nvmtl_conf_note_mine(const char *key)
 {
     for (unsigned i = 0; i < g_conf_nmine; i++) if (!strcmp(g_conf_mine[i], key)) return;
@@ -150,7 +177,7 @@ static void nvmtl_conf_read_file(unsigned forgot)
     char recbuf[2048]; size_t recn = 0; recbuf[0] = 0;
     FILE *f = fopen("/Library/GPUBundles/nvmtl/nvrm610.conf", "r");
     if (!f) { if (forgot) nvlog("conf: forgot %u inherited knob(s); no conf file", forgot); return; }
-    char line[512];
+    char line[1024];
     unsigned took = 0;
     // The last line for a key wins: the installer keeps the user's own block ("my settings, kept on update") at the end
     // of the file, and the first match used to win, so a shipped value of the same key above it silently beat the
@@ -171,6 +198,19 @@ static void nvmtl_conf_read_file(unsigned forgot)
         while (end > key && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
         end = val + strlen(val);
         while (end > val && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+        if (!strncmp(key, "NVMTL_APP_BUNDLE_", 17) || !strncmp(key, "NVMTL_APP_EXE_", 14)) {
+            nvmtl_user_profile_entry ue;
+            if (!mine) {
+                nvlog("conf: ignoring user profile line outside the user's block: %s", key);
+            } else if (!nvmtl_user_profile_parse(key, val, &ue)) {
+                nvlog("conf: ignoring malformed user profile line: %s", key);
+            } else if (g_user_profiles_n < NVMTL_USER_PROFILE_MAX) {
+                g_user_profiles[g_user_profiles_n++] = ue;
+            } else {
+                nvlog("conf: too many user profile lines (limit %u); ignored %s", (unsigned)NVMTL_USER_PROFILE_MAX, key);
+            }
+            continue;
+        }
         if (strncmp(key, "NVMTL_", 6) && strncmp(key, "NVK_", 4) && strncmp(key, "NVRM_", 5)) continue;
         bool ours = false;
         for (unsigned i = 0; i < nFromFile; i++) if (!strcmp(fromFile[i], key)) { ours = true; break; }
@@ -233,6 +273,7 @@ static void nvmtl_conf_settle(void)
     if (done) return;
     done = 1;
     unsigned forgot = nvmtl_conf_forget_inherited();
+    nvmtl_conf_note_initial_env();
     const char *me = getprogname();
     // The main bundle's identifier; a process outside any bundle has none and gets no profile.
     char bid[256] = "";
@@ -243,42 +284,62 @@ static void nvmtl_conf_settle(void)
     for (unsigned i = 0; p && i < p->nknobs && i < 64; i++) if (getenv(p->knobs[i].key)) ctx.envBits |= 1ull << i;
     nvmtl_conf_read_file(forgot);
     nvmtl_os_version_override(me, bid);
-    if (p && !nvmtl_app_profile_for(me, bid, getenv("NVMTL_APP_PROFILE"))) {
+    const char *profile_off = getenv("NVMTL_APP_PROFILE");
+    if (p && !nvmtl_app_profile_for(me, bid, profile_off)) {
         nvlog("profile: %s: off (NVMTL_APP_PROFILE=0)", me);
         p = NULL;
     }
-    if (!p) return;
+    const int user_off = profile_off && !strcmp(profile_off, "0");
+    const int user_on = g_user_profiles_n && !user_off;
+    if (g_user_profiles_n && user_off) nvlog("profile: user settings for %s: off (NVMTL_APP_PROFILE=0)", me);
+    if (!p && !user_on) return;
     // The profile's values join the conf file's record, so a child process (a crash reporter, a helper) forgets them.
-    char rec[3072]; const char *had = getenv("NVMTL_CONF_SET");
+    char rec[4096]; const char *had = getenv("NVMTL_CONF_SET");
     snprintf(rec, sizeof rec, "%s", had ? had : "");
-    unsigned kept = 0, set = nvmtl_app_profile_apply(p, nvmtl_profile_user_set, &ctx, rec, sizeof rec, &kept);
-    // Settings written and tested offline but not yet measured on a card: only for a user who asks (NVMTL_HWRT=1).
-    { unsigned kept2 = 0; set += nvmtl_app_profile_apply_optin(p, getenv("NVMTL_HWRT"), nvmtl_profile_user_set, &ctx, rec, sizeof rec, &kept2); kept += kept2; }
-    // The application gets its own shader-cache root (aircache, with spvcache beside it), as a launcher that sets
-    // NVMTL_AIRCACHE does. A cache folder shared with every other process mixed entries of different modes. A cache the
-    // user named (the process environment or nvrm610.conf) wins.
+    unsigned kept = 0, set = 0;
+    if (p) {
+        set = nvmtl_app_profile_apply(p, nvmtl_profile_user_set, &ctx, rec, sizeof rec, &kept);
+        // Settings written and tested offline but not yet measured on a card: only for a user who asks (NVMTL_HWRT=1).
+        { unsigned kept2 = 0; set += nvmtl_app_profile_apply_optin(p, getenv("NVMTL_HWRT"), nvmtl_profile_user_set, &ctx, rec, sizeof rec, &kept2); kept += kept2; }
+    }
+    // User-defined per-application settings win over the user's global block and the shipped profile for this process;
+    // a knob this process already had in its environment stays. (nvmtl_user_profile.h has the matching rules.)
+    if (user_on) {
+        unsigned ukept = 0;
+        unsigned uset = nvmtl_user_profile_apply(g_user_profiles, g_user_profiles_n, me, bid, nvmtl_process_env_set, NULL,
+                                                 rec, sizeof rec, &ukept);
+        if (uset || ukept)
+            nvlog("profile: user settings for %s (%s): %u setting(s) applied, %u left to the process environment",
+                  me, bid, uset, ukept);
+    }
+    // A built-in profile's application gets its own shader-cache root (aircache, with spvcache beside it), as a launcher
+    // that sets NVMTL_AIRCACHE does. A cache folder shared with every other process mixed entries of different modes. A
+    // cache the user named (the process environment or nvrm610.conf) wins.
     char root[1024] = "", air[1100] = "";
-    if (!getenv("NVMTL_AIRCACHE")) {
-        NSArray *c = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
-        const char *caches = c.count ? [c[0] fileSystemRepresentation] : NULL;
-        if (caches && nvmtl_app_cache_root(root, sizeof root, caches, bid)) {
-            snprintf(air, sizeof air, "%s/aircache", root);
-            char spv[1100]; snprintf(spv, sizeof spv, "%s/spvcache", root);
-            [[NSFileManager defaultManager] createDirectoryAtPath:@(air) withIntermediateDirectories:YES
-                                                       attributes:@{ NSFilePosixPermissions: @0700 } error:nil];
-            [[NSFileManager defaultManager] createDirectoryAtPath:@(spv) withIntermediateDirectories:YES
-                                                       attributes:@{ NSFilePosixPermissions: @0700 } error:nil];
-            chmod(root, 0700); chmod(air, 0700); chmod(spv, 0700);
-            if (access(air, W_OK) == 0 && setenv("NVMTL_AIRCACHE", air, 1) == 0) {
-                size_t n = strlen(rec);
-                if (n + strlen(air) + 18 < sizeof rec) snprintf(rec + n, sizeof rec - n, "%sNVMTL_AIRCACHE=%s", n ? ";" : "", air);
-            } else air[0] = 0;
+    if (p) {
+        if (!getenv("NVMTL_AIRCACHE")) {
+            NSArray *c = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+            const char *caches = c.count ? [c[0] fileSystemRepresentation] : NULL;
+            if (caches && nvmtl_app_cache_root(root, sizeof root, caches, bid)) {
+                snprintf(air, sizeof air, "%s/aircache", root);
+                char spv[1100]; snprintf(spv, sizeof spv, "%s/spvcache", root);
+                [[NSFileManager defaultManager] createDirectoryAtPath:@(air) withIntermediateDirectories:YES
+                                                           attributes:@{ NSFilePosixPermissions: @0700 } error:nil];
+                [[NSFileManager defaultManager] createDirectoryAtPath:@(spv) withIntermediateDirectories:YES
+                                                           attributes:@{ NSFilePosixPermissions: @0700 } error:nil];
+                chmod(root, 0700); chmod(air, 0700); chmod(spv, 0700);
+                if (access(air, W_OK) == 0 && setenv("NVMTL_AIRCACHE", air, 1) == 0) {
+                    size_t n = strlen(rec);
+                    if (n + strlen(air) + 18 < sizeof rec) snprintf(rec + n, sizeof rec - n, "%sNVMTL_AIRCACHE=%s", n ? ";" : "", air);
+                } else air[0] = 0;
+            }
         }
     }
     if (rec[0]) setenv("NVMTL_CONF_SET", rec, 1);
     g_app_profile = p;
-    nvlog("profile: %s (%s): %u setting(s) applied, %u left as the user set them%s; shader cache %s", me, bid, set, kept,
-          p->shader_from ? "; one kernel edit armed" : "", air[0] ? air : (getenv("NVMTL_AIRCACHE") ?: "shared"));
+    if (p)
+        nvlog("profile: %s (%s): %u setting(s) applied, %u left as the user set them%s; shader cache %s", me, bid, set, kept,
+              p->shader_from ? "; one kernel edit armed" : "", air[0] ? air : (getenv("NVMTL_AIRCACHE") ?: "shared"));
 }
 __attribute__((constructor)) static void nvmtl_conf_knobs(void) { nvmtl_conf_settle(); }
 static int nvmtl_dontcare_clears(void) {

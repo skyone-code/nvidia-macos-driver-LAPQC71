@@ -103,6 +103,8 @@ fi
 # the install's fallback job and the boot guard's counters (a removed driver has nothing to fall back to)
 # the optional GPU boost daemon (package/boost_daemon.sh), if one was installed
 [ ! -f "$(dirname "$0")/boost_daemon.sh" ] || /bin/bash "$(dirname "$0")/boost_daemon.sh" remove || true
+# the user-space telemetry tools (nvmtl-smi, nvidia-smi, libnvidia-ml, HUD)
+[ ! -f "$(dirname "$0")/nvmtl_tools.sh" ] || /bin/bash "$(dirname "$0")/nvmtl_tools.sh" remove || true
 launchctl bootout system/com.nullmoth.lastgood 2>/dev/null || true
 rm -f /Library/LaunchDaemons/com.nullmoth.lastgood.plist /Library/NullMoth/lastgood.sh || die "cannot remove the fallback job"
 launchctl bootout system/com.nullmoth.bootguard 2>/dev/null || true

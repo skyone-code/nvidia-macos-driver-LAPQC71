@@ -285,6 +285,18 @@ static inline bool nvrmDsrSize(unsigned nativeW, unsigned nativeH, unsigned i, u
     if (dw > maxW || dh > maxH || dw <= nativeW || dh <= nativeH) return false;
     *w = dw; *h = dh; return true;
 }
+// Integer scaling (nvfbintscale=1): desktops that are an exact 1/N of the panel raster (N = 2, 3 or 4), so every
+// desktop pixel maps to exactly N x N scanout pixels. Both axes must divide evenly and the result must stay usable.
+enum { kNvrmIntScaleMax = 4 };
+static inline bool nvrmIntegerScaleSize(unsigned rasterW, unsigned rasterH, unsigned factor, unsigned *w, unsigned *h)
+{
+    if (factor < 2 || factor > kNvrmIntScaleMax || !rasterW || !rasterH) return false;
+    if (rasterW % factor || rasterH % factor) return false;
+    const unsigned dw = rasterW / factor, dh = rasterH / factor;
+    if (dw < 320 || dh < 180 || !w || !h) return false;
+    *w = dw; *h = dh;
+    return true;
+}
 // Highest pixel clock published in IOFBTimingRange. 1.2 GHz excluded the very modes NVKMS lists for fast panels (a 2560x1600
 // 300 Hz eDP panel needs 1.37 GHz, a 4K 240 Hz DSC mode 2.1 GHz); macOS then validated them against this range rather than
 // as the panel's own timing (issue 429: the mode is enumerated as valid, the panel goes black). NVKMS still validates every

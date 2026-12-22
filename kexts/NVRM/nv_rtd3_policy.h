@@ -36,7 +36,7 @@ static inline int nv_rtd3_may_power_off(const struct nv_rtd3 *s, int rm_suspende
 static inline const char *nv_rtd3_refusal(const struct nv_rtd3 *s, int rm_suspended, int heads_lit, int clients, unsigned idle_s)
 {
     if (!s->enabled) return "nvrtd3 not set";
-    if (!s->have_resource) return "no power resource path (nvrtd3res)";
+    if (!s->have_resource) return "no power resource path (nvrtd3res or _PR3)";
     if (s->state != NV_RTD3_ON) return "already off";
     if (!rm_suspended) return "driver not suspended";
     if (heads_lit != 0) return "a display head is lit";

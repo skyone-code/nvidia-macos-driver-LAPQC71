@@ -8,15 +8,21 @@ is the one place that knows their names, their allowed values and how to change 
   python3 tools/nullmoth_settings.py list                      every setting, its group, current value and what it does
   python3 tools/nullmoth_settings.py get  hdr
   python3 tools/nullmoth_settings.py set  hdr on               shows what would change; changes nothing
-  python3 tools/nullmoth_settings.py set  hdr on --apply       writes it (needs sudo); a boot-arg change needs a restart
+  python3 tools/nullmoth_settings.py set  hdr on --apply       writes it (needs sudo) and switches it live when the driver supports that
   python3 tools/nullmoth_settings.py set  hdr default --apply  removes the setting (the driver decides)
+  python3 tools/nullmoth_settings.py profiles                   user-defined per-application settings
+  python3 tools/nullmoth_settings.py profile-set bundle:com.example.game NVK_LOCAL_MAP_SYSMEM 0 --apply
+  python3 tools/nullmoth_settings.py profile-set exe:Blender NVMTL_METALFX_NATIVE_PROFILE 1 --apply
+  python3 tools/nullmoth_settings.py profile-remove bundle:com.example.game [KNOB] --apply
   python3 tools/nullmoth_settings.py --selftest
 
 Rules it keeps:
   - a boot argument is added, replaced or removed on its own; every other boot argument stays exactly as it was;
   - a conf setting goes inside the user's own block ("my settings, kept on update"), the only part an update keeps;
   - a value outside its allowed range is refused before anything is written;
-  - nothing is written without --apply, and conf writes are atomic (temp file, then rename).
+  - nothing is written without --apply, and conf writes are atomic (temp file, then rename);
+  - display switches that the framebuffer exposes as debug.nvrmfb_* sysctls are applied live as well as stored for the
+    next start; if the running driver does not carry that sysctl yet the stored setting still takes effect on restart.
 """
 import os, re, subprocess, sys, tempfile
 
@@ -24,7 +30,11 @@ BLOCK_START = "# --- my settings, kept on update ---"
 BLOCK_END = "# --- end my settings ---"
 CONF = "/Library/GPUBundles/nvmtl/nvrm610.conf"
 # the installer keeps a user-block line only if it matches this, so the tool never writes a line an update would drop
-KEPT = re.compile(r"^(NVMTL|NVK|NVRM)_[A-Z0-9_]+=[A-Za-z0-9._,=*-]{0,160}$")
+KEPT = re.compile(r"^(NVMTL|NVK|NVRM)_[A-Za-z0-9_.-]+=[A-Za-z0-9._,=*-]{0,160}$")
+APP_LINE = re.compile(r"^NVMTL_APP_(BUNDLE|EXE)_([A-Za-z0-9_.-]+)__((?:NVMTL|NVK|NVRM)_[A-Za-z0-9_]+)=([A-Za-z0-9._,=*-]+)$")
+KNOB = re.compile(r"^(NVMTL|NVK|NVRM)_[A-Za-z0-9_]+$")
+VALUE = re.compile(r"^[A-Za-z0-9._,=*-]{1,160}$")
+SELECTOR = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 def S(id, group, title, where, key, kind, help, values=None, rng=None, effect="restart"):
     return dict(id=id, group=group, title=title, where=where, key=key, kind=kind, help=help, values=values, rng=rng, effect=effect)
@@ -41,6 +51,8 @@ CATALOG = [
     S("range", "Display", "Output dynamic range", "bootarg", "nvfbrange", "enum", "Full or limited RGB range; default lets the driver pick.",
       values={"full": "1", "limited": "2"}),
     S("vibrance", "Display", "Digital vibrance", "bootarg", "nvfbvib", "int", "Saturation gain, 0 to 200; 100 leaves colours alone.", rng=(0, 200)),
+    S("intscale", "Display", "Integer scaling (pixel-exact 2x to 4x desktop)", "bootarg", "nvfbintscale", "bool",
+      "Offer desktops that are an exact 1/2, 1/3 or 1/4 of the panel raster (both axes divisible), so every desktop pixel covers an N x N block on the panel. 3840x2160 gives 1920x1080, 1280x720 and 960x540."),
     S("dsr", "Display", "Dynamic super resolution (render above the panel's resolution)", "bootarg", "nvfbdsr", "bool",
       "Offer desktops larger than the panel and scale them down. Reserves scanout memory."),
     S("hidpi", "Display", "HiDPI 'looks like' modes", "bootarg", "nvfbhidpi", "bool", "Back scaled modes with a desktop up to twice the panel raster."),
@@ -68,6 +80,35 @@ CATALOG = [
       "On by default for stability; off places it in video memory (faster in some games, unsafe for the desktop).", effect="restart"),
 ]
 BY_ID = {s["id"]: s for s in CATALOG}
+# Display controls the framebuffer exposes as debug.nvrmfb_* sysctls, so `set --apply` can switch them without a restart.
+# Everything else (DSR, HiDPI, rotation scaling, surround, eDP backlight, plugin conf lines) still needs its normal restart.
+LIVE_OIDS = {
+    "hdr": "debug.nvrmfb_hdr",
+    "10bit": "debug.nvrmfb_tenbit",
+    "vrr": "debug.nvrmfb_vrr",
+    "intscale": "debug.nvrmfb_intscale",
+    "bpc": "debug.nvrmfb_color_bpc",
+    "format": "debug.nvrmfb_color_format",
+    "range": "debug.nvrmfb_color_range",
+    "vibrance": "debug.nvrmfb_color_vibrance",
+}
+
+def live_value(s, stored):
+    """(sysctl name, value) that applies `stored` (the text normalize returns, or None for default) now, or None."""
+    oid = LIVE_OIDS.get(s["id"])
+    if not oid: return None
+    if s["id"] == "vibrance": v = str(int(stored) - 100) if stored is not None else "0"
+    elif s["id"] == "format": v = stored if stored is not None else "3"   # 3 = automatic
+    else: v = stored if stored is not None else "0"
+    return oid, v
+
+def apply_live(oid, value):
+    """Write one debug sysctl. False when the path is missing or the running kernel refuses the name."""
+    try:
+        r = subprocess.run(["/usr/sbin/sysctl", "-w", "%s=%s" % (oid, value)], capture_output=True, text=True)
+    except OSError:
+        return False
+    return r.returncode == 0
 
 def normalize(s, value):
     """The text to store for `value`, or None for 'default' (remove). Raises ValueError with the reason."""
@@ -142,6 +183,60 @@ def conf_get(text, key):
         elif inside and l.split("=", 1)[0] == key: val = l.split("=", 1)[1]
     return val
 
+# ---- user-defined per-application settings (NVMTL_APP_BUNDLE_* / NVMTL_APP_EXE_* in the user's block) ----
+def parse_selector(text):
+    if text.startswith("bundle:"): kind, sel = "BUNDLE", text[7:]
+    elif text.startswith("exe:"): kind, sel = "EXE", text[4:]
+    else: raise ValueError("selector must be bundle:<id> or exe:<name>, not %r" % text)
+    if not sel or not SELECTOR.match(sel) or sel.startswith(".") or sel.endswith("."):
+        raise ValueError("selector %r must use only letters, digits, '.', '-' or '_'" % text)
+    return kind, sel
+
+def profile_line_key(kind, sel, knob):
+    if not KNOB.match(knob) or knob in ("NVMTL_APP_PROFILE", "NVMTL_PROCESS_ENV", "NVMTL_CONF_SET"):
+        raise ValueError("profile knob %r must be a driver knob (NVMTL_, NVK_ or NVRM_)" % knob)
+    return "NVMTL_APP_%s_%s__%s" % (kind, sel, knob)
+
+def profile_normalize_value(value):
+    v = value.strip()
+    if v.lower() in ("default", "auto", "automatic", "unset"): return None
+    if not VALUE.match(v):
+        raise ValueError("profile value %r must be 1 to 160 characters from letters, digits, '._,-=*'" % value)
+    return v
+
+def profile_set(text, selector, knob, value):
+    kind, sel = parse_selector(selector)
+    return conf_set(text, profile_line_key(kind, sel, knob), profile_normalize_value(value))
+
+def profile_remove(text, selector, knob=None):
+    kind, sel = parse_selector(selector)
+    key = profile_line_key(kind, sel, knob) if knob else None
+    prefix = "NVMTL_APP_%s_%s__" % (kind, sel)
+    lines = text.split("\n")
+    if lines and lines[-1] == "": lines.pop()
+    if BLOCK_START not in lines or BLOCK_END not in lines[lines.index(BLOCK_START):]: return text
+    a = lines.index(BLOCK_START); b = lines.index(BLOCK_END, a)
+    body = []
+    for l in lines[a + 1:b]:
+        is_ours = l.split("=", 1)[0] == key if key else l.startswith(prefix)
+        if not is_ours: body.append(l)
+    lines[a:b + 1] = ([BLOCK_START] + body + [BLOCK_END]) if body else []
+    return ("\n".join(lines) + "\n") if lines else ""
+
+def profile_list(text):
+    inside = False; out = []; at = {}
+    for l in text.split("\n"):
+        if l == BLOCK_START: inside = True; continue
+        if l == BLOCK_END: inside = False; continue
+        if not inside: continue
+        m = APP_LINE.match(l)
+        if not m: continue
+        kind, sel, knob, val = m.groups()
+        k = (kind, sel, knob)
+        if k in at: out[at[k]] = (kind, sel, knob, val)
+        else: at[k] = len(out); out.append((kind, sel, knob, val))
+    return out
+
 def plan(s, value, bootargs, conf):
     """What setting `s` to `value` does: ('bootarg', new line) or ('conf', new text). Raises ValueError for a bad value."""
     v = normalize(s, value)
@@ -171,7 +266,10 @@ def main(argv):
     if "--selftest" in argv: return selftest()
     if "--catalog-json" in argv: sys.stdout.write(catalog_json()); return 0
     if "--vectors-json" in argv: sys.stdout.write(vectors_json()); return 0
-    if len(argv) < 2 or argv[1] not in ("list", "get", "set"): sys.exit(__doc__)
+    if len(argv) < 2 or argv[1] not in ("list", "get", "set", "profiles", "profile-get", "profile-set", "profile-remove"):
+        sys.exit(__doc__)
+    if argv[1] in ("profiles", "profile-get", "profile-set", "profile-remove"):
+        return profile_command(argv)
     ba, conf = read_bootargs(), read_conf()
     if argv[1] == "list":
         for s in CATALOG: print("%-17s %-12s %-9s %s\n%47s%s" % (s["id"], s["group"], current(s, ba, conf), s["title"], "", s["help"]))
@@ -180,7 +278,9 @@ def main(argv):
     s = BY_ID[argv[2]]
     if argv[1] == "get": print(current(s, ba, conf)); return 0
     if len(argv) < 4: sys.exit("set needs a value")
-    try: kind, new = plan(s, argv[3], ba, conf)
+    try:
+        stored = normalize(s, argv[3])
+        kind, new = plan(s, argv[3], ba, conf)
     except ValueError as e: print("refused: %s" % e, file=sys.stderr); return 2
     if "--apply" not in argv:
         print("would set %s (%s) to %s; nothing changed. Add --apply to write it." % (s["id"], s["key"], argv[3])); return 0
@@ -189,7 +289,48 @@ def main(argv):
         r = subprocess.run(["/usr/sbin/nvram", "boot-args=" + new]);
         if r.returncode: return r.returncode
     else: write_conf_atomic(new)
+    live = live_value(s, stored)
+    if live and apply_live(*live):
+        print("set %s; applied now (%s=%s) and kept for the next start" % (s["id"], live[0], live[1])); return 0
     print("set %s; takes effect after: %s" % (s["id"], s["effect"])); return 0
+
+def profile_command(argv):
+    cmd = argv[1]
+    pos = [a for a in argv[2:] if a != "--apply"]
+    apply = "--apply" in argv
+    conf = read_conf()
+    try:
+        if cmd == "profiles":
+            rows = profile_list(conf)
+            if not rows: print("no user application profiles")
+            for kind, sel, knob, val in rows: print("%s:%s %s=%s" % (kind.lower(), sel, knob, val))
+            return 0
+        if cmd == "profile-get":
+            if not pos: sys.exit("profile-get needs a selector (bundle:<id> or exe:<name>)")
+            kind, sel = parse_selector(pos[0])
+            if len(pos) > 1 and not KNOB.match(pos[1]): raise ValueError("profile knob %r must be a driver knob" % pos[1])
+            rows = [r for r in profile_list(conf) if r[0] == kind and r[1] == sel and (len(pos) < 2 or r[2] == pos[1])]
+            if not rows: print("default"); return 0
+            for _, _, knob, val in rows: print("%s=%s" % (knob, val))
+            return 0
+        if cmd == "profile-set":
+            if len(pos) < 3: sys.exit("profile-set needs <selector> <knob> <value>")
+            new = profile_set(conf, pos[0], pos[1], pos[2])
+            action = "set %s %s=%s" % (pos[0], pos[1], pos[2] if profile_normalize_value(pos[2]) is not None else "default")
+        elif cmd == "profile-remove":
+            if not pos: sys.exit("profile-remove needs <selector> [knob]")
+            if len(pos) > 2: sys.exit("profile-remove takes at most a selector and a knob")
+            new = profile_remove(conf, pos[0], pos[1] if len(pos) > 1 else None)
+            action = "remove %s%s" % (pos[0], " " + pos[1] if len(pos) > 1 else "")
+        else:
+            sys.exit(__doc__)
+    except ValueError as e:
+        print("refused: %s" % e, file=sys.stderr); return 2
+    if not apply:
+        print("would %s; nothing changed. Add --apply to write it." % action); return 0
+    if os.geteuid() != 0: print("--apply needs sudo", file=sys.stderr); return 3
+    write_conf_atomic(new)
+    print("%s; takes effect when the application next launches" % action); return 0
 
 def catalog_json():
     """The catalogue as data, for the Mac app (mac/Resources/settings_catalog.json): one list, so the two cannot drift."""
@@ -259,7 +400,46 @@ def selftest():
     arm("card takes 0 to 7 or a per-application list, and refuses 8, text and an empty name", normalize(BY_ID["card"], "1") == "1" and normalize(BY_ID["card"], "Game=1,*=0") == "Game=1,*=0"
         and refuses("card", "8") and refuses("card", "x") and refuses("card", "=1") and refuses("card", "Game=12"))
     arm("plan() routes boot arguments and conf settings to the right place", plan(BY_ID["hdr"], "on", "", "")[0] == "bootarg" and plan(BY_ID["fps-limit"], "60", "", "")[0] == "conf")
+    arm("live display sysctls map on/off and values to the kernel controls",
+        live_value(BY_ID["hdr"], "1") == ("debug.nvrmfb_hdr", "1") and live_value(BY_ID["10bit"], "0") == ("debug.nvrmfb_tenbit", "0")
+        and live_value(BY_ID["vrr"], "1") == ("debug.nvrmfb_vrr", "1") and live_value(BY_ID["intscale"], "1") == ("debug.nvrmfb_intscale", "1")
+        and live_value(BY_ID["bpc"], "10") == ("debug.nvrmfb_color_bpc", "10")
+        and live_value(BY_ID["format"], "2") == ("debug.nvrmfb_color_format", "2") and live_value(BY_ID["range"], "1") == ("debug.nvrmfb_color_range", "1")
+        and live_value(BY_ID["vibrance"], "150") == ("debug.nvrmfb_color_vibrance", "50"))
+    arm("default restores the driver-controlled live value, and restart-only switches have no live path",
+        live_value(BY_ID["hdr"], None) == ("debug.nvrmfb_hdr", "0") and live_value(BY_ID["intscale"], None) == ("debug.nvrmfb_intscale", "0")
+        and live_value(BY_ID["bpc"], None) == ("debug.nvrmfb_color_bpc", "0")
+        and live_value(BY_ID["format"], None) == ("debug.nvrmfb_color_format", "3") and live_value(BY_ID["range"], None) == ("debug.nvrmfb_color_range", "0")
+        and live_value(BY_ID["vibrance"], None) == ("debug.nvrmfb_color_vibrance", "0")
+        and live_value(BY_ID["dsr"], "1") is None and live_value(BY_ID["surround"], "3") is None and live_value(BY_ID["fps-limit"], "60") is None)
     arm("every catalogued id is unique and every boot-arg key is an nvfb name", len(BY_ID) == len(CATALOG) and all(s["key"].startswith(("nvfb", "nvmultigpu")) for s in CATALOG if s["where"] == "bootarg"))
+    pc = ""
+    p1 = profile_set(pc, "bundle:com.example.game", "NVK_LOCAL_MAP_SYSMEM", "0")
+    p2 = profile_set(p1, "exe:Blender", "NVMTL_METALFX_NATIVE_PROFILE", "1")
+    arm("a user profile writes lines into the user block and passes the installer keep rule",
+        "NVMTL_APP_BUNDLE_com.example.game__NVK_LOCAL_MAP_SYSMEM=0" in p2
+        and "NVMTL_APP_EXE_Blender__NVMTL_METALFX_NATIVE_PROFILE=1" in p2
+        and all(KEPT.match(l) for l in p2.split("\n") if l and not l.startswith("#")))
+    arm("profiles lists both user-defined entries in file order",
+        profile_list(p2) == [("BUNDLE", "com.example.game", "NVK_LOCAL_MAP_SYSMEM", "0"),
+                             ("EXE", "Blender", "NVMTL_METALFX_NATIVE_PROFILE", "1")])
+    p3 = profile_set(p2, "bundle:com.example.game", "NVK_LOCAL_MAP_SYSMEM", "default")
+    arm("setting a profile knob to default removes only that line",
+        "NVK_LOCAL_MAP_SYSMEM" not in p3 and "NVMTL_APP_EXE_Blender__NVMTL_METALFX_NATIVE_PROFILE=1" in p3)
+    p4 = profile_remove(p2, "bundle:com.example.game")
+    arm("removing a whole profile leaves the other application untouched",
+        "NVMTL_APP_BUNDLE_com.example.game" not in p4 and "NVMTL_APP_EXE_Blender__NVMTL_METALFX_NATIVE_PROFILE=1" in p4)
+    p5 = profile_remove(p4, "exe:Blender")
+    arm("removing the last user profile drops the empty block", p5 == "")
+    arm("removing from a file with no user block changes nothing", profile_remove("NVK_NEW=2\n", "bundle:com.example.game") == "NVK_NEW=2\n")
+    def p_refuses(sel, knob, val):
+        try: profile_set("", sel, knob, val); return False
+        except ValueError: return True
+    arm("profile selectors, knobs and values are validated before writing",
+        p_refuses("com.example.game", "NVK_X", "1") and p_refuses("bundle:../x", "NVK_X", "1")
+        and p_refuses("bundle:com.example.game", "NVMTL_PROCESS_ENV", "1")
+        and p_refuses("bundle:com.example.game", "NVK_X", "1;rm") and p_refuses("bundle:com.example.game", "NVK_X", "a b")
+        and p_refuses("bundle:com.example.game", "NVK_X", ""))
     print("FAILED %d" % len(fails) if fails else "PASS all arms")
     return 1 if fails else 0
 

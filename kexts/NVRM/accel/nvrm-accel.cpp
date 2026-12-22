@@ -180,9 +180,8 @@ SYSCTL_UINT(_debug, OID_AUTO, nvrm_telemetry_fail, CTLFLAG_RD | CTLFLAG_LOCKED |
 static const unsigned kNvMaxFB = 5;
 static unsigned gNvHeadsPublished = 0, gNvHeadsRegistered = 0;
 static unsigned gNvHeadsPiped = 0;
-// The Intel built-in panel (head 4) joins only when this is 1. Off by default while the path is proven: a write at run
-// time (then debug.nvaccelfb=3 and a WindowServer restart) can be undone by a reboot, so a hang never needs hands
-// (the first virtual-panel test froze the machine at boot and needed a power cycle).
+// The Intel built-in panel (head 4) joins only when this is 1. Enabled automatically when nmhybrid is on (the user
+// switch for the whole path); the sysctl remains as an override for bring-up and can still turn it off at run time.
 static int gNvIgpu = 0;
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_igpu, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gNvIgpu, 0,
            "1 = give an Intel built-in panel (NMIntelFB, head 4) a display pipe on this accelerator");
@@ -1587,8 +1586,13 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
         // BAR1 offset 0 to the GPU), and none may be allocated in its place (fresh VRAM mapped here is the 10-10
         // os_map_kernel_space hang shape). NULL is the family's own default: frames reach this panel only through
         // performTransaction's copy into kva (debug.nvaccel_iop_ok_h4 counts them).
+        // The family marks a pipe active only after init_framebuffer_resource() gets a non-NULL IOAccelMemory and the
+        // scanout resource's prepare() succeeds. This pipe has no vidmem on purpose, so its active byte (+0x298) stays
+        // 0 and IOAccelDisplayPipeUserClient2::transaction_end() rejects every frame with kIOReturnNotReady (0x2d8)
+        // before performTransaction() is reached. Mark it active here instead; frames still go through the CPU copy.
+        *(volatile unsigned char *)((unsigned char *)this + 0x298) = 1;
         ALOG("NVDisplayPipe::initFramebufferResource(head %u, index %u): CPU-only scanout %u x %u pitch %u (another GPU's "
-             "panel) -- no framebuffer resource, frames are copied", head, index, r.width, r.height, r.pitch);
+             "panel) -- no framebuffer resource, pipe marked active (+0x298=1), frames are copied", head, index, r.width, r.height, r.pitch);
         return nullptr;
     }
     if (ret != kIOReturnSuccess || !r.phys || !r.actualSize) {
@@ -1940,7 +1944,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         // the copy engine wrote the frame into a buffer the panel driver owns, and the plane was flipped to it (nmhybrid=4)
         OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
         return kIOReturnSuccess;
-    } else if (s && gNmHybrid >= NMH_IMPORT && nvAccelHybridImport(fb, head, s, gNmHybridP2P ? vm : nullptr)) {
+    } else if (s && gNmHybrid == NMH_IMPORT && nvAccelHybridImport(fb, head, s, gNmHybridP2P ? vm : nullptr)) {
         OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
         return kIOReturnSuccess;
     } else if (s) {
@@ -2426,7 +2430,11 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h2);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h3);
     { int lv = 0; const int present = PE_parse_boot_argn("nmhybrid", &lv, sizeof lv);
       gNmHybrid = nmh_level_parse(present, lv);
-      if (present) ALOG("hybrid: switch level %d (boot-arg nmhybrid=%d)%s", gNmHybrid, lv, gNmHybrid ? "" : " -- not 1 or 2, so OFF"); }
+      if (present) ALOG("hybrid: switch level %d (boot-arg nmhybrid=%d)%s", gNmHybrid, lv, gNmHybrid ? "" : " -- not 1 or 2, so OFF");
+      if (gNmHybrid) {
+          gNvIgpu = 1;
+          ALOG("hybrid: head 4 display pipe enabled automatically (debug.nvaccel_igpu=1)");
+      } }
     { int pv = 0; const int present = PE_parse_boot_argn("nmhybridp2p", &pv, sizeof pv);
       gNmHybridP2P = nmp_parse(present, pv);
       if (present) ALOG("hybrid: zero-copy from VRAM mode %d (boot-arg nmhybridp2p=%d)", gNmHybridP2P, pv); }
