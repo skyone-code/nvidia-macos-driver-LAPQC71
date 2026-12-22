@@ -170,20 +170,20 @@ static inline int nmh_present(struct nmh_shadow *sh, const volatile uint32_t *sr
 
 /* ---------------------------------------------------------------------------------------------------------------------
  * level 2: import. The surface's pages are written into unused entries of the display GPU's graphics translation table
- * (GGTT), and the plane is pointed at that range. Layout from the Linux i915 driver (MIT): display versions 12 and 13 keep
+ * (GGTT), and the plane is pointed at that range. Layout from the Linux i915 driver (MIT): display versions 9, 12 and 13 keep
  * the table in the upper half of BAR0, one 64-bit entry per 4 KiB page: bit 0 present, bits 45:12 the page address.
  */
 #define NMH_PAGE 4096ull
 #define NMH_SLOTS 4
 #define NMH_PLANE_STRIDE_MAX 0x7FFu    /* PLANE_STRIDE bits 10:0, linear planes count 64-byte units */
 
-/* Gen9 (Skylake/Coffee Lake) uses the same 8 MiB upper-half BAR0 table and 64-bit PTE shape as Gen8 (Linux gen8_gmch_probe)
- * for owned buffers / copy-engine presents. Direct import of an application's surface stays limited to 12/13. */
-static inline int nmh_gen_owned_ok(unsigned display_version)
+/* Gen9 (Skylake/Coffee Lake) uses the same 8 MiB upper-half BAR0 table and 64-bit PTE shape as Gen8 (Linux gen8_gmch_probe),
+ * so the same owned buffers, copy-engine presents and direct surface import work on Gen9 as on 12/13. */
+static inline int nmh_gen_ok(unsigned display_version)
 {
     return display_version == 9 || display_version == 12 || display_version == 13;
 }
-static inline int nmh_gen_ok(unsigned display_version) { return display_version == 12 || display_version == 13; }
+static inline int nmh_gen_owned_ok(unsigned display_version) { return nmh_gen_ok(display_version); }
 
 /* the entry for one page, or 0 when the display GPU cannot reach that address (bits 45:12 only) */
 static inline uint64_t nmh_ggtt_pte(uint64_t bus)

@@ -400,6 +400,8 @@ private:
     // the plane is flipped to them. Level 1 needs nothing here: NVAccel copies into fSurfMap.
     int fHyLevel = 0;
     bool fHyReady = false, fHyBad = false;
+    bool fHyImportMapped = false;   // the four import slots are mapped in the table (level 2, or 3/4 when room allowed)
+    bool fHyImportBad = false;      // a flip through an import slot got stuck; keep owned/DMA paths alive at levels 3/4
     volatile uint64_t *fGsm = nullptr;
     uint64_t fGsmEntries = 0;
     struct nmh_ring fRing;
@@ -425,6 +427,7 @@ private:
     bool fOwnReady = false;
     bool ownSetup();
     void ownRelease();
+    void hybridClearMapped();
     // sleep and wake (nm_hybrid_resume.h): boot-arg nmhybridresume=1
     bool fResumeOn = false, fSlept = false;
     struct nmr_snap *fSnap = nullptr;
@@ -475,6 +478,7 @@ public:
     IOService *probe(IOService *provider, SInt32 *score) override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    void systemWillShutdown(IOOptionBits specifier) override;
     void startUnwind();   // undo everything start() published; shared by a failed start and stop()
 
     IOReturn enableController() override { return kIOReturnSuccess; }
@@ -1070,13 +1074,40 @@ void NMIntelFB::startUnwind()
     OSSafeReleaseNULL(fSurfMap); OSSafeReleaseNULL(fMMIO); fRegs = nullptr;
 }
 
+// Bring the plane home and clear every graphics-table entry this driver mapped, so a warm reboot does not inherit
+// stale PTEs and gradually exhaust the uniform free runs that hybridSetup looks for.
+void NMIntelFB::hybridClearMapped()
+{
+    if (!fGsm || !fHyReady) return;
+    if (fRegs && (fRing.live != -1 || fRing.pending != NMH_NONE)) hybridHome();
+    if (fOwnReady) {
+        if (!nmh_own_may_free(&fOwn)) return;
+        ownRelease();
+    }
+    if (fHyImportMapped) {
+        const uint64_t pages = fRing.slot_bytes / NMH_PAGE;
+        const uint64_t at = fRing.base / NMH_PAGE;
+        for (unsigned sl = 0; sl < NMH_SLOTS; sl++)
+            for (uint64_t p = 0; p < pages; p++) fGsm[at + (uint64_t)sl * pages + p] = 0;
+        wr(kGfxFlshCntl, 1);
+        fHyImportMapped = false;
+    }
+    nmh_ring_init(&fRing, 0, 0);
+    fHyReady = false;
+}
+
 void NMIntelFB::stop(IOService *provider)
 {
     fStopping = true;
-    if (fHyReady && fRing.live != -1) hybridHome();
-    if (fOwnReady && nmh_own_may_free(&fOwn)) ownRelease();
+    hybridClearMapped();
     startUnwind();
     IOFramebuffer::stop(provider);
+}
+
+void NMIntelFB::systemWillShutdown(IOOptionBits specifier)
+{
+    hybridClearMapped();
+    IOService::systemWillShutdown(specifier);
 }
 
 IODeviceMemory *NMIntelFB::getApertureRange(IOPixelAperture aperture)
@@ -1305,32 +1336,70 @@ bool NMIntelFB::hybridSetup(uint32_t pitch, uint32_t height)
         HYFAIL("the firmware surface PTE at entry %llu is 0x%llx (table has %llu entries) - wrong table layout",
                (unsigned long long)fwIdx, (unsigned long long)(fwIdx < fGsmEntries ? fGsm[fwIdx] : 0ull),
                (unsigned long long)fGsmEntries);
-    // Level 4 only needs the owned buffers; the four import slots are never used (Gen9 cannot import directly).
-    const unsigned nslots = fHyLevel >= NMH_OWNED ? NMH_OWN_BUFS : NMH_SLOTS;
-    const uint64_t slotPages = nmh_pages_for(pitch, height), need = slotPages * nslots;
+    const uint64_t slotPages = nmh_pages_for(pitch, height);
     const uint64_t top = fGsmEntries > 512 ? fGsmEntries - 512 : 0;      // keep clear of the top 2 MiB
     const uint64_t fwLo = fSurf >> 12, fwHi = (((uint64_t)fSurf + (uint64_t)fRowBytes * fHeight) - 1) >> 12;
-    // A boot may leave the top 256 MiB fragmented; scan the whole table (minus the reserved tail and the firmware
-    // surface) for an all-equal free run. Only such uniform runs count as unused, so a live mapping is never taken.
-    const int64_t firstS = nmh_find_free_run(ggttRead, (void *)fGsm, top, top, need, fwLo, fwHi);
+    // A warm reboot can leave the PTEs of a previous boot's owned buffers behind (a physical run of 4 KiB pages
+    // shows up as consecutive present entries whose addresses step by 4096). Reclaim those orphaned slots first so
+    // repeated reboots do not exhaust the free runs in the table; the active firmware surface is left alone.
+    uint64_t reclaimed = 0;
+    for (uint64_t i = 0; i + slotPages <= top; ) {
+        if (i + slotPages - 1 >= fwLo && i <= fwHi) { i = fwHi + 1; continue; }
+        const uint64_t v0 = fGsm[i];
+        if ((v0 & 1ull) == 0 || (v0 >> 46)) { i++; continue; }
+        uint64_t prev = v0 & ~0xFFFull, j = 1;
+        while (j < slotPages) {
+            const uint64_t idx = i + j;
+            if (idx >= top || (idx >= fwLo && idx <= fwHi)) break;
+            const uint64_t v = fGsm[idx];
+            if ((v & 1ull) == 0 || (v >> 46) || (v & ~0xFFFull) != prev + NMH_PAGE) break;
+            prev += NMH_PAGE; j++;
+        }
+        if (j == slotPages) {
+            for (uint64_t k = 0; k < slotPages; k++) fGsm[i + k] = 0;
+            reclaimed += slotPages;
+            i += slotPages;
+        } else {
+            i++;
+        }
+    }
+    if (reclaimed) {
+        wr(kGfxFlshCntl, 1);
+        IFBLOG("hybrid: reclaimed %llu stale graphics-table entries from an earlier boot", (unsigned long long)reclaimed);
+    }
+    // Scan the whole table (minus the reserved tail and the firmware surface) for an all-equal free run. Only such
+    // uniform runs count as unused, so a live mapping is never taken.
+    // Levels 3/4 keep the import slots in front of the owned buffers so system-memory frames can still be scanned
+    // out zero-copy; when no run fits all seven slots, fall back to the three owned slots only.
+    bool importMapped = true;
+    uint64_t need = slotPages * (fHyLevel >= NMH_OWNED ? NMH_SLOTS + NMH_OWN_BUFS : NMH_SLOTS);
+    int64_t firstS = nmh_find_free_run(ggttRead, (void *)fGsm, top, top, need, fwLo, fwHi);
+    if (firstS < 0 && fHyLevel >= NMH_OWNED) {
+        IFBLOG("hybrid: no %llu-entry free run for import + owned slots, mapping owned buffers only",
+               (unsigned long long)need);
+        need = slotPages * NMH_OWN_BUFS;
+        firstS = nmh_find_free_run(ggttRead, (void *)fGsm, top, top, need, fwLo, fwHi);
+    }
     if (firstS < 0) HYFAIL("no run of %llu unused entries in %llu entries (%ux%u)", (unsigned long long)need,
                           (unsigned long long)fGsmEntries, pitch, height);
     const uint64_t first = (uint64_t)firstS;
     if ((first + need) * NMH_PAGE > (1ull << 32)) HYFAIL("range ends past the 32-bit plane address");
-    // Keep the existing ring slot numbering (owned slots are NMH_SLOTS + i). With only three slots mapped, the
-    // logical base is moved back by the unused import slots so slot NMH_SLOTS lands on the first real entry.
     uint64_t base = first * NMH_PAGE;
-    if (fHyLevel >= NMH_OWNED) {
+    unsigned nslots = (unsigned)(need / slotPages);
+    if (fHyLevel >= NMH_OWNED && !importMapped) {
+        // legacy layout: only three slots mapped, logical base moved back so owned slot NMH_SLOTS + i lands on first + i
         const uint64_t lead = (uint64_t)NMH_SLOTS * slotPages;
         if (first < lead) HYFAIL("free run at entry %llu is too low for a %llu-entry logical base", (unsigned long long)first,
                                  (unsigned long long)lead);
         base = (first - lead) * NMH_PAGE;
     }
     nmh_ring_init(&fRing, base, slotPages * NMH_PAGE);
+    fHyImportMapped = importMapped;
     ifbStep(NMH_STEP_RING);
     fHyPitch = pitch; fHyHeight = height; fHyReady = true;
-    IFBLOG("hybrid: ring %u slots x %llu KiB (%ux%u) mapped at entries %lld..%lld of %llu (base 0x%llx)",
-           nslots, (unsigned long long)(slotPages * 4), pitch, height, (long long)first,
+    IFBLOG("hybrid: ring %u slots (%s) x %llu KiB (%ux%u) mapped at entries %lld..%lld of %llu (base 0x%llx)",
+           nslots, importMapped ? "import + owned" : (fHyLevel >= NMH_OWNED ? "owned only" : "import"),
+           (unsigned long long)(slotPages * 4), pitch, height, (long long)first,
            (long long)(first + need - 1), (unsigned long long)fGsmEntries, (unsigned long long)fRing.base);
     return true;
 #undef HYFAIL
@@ -1390,7 +1459,7 @@ void NMIntelFB::hybridProgramBootSurface()
 
 void NMIntelFB::hybridResetForMode()
 {
-    if (!fRegs || fPipe < 0 || fPipe > 2) { fHyReady = false; fHyBad = false; fHyPitch = fHyHeight = 0; fBootModeW = fBootModeH = 0; return; }
+    if (!fRegs || fPipe < 0 || fPipe > 2) { fHyReady = false; fHyBad = false; fHyImportMapped = false; fHyImportBad = false; fHyPitch = fHyHeight = 0; fBootModeW = fBootModeH = 0; return; }
     if (fHyReady && (fOwnReady || fRing.live != -1 || fRing.pending != NMH_NONE)) hybridHome();
     if (fOwnReady) {
         if (!nmh_own_may_free(&fOwn)) {
@@ -1400,7 +1469,7 @@ void NMIntelFB::hybridResetForMode()
         ownRelease();
     }
     nmh_ring_init(&fRing, 0, 0);
-    fHyReady = false; fHyBad = false; fHyPitch = fHyHeight = 0; fBootModeW = fBootModeH = 0;
+    fHyReady = false; fHyBad = false; fHyImportMapped = false; fHyImportBad = false; fHyPitch = fHyHeight = 0; fBootModeW = fBootModeH = 0;
 }
 
 void NMIntelFB::hybridWriteSurf(uint32_t surf, uint32_t strideReg)
@@ -1850,7 +1919,9 @@ IOReturn NMIntelFB::hybridImport(NMHybridReq *q)
     if (q->op == NMH_OP_QUERY) {
         q->result = nmh_import_check(fHyLevel, fVer, q->format, q->width, q->height, q->pitch, fModeW, fModeH);
         if (q->result != NMH_OK) return kIOReturnUnsupported;
+        if (fHyImportBad) { q->result = NMH_E_STUCK; return kIOReturnTimeout; }
         if (!hybridSetup(fModeRowBytes, fModeH)) { q->result = NMH_E_NOSPACE; return kIOReturnUnsupported; }
+        if (!fHyImportMapped) { q->result = NMH_E_NOSPACE; return kIOReturnUnsupported; }
         if (nmh_pages_for(q->pitch, q->height) * NMH_PAGE > fRing.slot_bytes) { q->result = NMH_E_SIZE; return kIOReturnUnsupported; }
         int need = 0; uint32_t ev = 0;
         q->slot = nmh_ring_acquire(&fRing, q->surfaceId, &need, &ev);
@@ -1951,7 +2022,14 @@ IOReturn NMIntelFB::hybridImport(NMHybridReq *q)
         if (fRing.pending == NMH_NONE) return kIOReturnSuccess;             // already on screen
         hybridWriteSurf((uint32_t)nmh_slot_surf(&fRing, q->slot), (fStrideReg & ~0x7FFu) | (q->pitch / 64));
         if (!hybridWaitLive(q->slot)) {
-            // import is over for this boot: the copy path takes the panel back
+            // import is over for this boot; levels 3/4 keep their owned/DMA path, level 2 falls back to CPU copy
+            if (fHyLevel >= NMH_OWNED) {
+                fHyImportBad = true;
+                fRing.live = -3;
+                q->result = NMH_E_STUCK;
+                IFBLOG("hybrid: import stopped: %s; owned/DMA presents stay active", nmh_why_name(NMH_E_STUCK));
+                return kIOReturnTimeout;
+            }
             fHyLevel = NMH_COPY;
             hybridWriteSurf(fSurf, fStrideReg);
             fRing.live = -3;
