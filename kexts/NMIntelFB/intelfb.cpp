@@ -413,6 +413,7 @@ private:
     int8_t fAuxPort = -1;                               // eDP DDI that answered the panel
     bool fAuxBlSupported = false, fAuxBl16 = false;     // panel advertises standard eDP AUX brightness control
     void readPanelEdid();
+    void applyEdidNativeTiming();
 
     // hybrid path, level 2 (nm_hybrid.h): the composited surface's pages are mapped into unused graphics-table entries and
     // the plane is flipped to them. Level 1 needs nothing here: NVAccel copies into fSurfMap.
@@ -892,6 +893,37 @@ void NMIntelFB::readPanelEdid()
            edid[21] * 10, edid[22] * 10, edid[18], edid[19]);
 }
 
+// EDID detailed timing descriptors carry the panel's pixel clock in 10 kHz units. Match the active timing against the
+// raster the firmware handed over and replace the 250 ms vblank estimate with the panel's real clock: 342.05 MHz over
+// 2080x1142 is 144 Hz, while the coarse vblank count reads 143 or 147 Hz depending on whether it catches 36 or 37 frames.
+void NMIntelFB::applyEdidNativeTiming()
+{
+    if (fEdidSize < 128 || !fWidth || !fHeight || !fHT || !fVT) return;
+    uint32_t pclkKHz = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        const uint8_t *d = fEdid + 54 + i * 18;
+        const uint32_t pclk = ((uint32_t)d[1] << 8 | d[0]) * 10u;
+        if (!pclk) continue;
+        const unsigned ha = d[2] | ((unsigned)(d[4] & 0xF0) << 4);
+        const unsigned hb = d[3] | ((unsigned)(d[4] & 0x0F) << 8);
+        const unsigned va = d[5] | ((unsigned)(d[7] & 0xF0) << 4);
+        const unsigned vb = d[6] | ((unsigned)(d[7] & 0x0F) << 8);
+        if (ha == fWidth && ha + hb == fHT && va == fHeight && va + vb == fVT) { pclkKHz = pclk; break; }
+    }
+    if (!pclkKHz) return;
+    const uint64_t hz16 = ((uint64_t)pclkKHz * 1000ull * 65536ull) / ((uint64_t)fHT * fVT);
+    if (hz16 < (10ull << 16) || hz16 > (480ull << 16)) return;
+    if (fRefresh16 && (hz16 < (uint64_t)fRefresh16 * 9 / 10 || hz16 > (uint64_t)fRefresh16 * 11 / 10)) return;
+    const unsigned hz = (unsigned)((hz16 + 0x8000ull) >> 16);   // EDID clocks are rounded to 10 kHz; report the nominal Hz
+    fPclk = (uint64_t)pclkKHz * 1000ull;
+    fRefresh16 = hz << 16;
+    fFrameNs = ((uint64_t)fHT * fVT * 1000000000ull) / fPclk;
+    fNativePclk = fPclk; fNativeRefresh16 = fRefresh16; fNativeFrameNs = fFrameNs;
+    fNativeTiming.pclk_khz = pclkKHz;
+    IFBLOG("EDID preferred timing matches %ux%u totals %ux%u: pclk %u kHz -> %u.%03u Hz, using %u Hz",
+           fWidth, fHeight, fHT, fVT, pclkKHz, (unsigned)(hz16 >> 16), (unsigned)(((hz16 & 0xFFFFu) * 1000u) >> 16), hz);
+}
+
 IOReturn NMIntelFB::getDDCBlock(IOIndex, UInt32 blockNumber, IOSelect blockType, IOOptionBits, UInt8 *data, IOByteCount *length)
 {
     static uint32_t calls;
@@ -972,30 +1004,14 @@ bool NMIntelFB::adoptFirmwareMode()
         fHT = (rd(tbase) >> 16) + 1; fVT = (rd(tbase + 0x0C) >> 16) + 1;
         fHSS = (rd(tbase + 0x08) & 0xFFFF) + 1; fHSE = (rd(tbase + 0x08) >> 16) + 1;
         fVSS = (rd(tbase + 0x14) & 0xFFFF) + 1; fVSE = (rd(tbase + 0x14) >> 16) + 1;
-        // Refresh: prefer the exact pixel clock from the eDP link M/N words and the running DPLL0 link rate. A short
-        // vblank count alone quantises to 143/147 Hz for a 144 Hz panel (one frame more or less in the window).
+        // refresh: count vblanks for 250 ms (a 30-240 Hz panel gives 7-60 counts); readPanelEdid() then refines this
+        // from the panel's preferred detailed timing, because one frame more or less in 250 ms reads as 143/147 Hz.
         uint32_t f0 = rd(FRMCOUNT(p)); uint64_t t0 = mach_absolute_time();
         IOSleep(250);
         uint32_t f1 = rd(FRMCOUNT(p)); uint64_t t1 = mach_absolute_time(), ns = 0;
         absolutetime_to_nanoseconds(t1 - t0, &ns);
         uint32_t frames = f1 - f0;
-        const bool sampled = frames >= 5 && frames <= 100 && ns;
-        uint64_t sampleHz16 = 0;
-        if (sampled) sampleHz16 = ((uint64_t)frames * 1000000000000ull / ns << 16) / 1000ull;
-        const uint32_t dpll = rd(0x6C058u);
-        const uint32_t linkKHz = nmg9_link_rate_khz((dpll >> 1) & 7u);
-        const uint32_t linkM = rd(tbase + 0x40u), linkN = rd(tbase + 0x44u);
-        const uint32_t mnPclkKHz = nmg9_pclk_from_link_mn(linkKHz, linkM, linkN);
-        const uint64_t den = (uint64_t)fHT * fVT;
-        const uint64_t mnHz16 = (mnPclkKHz && den) ? ((uint64_t)mnPclkKHz * 1000ull * 65536ull) / den : 0;
-        bool exact = false;
-        if (mnHz16 && mnHz16 >= (10ull << 16) && mnHz16 <= (480ull << 16) &&
-            (!sampled || (mnHz16 > sampleHz16 * 9 / 10 && mnHz16 < sampleHz16 * 11 / 10))) exact = true;
-        if (exact) {
-            fPclk = (uint64_t)mnPclkKHz * 1000ull;
-            fRefresh16 = (uint32_t)mnHz16;
-            fFrameNs = (uint64_t)fHT * fVT * 1000000000ull / fPclk;
-        } else if (sampled) {
+        if (frames >= 5 && frames <= 100 && ns) {
             fFrameNs = ns / frames;
             uint64_t mhz = (uint64_t)frames * 1000000000000ull / ns;   // refresh in milli-Hz
             fRefresh16 = (uint32_t)((mhz << 16) / 1000);
@@ -1003,7 +1019,6 @@ bool NMIntelFB::adoptFirmwareMode()
         } else {
             fPclk = (uint64_t)fHT * fVT * 60;
             fRefresh16 = 60u << 16;
-            fFrameNs = ns ? ns / (frames ? frames : 1) : 16666667ull;
         }
         fTimeBase = tbase;
         fNativeTiming.pclk_khz = (uint32_t)((fPclk + 500ull) / 1000ull);
@@ -1014,10 +1029,10 @@ bool NMIntelFB::adoptFirmwareMode()
         fNativeRefresh16 = fRefresh16; fNativeFrameNs = fFrameNs; fNativePclk = fPclk;
         fPipe = p;
         fModeW = fWidth; fModeH = fHeight; fModeRowBytes = fRowBytes; fCurMode = 1;
-        IFBLOG("pipe %c: %ux%u stride %u surface 0x%x totals %ux%u (%s timing), %u vblanks in %llu ms -> %u.%02u Hz, pclk %llu (%s: link %u kHz M/N %u/%u -> %u kHz)",
+        IFBLOG("pipe %c: %ux%u stride %u surface 0x%x totals %ux%u (%s timing), %u vblanks in %llu ms -> %u.%02u Hz, pclk %llu (vbl estimate)",
                'A' + p, fWidth, fHeight, fRowBytes, fSurf, fHT, fVT, p == edpPipe ? "eDP" : "pipe", frames,
                (unsigned long long)(ns / 1000000), fRefresh16 >> 16, ((fRefresh16 & 0xFFFF) * 100) >> 16,
-               (unsigned long long)fPclk, exact ? "exact" : "vbl-estimate", linkKHz, linkM, linkN, mnPclkKHz);
+               (unsigned long long)fPclk);
         return true;
     }
     IFBLOG("no pipe is scanning out - the firmware left the panel off; leaving it to the firmware framebuffer (pci cmd 0x%04x)", fPCI ? fPCI->configRead16(kIOPCIConfigCommand) : 0);
@@ -1160,6 +1175,7 @@ bool NMIntelFB::start(IOService *provider)
     ifbStep(NMH_STEP_MMIO);
     if (!adoptFirmwareMode()) { OSSafeReleaseNULL(fMMIO); fRegs = nullptr; return false; }
     readPanelEdid();
+    applyEdidNativeTiming();
     ifbStep(NMH_STEP_ADOPT);
     // Head 4 of the NVIDIA accelerator (NVAccel): WindowServer composites this panel on the NVIDIA card and the
     // display pipe copies each frame into fSurfMap.

@@ -97,13 +97,6 @@ static inline int nmg9_1080p_refresh(unsigned hz, struct nmg9_timing *t)
     return 0;
 }
 
-/* Pixel clock in kHz decoded from the eDP link M/N words against the running link rate. 0 if not representable. */
-static inline uint32_t nmg9_pclk_from_link_mn(uint32_t link_khz, uint32_t link_m, uint32_t link_n)
-{
-    if (!link_khz || !link_m || !link_n) return 0;
-    return (uint32_t)(((uint64_t)link_khz * link_m + link_n / 2u) / link_n);
-}
-
 /* Refresh in 16.16 Hz from the exact timing totals and pixel clock. */
 static inline uint32_t nmg9_refresh16(uint32_t pclk_khz, uint32_t htotal, uint32_t vtotal)
 {
