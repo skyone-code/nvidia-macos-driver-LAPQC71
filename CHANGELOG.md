@@ -13,6 +13,7 @@
 - 混合显示内屏的每帧提交改为按 head 运行的异步事务：GPU 完成等待、DMA/零拷贝 import 与 present 不再占用 WindowServer 线程，新帧覆盖尚未处理的旧帧，并保留同步回退和 `debug.nmhybrid_async=0` 对照开关。
 
 ### Fixed
+- OBS 等采集/录制应用等待 GPU surface 完成标记时，capture pageoff 与 WindowServer 的 surface escape 可能互相等待并卡住。WindowServer 的 GPU mark 现走无客户端 gate 的快速路径，同时 Managed / sRGB IOSurface 保留线性发布图像并通过 optimal 图像做 GPU 拷贝，避免回退到私有图像和系统内存往返。
 - 256 MiB 小 BAR1 孔径下为 H.264 编码器多预留显存余量（孔径的四分之一，最低 16 MiB），避免桌面 surface 占满后录制报 RM 0x51；VRAM 图像池新建块在清零完成前不再发布到共享链表，消除并发首分配时写入被清零覆盖的竞态。
 - 内屏 PWM 亮度不再强制保留 5% 下限：亮度滑到最低档时 PWM duty 归零并关闭背光，屏幕完全熄灭，调高后恢复。
 - 混合显示内屏切换缩放分辨率时释放旧 import 槽位占用的 GGTT 表项，避免回切到原生分辨率后找不到连续空闲区而让零拷贝与 DMA 全部回退到 CPU 拷贝。

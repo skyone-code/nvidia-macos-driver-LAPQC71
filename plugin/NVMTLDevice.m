@@ -1993,19 +1993,45 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
             nvk_buffer vb;
             if (!nvmtl_ic_get(surf, row * h, &vb)) {
                 if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i)) {
+                    // IOSurface backings must be renderable for later wrappers even if this one only samples them.
+                    // A linear alias can also lose storage usage while still being renderable/uploadable, so keep it
+                    // as the GPU publication image and use a separate optimal tiled image for drawing/storage.
+                    if (!(t->_i.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+                        nvlog("item 7: surface %u linear VkFormat %u lacks required render-target support - private image",
+                              (unsigned)IOSurfaceGetID(surf), vkf);
+                        nvmtl_vk_image_destroy(&t->_i);
+                        if (!nvmtl_ic_put(&vb)) nvmtl_vk_buffer_destroy(&vb);
+                        goto private_image;
+                    }
+                    if (stex && (!t->_i.storage || ((t->_ropt >> MTLResourceStorageModeShift) & 0xF) == MTLStorageModeManaged)) {
+                        nvk_image optimal = { 0 };
+                        if (nvmtl_vk_image_create_typed(w, h, vkf, bpp, a8, 1, stex, 2u, 1u, &optimal)) {
+                            nvmtl_vk_image_destroy(&t->_i);
+                            if (!nvmtl_ic_put(&vb)) nvmtl_vk_buffer_destroy(&vb);
+                            goto private_image;
+                        }
+                        if (!optimal.storage) {
+                            nvmtl_vk_image_destroy(&optimal);
+                            nvmtl_vk_image_destroy(&t->_i);
+                            if (!nvmtl_ic_put(&vb)) nvmtl_vk_buffer_destroy(&vb);
+                            goto private_image;
+                        }
+                        t->_surfaceLinear = t->_i; t->_i = optimal;
+                    }
                     t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
                     uint32_t seed = IOSurfaceGetSeed(surf);
                     int current = nvmtl_vram_tag_current(surf, 0, seed);
-                    if (current) { t->_surfSeed = seed; t->_surfSynced = YES; }
+                    if (current && !t->_surfaceLinear.img) { t->_surfSeed = seed; t->_surfSynced = YES; }
                     static unsigned n; if (n++ < 8 || n % 2000 == 0)
                         nvlog("item 7: surface %u %ux%u pitch %zu -> the family's VRAM%s (vram %llu, private %llu)", (unsigned)IOSurfaceGetID(surf),
-                              w, h, row, current ? ", already current (no upload)" : "", g_surf_vram, g_surf_private);
+                              w, h, row, t->_surfaceLinear.img ? ", tiled GPU backing" : current ? ", already current (no upload)" : "", g_surf_vram, g_surf_private);
                     return 0;
                 }
                 if (!nvmtl_ic_put(&vb)) nvmtl_vk_buffer_destroy(&vb);
             }
         }
     }
+    private_image:
     g_surf_private++;
     // A private image stands for the whole surface: wrappers that read it and wrappers that write it must share ONE image
     // (nvmtlNewSurfaceTexture caches it), or what one writes the other never sees. So it is made writable whenever the
@@ -2093,7 +2119,7 @@ static char nvmtl_surface_cache_key;
     // surface must share that image, just as successful family imports do,
     // whether a wrapper reads it or writes it (the image is made writable).
     // Weak entries do not pin the image after the application's last wrapper.
-    if (backing && !backing->_vramOn) {
+    if (backing && (!backing->_vramOn || backing->_surfaceLinear.img)) {
         NVMTLTexture *alias = (NVMTLTexture *)[backing newTextureViewWithPixelFormat:d.pixelFormat];
         if (alias) {
             alias->_viewParent = nil; alias->_usage = nvmtl_surface_usage(d.usage, t->_fbo, alias->_stex); alias->_ropt = t->_ropt; alias->_fbo = t->_fbo;
@@ -2110,7 +2136,7 @@ static char nvmtl_surface_cache_key;
     t->_stex = t->_i.storage == 1;
     t->_usage = nvmtl_surface_usage(d.usage, t->_fbo, t->_stex);
     nvmtl_texture_desc_swizzle(t, d);
-    if (key && !t->_vramOn) {
+    if (key && (!t->_vramOn || t->_surfaceLinear.img)) {
         [cache setObject:t forKey:key];
         if (surf && priv_ok)
             nvmtl_wsk_put(t, surf, plane, w, h, d.pixelFormat, t->_ropt, t->_fbo, (uint64_t)w * (uint64_t)h * (uint64_t)(bpp ? bpp : 4));

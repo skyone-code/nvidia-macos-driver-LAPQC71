@@ -27,7 +27,7 @@ fixture = r'''
 typedef struct __IOSurface { unsigned seed; unsigned char cpu[4]; } Surface;
 typedef int IOReturn;
 enum { kIOSurfaceLockReadOnly = 1 };
-typedef struct { unsigned w,h,bpp; unsigned char gpu[4]; } Image;
+typedef struct { unsigned w,h,bpp; void *img; unsigned char gpu[4]; } Image;
 static dispatch_semaphore_t entered, release_read;
 static unsigned uploads, gpu_seed;
 static unsigned long long g_surfin_skip, g_surfin_copy;
@@ -79,6 +79,7 @@ static void nvtrace(const char *f,...){(void)f;}
 static int nvmtl_vk_image_write(void *q, Image *i, void *base, size_t row) {
     memcpy(i->gpu,base,4); uploads++; return 0;
 }
+static int nvmtl_vk_copy_image(void *q, Image *src, unsigned sx, unsigned sy, Image *dst, unsigned dx, unsigned dy, unsigned w, unsigned h) { (void)q;(void)src;(void)sx;(void)sy;(void)dst;(void)dx;(void)dy;(void)w;(void)h; return 0; }
 static int nvmtl_vk_image_read(void *q, Image *i, void *base, size_t row) {
     dispatch_semaphore_signal(entered);
     assert(!dispatch_semaphore_wait(release_read,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC)));
@@ -86,7 +87,7 @@ static int nvmtl_vk_image_read(void *q, Image *i, void *base, size_t row) {
 }
 @interface NVMTLTexture : NSObject {
 @public NVMTLTexture *_parent; IOSurfaceRef _surf; BOOL _vramOn, _surfSynced, _clientWritten; void *_hostPages;
-    uint32_t _surfSeed, _surfGen; NSUInteger _plane; Image _i; void *_q;
+    uint32_t _surfSeed, _surfGen; NSUInteger _plane; Image _i, _surfaceLinear; void *_q;
     IOSurfaceRef _y422Surf;   // NULL: not a 4:2:2 texture
 }
 - (void)nvmtlY422SurfaceIn;
