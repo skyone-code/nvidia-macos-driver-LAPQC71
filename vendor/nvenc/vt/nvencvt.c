@@ -96,7 +96,11 @@ typedef struct {
     CMTime firstPts;                // time stamps (ffmpeg sets neither: a 50 fps stream got the bit budget of 60 fps)
     int refs;                       // reference frames (ReferenceBufferCount; 0 = default)
     int maxRate, maxVbv;            // DataRateLimits: the first limit as bit/s and its window in bits (0 = none): VBR up to it
-    bool cbr, speed;                // ConstantBitRate set (bitrate = it); PrioritizeEncodingSpeedOverQuality
+    bool cbr, vbr, speed;           // ConstantBitRate / VariableBitRate set (bitrate = target); PrioritizeEncodingSpeedOverQuality
+    bool hasAvgRate;                // AverageBitRate explicitly set (conflicts with VariableBitRate / VBV keys)
+    int vbvMax;                     // VBVMaxBitRate (bits/s)
+    double vbvDur, vbvInit;         // VBVBufferDuration (seconds), VBVInitialDelayPercentage (0..100)
+    bool hasVbvMax, hasVbvDur, hasVbvInit;
     // colour description (H.273 codes; 0 = not given): the ColorPrimaries / TransferFunction / YCbCrMatrix properties, else the
     // first frame's attachments; HDR metadata as the SEI payloads (MasteringDisplayColorVolume 24 bytes, ContentLightLevelInfo 4)
     int colour[3];
@@ -210,6 +214,10 @@ void build(void)
     NV13_DO(CFDictionarySetValue(d, kVTCompressionPropertyKey_ContentLightLevelInfo, dat);)
     NV_SET(13_0, 13.0, d, kVTCompressionPropertyKey_ConstantBitRate, num);
     NV_SET(11_0, 11.0, d, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, bol);
+    NV_SET(26_0, 26.0, d, kVTCompressionPropertyKey_VariableBitRate, num);
+    NV_SET(26_0, 26.0, d, kVTCompressionPropertyKey_VBVMaxBitRate, num);
+    NV_SET(26_0, 26.0, d, kVTCompressionPropertyKey_VBVBufferDuration, num);
+    NV_SET(26_0, 26.0, d, kVTCompressionPropertyKey_VBVInitialDelayPercentage, num);
     CFDictionarySetValue(d, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, prop(kVTPropertyType_Boolean, kVTPropertyReadWriteStatus_ReadOnly));
     gSupported = d;
 }
@@ -219,6 +227,12 @@ static int num(CFTypeRef v, int dflt)
     int x = dflt;
     if (v && CFGetTypeID(v) == CFNumberGetTypeID()) { double f; CFNumberGetValue(v, kCFNumberDoubleType, &f); x = (int)f; }
     return x;
+}
+
+static bool dbl(CFTypeRef v, double *out)
+{
+    if (!v || CFGetTypeID(v) != CFNumberGetTypeID()) return false;
+    return CFNumberGetValue(v, kCFNumberDoubleType, out);
 }
 
 // Profiles we produce: H.264 Baseline/Main/High (a P-only CAVLC Main stream decodes on all three) at every level,
@@ -298,7 +312,10 @@ static OSStatus b_setProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef v)
     State *s = state(o);
     pthread_mutex_lock(&s->lock);
     OSStatus st = noErr;
-    if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) s->bitrate = num(v, 0);
+    if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) {
+        if (s->vbr || s->hasVbvMax || s->hasVbvDur || s->hasVbvInit) st = kVTParameterErr;
+        else { s->bitrate = num(v, 0); s->hasAvgRate = s->bitrate > 0; }
+    }
     else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) s->maxKeyInterval = num(v, 0);
     else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) { if (!s->maxKeyInterval && num(v, 0) > 0) s->maxKeyInterval = num(v, 0) * (s->fps ? s->fps : 60); }
     else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) { s->fps = num(v, 0); s->fpsKnown = s->fps > 0; }
@@ -306,8 +323,12 @@ static OSStatus b_setProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef v)
     else if (CFEqual(key, kVTCompressionPropertyKey_Quality)) { double q = 0; if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue(v, kCFNumberDoubleType, &q); s->quality = (int)(q * 100); }
     else if (CFEqual(key, kVTCompressionPropertyKey_RealTime)) s->realTime = s->lowLatency || (v && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue(v));
     else if (NV_IS(11_3, 11.3, key, kVTVideoEncoderSpecification_EnableLowLatencyRateControl)) {
-        s->lowLatency = v && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue(v);
-        if (s->lowLatency) { s->realTime = true; s->reorder = false; }   // the session is real-time and has no B pictures
+        bool ll = v && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue(v);
+        if (ll && (s->vbr || s->hasVbvMax || s->hasVbvDur || s->hasVbvInit)) st = kVTParameterErr;
+        else {
+            s->lowLatency = ll;
+            if (s->lowLatency) { s->realTime = true; s->reorder = false; }   // the session is real-time and has no B pictures
+        }
     }
     else if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering)) s->reorder = !s->lowLatency && v && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue(v);
     else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel) && !profile_ok(s, v)) st = kVTPropertyNotSupportedErr;
@@ -323,16 +344,42 @@ static OSStatus b_setProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef v)
         if ((ten != s->ten || w444 != s->want444) && !s->opened) { s->ten = ten; s->want444 = w444; set_pixel_attrs(s); }
     }
     else if (CFEqual(key, kVTCompressionPropertyKey_DataRateLimits)) {   // [bytes, seconds, ...]: the first pair caps the rate (VBR)
-        s->maxRate = 0;
-        if (v && CFGetTypeID(v) == CFArrayGetTypeID() && CFArrayGetCount(v) >= 2) {
-            double bytes = 0, sec = 0; CFTypeRef b0 = CFArrayGetValueAtIndex(v, 0), s0 = CFArrayGetValueAtIndex(v, 1);
-            if (CFGetTypeID(b0) == CFNumberGetTypeID() && CFGetTypeID(s0) == CFNumberGetTypeID()) {
-                CFNumberGetValue(b0, kCFNumberDoubleType, &bytes); CFNumberGetValue(s0, kCFNumberDoubleType, &sec);
-                if (bytes > 0 && sec > 0) { s->maxRate = (int)(bytes * 8 / sec > 2e9 ? 2e9 : bytes * 8 / sec); s->maxVbv = (int)(bytes * 8 > 2e9 ? 2e9 : bytes * 8); }
+        if (s->vbr || s->hasVbvMax || s->hasVbvDur || s->hasVbvInit) st = kVTParameterErr;
+        else {
+            s->maxRate = 0;
+            if (v && CFGetTypeID(v) == CFArrayGetTypeID() && CFArrayGetCount(v) >= 2) {
+                double bytes = 0, sec = 0; CFTypeRef b0 = CFArrayGetValueAtIndex(v, 0), s0 = CFArrayGetValueAtIndex(v, 1);
+                if (CFGetTypeID(b0) == CFNumberGetTypeID() && CFGetTypeID(s0) == CFNumberGetTypeID()) {
+                    CFNumberGetValue(b0, kCFNumberDoubleType, &bytes); CFNumberGetValue(s0, kCFNumberDoubleType, &sec);
+                    if (bytes > 0 && sec > 0) { s->maxRate = (int)(bytes * 8 / sec > 2e9 ? 2e9 : bytes * 8 / sec); s->maxVbv = (int)(bytes * 8 > 2e9 ? 2e9 : bytes * 8); }
+                }
             }
         }
     }
-    else if (NV_IS(13_0, 13.0, key, kVTCompressionPropertyKey_ConstantBitRate)) { s->bitrate = num(v, 0); s->cbr = s->bitrate > 0; }
+    else if (NV_IS(13_0, 13.0, key, kVTCompressionPropertyKey_ConstantBitRate)) {
+        if (s->vbr || s->hasVbvMax) st = kVTParameterErr;
+        else { s->bitrate = num(v, 0); s->cbr = s->bitrate > 0; }
+    }
+    else if (NV_IS(26_0, 26.0, key, kVTCompressionPropertyKey_VariableBitRate)) {
+        int b = num(v, 0);
+        if (!v || b <= 0 || s->hasAvgRate || s->cbr || s->maxRate > 0 || s->lowLatency) st = kVTParameterErr;
+        else { s->vbr = true; s->bitrate = b; }
+    }
+    else if (NV_IS(26_0, 26.0, key, kVTCompressionPropertyKey_VBVMaxBitRate)) {
+        int b = num(v, 0);
+        if (!v || b <= 0 || s->hasAvgRate || s->cbr || s->maxRate > 0 || s->lowLatency) st = kVTParameterErr;
+        else { s->vbvMax = b; s->hasVbvMax = true; }
+    }
+    else if (NV_IS(26_0, 26.0, key, kVTCompressionPropertyKey_VBVBufferDuration)) {
+        double d = 0;
+        if (!dbl(v, &d) || d <= 0 || s->hasAvgRate || s->maxRate > 0 || s->lowLatency) st = kVTParameterErr;
+        else { s->vbvDur = d; s->hasVbvDur = true; }
+    }
+    else if (NV_IS(26_0, 26.0, key, kVTCompressionPropertyKey_VBVInitialDelayPercentage)) {
+        double p = 0;
+        if (!dbl(v, &p) || p < 0 || p > 100 || s->hasAvgRate || s->maxRate > 0 || s->lowLatency) st = kVTParameterErr;
+        else { s->vbvInit = p; s->hasVbvInit = true; }
+    }
     else if (NV_IS(11_0, 11.0, key, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality)) s->speed = v && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue(v);
     else if (CFEqual(key, kVTCompressionPropertyKey_ColorPrimaries)) s->colour[0] = colour_code(0, v);
     else if (CFEqual(key, kVTCompressionPropertyKey_TransferFunction)) s->colour[1] = colour_code(1, v);
@@ -374,7 +421,7 @@ static OSStatus b_copyProperty(CMBaseObjectRef o, CFStringRef key, CFAllocatorRe
         *(CFTypeRef *)out = CFNumberCreate(al, kCFNumberSInt64Type, &rate);
         return *(CFTypeRef *)out ? noErr : kCMBaseObjectError_ValueNotAvailable;
     }
-    if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) { n = s->bitrate; v = CFNumberCreate(al, kCFNumberIntType, &n); }
+    if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) { n = s->hasAvgRate ? s->bitrate : 0; v = CFNumberCreate(al, kCFNumberIntType, &n); }
     else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) { n = s->maxKeyInterval; v = CFNumberCreate(al, kCFNumberIntType, &n); }
     else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) { n = s->fps; v = CFNumberCreate(al, kCFNumberIntType, &n); }
     else if (NV_IS(13_0, 13.0, key, kVTCompressionPropertyKey_ReferenceBufferCount)) { n = s->enc.cfg.num_refs ? s->enc.cfg.num_refs : (s->refs ? s->refs : ENC_MAX_REFS); v = CFNumberCreate(al, kCFNumberIntType, &n); }
@@ -387,6 +434,10 @@ static OSStatus b_copyProperty(CMBaseObjectRef o, CFStringRef key, CFAllocatorRe
     else if (CFEqual(key, kVTCompressionPropertyKey_H264EntropyMode) && !s->hevc && !s->av1) v = CFRetain(h264_cabac(s) ? kVTH264EntropyMode_CABAC : kVTH264EntropyMode_CAVLC);
     else if (NV_IS(13_0, 13.0, key, kVTCompressionPropertyKey_ConstantBitRate)) { n = s->cbr ? s->bitrate : 0; v = CFNumberCreate(al, kCFNumberIntType, &n); }
     else if (NV_IS(11_0, 11.0, key, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality)) v = CFRetain(s->speed ? kCFBooleanTrue : kCFBooleanFalse);
+    else if (NV_IS(26_0, 26.0, key, kVTCompressionPropertyKey_VariableBitRate)) { n = s->vbr ? s->bitrate : 0; v = CFNumberCreate(al, kCFNumberIntType, &n); }
+    else if (NV_IS(26_0, 26.0, key, kVTCompressionPropertyKey_VBVMaxBitRate)) { n = s->hasVbvMax ? s->vbvMax : 0; v = CFNumberCreate(al, kCFNumberIntType, &n); }
+    else if (NV_IS(26_0, 26.0, key, kVTCompressionPropertyKey_VBVBufferDuration)) { double d = s->hasVbvDur ? s->vbvDur : 0; v = CFNumberCreate(al, kCFNumberDoubleType, &d); }
+    else if (NV_IS(26_0, 26.0, key, kVTCompressionPropertyKey_VBVInitialDelayPercentage)) { double p = s->hasVbvInit ? s->vbvInit : 50.0; v = CFNumberCreate(al, kCFNumberDoubleType, &p); }
     else if ((CFEqual(key, kVTCompressionPropertyKey_ColorPrimaries) && colour_str(0, s->colour[0])) || (CFEqual(key, kVTCompressionPropertyKey_TransferFunction) && colour_str(1, s->colour[1])) ||
              (CFEqual(key, kVTCompressionPropertyKey_YCbCrMatrix) && colour_str(2, s->colour[2])))
         v = CFRetain(colour_str(CFEqual(key, kVTCompressionPropertyKey_ColorPrimaries) ? 0 : CFEqual(key, kVTCompressionPropertyKey_TransferFunction) ? 1 : 2,
@@ -522,9 +573,15 @@ static OSStatus open_encoder(State *s)
     c.qp_i = qp; c.qp_p = qp + 2;
     if (s->av1) { c.qp_i = qp * 4 - 12; c.qp_p = c.qp_i + 20; }   // AV1 quantizer indices (0..255): 23 -> 80 / 100, the driver's pair
     if (s->bitrate > 0) {
-        c.rc_mode = 18; c.bitrate = s->bitrate; c.max_bitrate = s->bitrate;
+        c.rc_mode = s->vbr ? 17 : 18; c.bitrate = s->bitrate;
+        c.max_bitrate = s->vbr ? (s->hasVbvMax ? s->vbvMax : s->bitrate) : s->bitrate;
         c.vbv_bits = s->realTime ? s->bitrate / c.fps * 2 : s->bitrate;
-        if (!s->cbr && s->maxRate > s->bitrate) { c.rc_mode = 17; c.max_bitrate = s->maxRate; c.vbv_bits = s->maxVbv; }   // DataRateLimits: VBR
+        if (s->hasVbvDur) {
+            double bits = (double)c.max_bitrate * s->vbvDur;   // VBR sizes the VBV model from its peak rate
+            c.vbv_bits = bits < 1 ? 1 : bits > 2e9 ? 2000000000 : (int)bits;
+        }
+        if (!s->cbr && !s->vbr && s->maxRate > s->bitrate) { c.rc_mode = 17; c.max_bitrate = s->maxRate; c.vbv_bits = s->maxVbv; }   // DataRateLimits: VBR
+        if (s->hasVbvInit) { c.vbv_init_set = true; c.vbv_init_pct = (int)(s->vbvInit + 0.5); }
         c.two_pass = getenv("NVENCVT_TWOPASS") != NULL;   // two passes per frame (T7.09; enc.c), H.264 / HEVC
     }
     // colour description (H.273) and HDR metadata; RGB input is converted with BT.709's matrix by us, so that is signalled

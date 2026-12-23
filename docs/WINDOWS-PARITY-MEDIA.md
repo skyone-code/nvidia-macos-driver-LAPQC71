@@ -12,7 +12,7 @@ Each row names the Windows feature, the state in this tree, and what closes it o
 | AV1 encode (Ada, Blackwell) | Ada through NVEncVT; Blackwell encode setup differs from Ada's and needs a Blackwell card to validate; Turing has no AV1 NVENC | needs Blackwell hardware validation |
 | 4:2:2 decode and encode (Blackwell) | none | needs a Blackwell card |
 | Several simultaneous NVENC sessions on one engine | built-in Turing library refuses a second session; NVEncVT covers TU117/Turing encode paths | the built-in library is closed |
-| Low-latency rate control | vendored H.264/HEVC encoders only (`EnableLowLatencyRateControl` accepted by NVEncVT) | the built-in encoders are closed libraries |
+| Low-latency and VBR/VBV rate control | vendored H.264/HEVC encoders only (`EnableLowLatencyRateControl` accepted by NVEncVT; macOS 26 `VariableBitRate`, `VBVMaxBitRate`, `VBVBufferDuration`, `VBVInitialDelayPercentage` supported, `tools/test_nvencvt_ratecontrol.py`) | the built-in encoders are closed libraries |
 | HDR video decode and tone mapping, RTX Video HDR, RTX Video Super Resolution | none | these are Windows driver features built on closed code; not reproducible from public sources |
 | GPU idle power states | NVK per-burst boost, RM dynamic power, `NVRM_610_BOOST=apps` reaches the #685 fix (no P3 residency / ~12 W idle panel bug); `nvrmaspm=1` requests ASPM L1 | measured idle clocks still depend on the machine |
 | Laptop dGPU power-off (Optimus RTD3 / GC6) | opt-in D3cold monitor `nvrtd3=1` with `_PR3`/PowerResource detection and `nvrtd3res=` override (`nv_rtd3_acpi.h`, `tools/test_nv_rtd3_acpi.py`); LAPQC71 RTD3/Dynamic Boost work completed in 3.4.x | board ACPI/firmware dependent; verify per laptop |

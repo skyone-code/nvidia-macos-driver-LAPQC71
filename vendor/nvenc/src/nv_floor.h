@@ -57,6 +57,11 @@
 #else
 #define NV_FLOOR_HAS_13_0 0
 #endif
+#if NV_AT_LEAST(260000)
+#define NV_FLOOR_HAS_26_0 1
+#else
+#define NV_FLOOR_HAS_26_0 0
+#endif
 #define NV_CAT_(a, b) a##b
 #define NV_CAT(a, b) NV_CAT_(a, b)
 

@@ -172,7 +172,7 @@ int enc_open(Enc *e, const EncConfig *cfg)
         // 5-6 / 35-41), the GOP's P / B counts, the CPB half full. Left at zero the model thinks bits are free: the first IDR
         // took ~37 frames' budget (4.6 Mbit at QP 21 for 120 kbit frames) and the rest of a short clip starved. T7.09: +0.6-1.0
         // VMAF at equal rate over 900 frames, the rate on target (7.21 for 7.2 Mbit/s instead of 7.44). ENC_RCINIT=wp,wb,wi,full
-        int wp = 16, wb = 6, wi = 38; double full = 0.5;
+        int wp = 16, wb = 6, wi = 38; double full = e->cfg.vbv_init_set ? e->cfg.vbv_init_pct / 100.0 : 0.5;
         if (getenv("ENC_RCINIT")) sscanf(getenv("ENC_RCINIT"), "%d,%d,%d,%lf", &wp, &wb, &wi, &full);
         nvenc_persistent_state_s *ps = e->rcproc.cpu;
         const int w[3] = { wp, wb, wi };

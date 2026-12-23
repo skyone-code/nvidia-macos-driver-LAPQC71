@@ -24,6 +24,8 @@ typedef struct {
     int rc_mode;                    // SET_CONTROL_PARAMS RCMODE: 0 const QP, 1 VBR, 2 CBR, 17/18 MB-row VBR/CBR
     int bitrate, max_bitrate;       // bits/s (rate control modes)
     int vbv_bits;                   // CPB size in bits (0 = one second)
+    bool vbv_init_set;              // VideoToolbox VBVInitialDelayPercentage was given
+    int vbv_init_pct;               // initial CPB fullness in percent (0..100; default 50 when vbv_init_set is false)
     int fps;                        // frame rate for rate control (default 60)
     int slices;                     // slices per picture, whole MB rows (1..ENC_MAX_SLICES)
     bool spin;                      // wait for the engine by spinning only (default: spin 50 us, then sleep on the NVENC event)

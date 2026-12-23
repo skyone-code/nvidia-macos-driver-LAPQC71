@@ -12,6 +12,7 @@ LAPQC71（TU104 / sm_75）上验证 VideoToolbox → NVDEC/NVENC 链路的最小
 | `vt_decode_probe.m` | 实测名 vp9probe4 | 解码探针，**dlopen 插件版（推荐）**：主进程自己 dlopen bundle 里的 plugin，不依赖进程名 |
 | `vt_encode_probe.m` | 实测名 encprobe | 编码探针：dlopen libnvencvt → `NVEncVT_Register` → 列编码器 → H264/HEVC 各编 30 帧 1080p 噪声帧 |
 | `vt_hevc444_probe.m` | 实测名 hevc444probe | HEVC 4:4:4 单机回环：编 8/10-bit 4:4:4 → 校验 SPS → 本机软件解码并与源帧比较 PSNR |
+| `vt_ratecontrol_probe.m` | 新增 | macOS 26 VBR/VBV 编码探针：设置 `VariableBitRate`/`VBVMaxBitRate`/`VBVBufferDuration`/`VBVInitialDelayPercentage` 后编 30 帧 640×360，检查帧数与平均码率上限 |
 
 ## 构建与运行
 
@@ -35,6 +36,12 @@ NVMTL_PROCESS_ENV=1 /tmp/eprobe
 # 期望：encoder list 出现 org.nvenc.videoencoder.avc/hevc (hw=yes)，
 #       frames out: 30, bytes: MB 级，RESULT: H264 OK, HEVC OK
 ```
+
+# macOS 26 VBR/VBV 编码（属性 set/get 与冲突规则另见 tools/test_nvencvt_ratecontrol.py）
+clang -arch x86_64 -mmacosx-version-min=15.0 -Wno-unguarded-availability-new -fobjc-arc \
+      -framework Foundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
+      -o /tmp/rateprobe vt_ratecontrol_probe.m
+/tmp/rateprobe /Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvencvt.dylib
 
 ## 关键前提
 
