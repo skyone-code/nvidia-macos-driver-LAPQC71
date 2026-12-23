@@ -24,7 +24,7 @@ int main(void)
         nmg9_htotal_reg(&t120) == ((2080u - 1u) << 16 | (1920u - 1u)) &&
         nmg9_vtotal_reg(&t120) == ((1110u - 1u) << 16 | (1080u - 1u)) &&
         nmg9_hsync_reg(&t120) == ((2076u - 1u) << 16 | (2028u - 1u)) &&
-        nmg9_vsync_reg(&t120) == ((1100u - 1u) << 16 | (1098u - 1u)));
+        nmg9_vsync_reg(&t120) == ((1100u - 1u) << 16 | (1090u - 1u)));
 
     ARM("DPLL link-rate codes map to port clocks", nmg9_link_rate_khz(0) == 540000 && nmg9_link_rate_khz(1) == 270000 &&
                                                     nmg9_link_rate_khz(2) == 162000 && nmg9_link_rate_khz(3) == 324000 &&

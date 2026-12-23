@@ -87,12 +87,13 @@ static inline int nmg9_edp_mn(uint32_t pclk_khz, unsigned lanes, uint32_t link_k
 }
 
 /* 1920x1080 at 60 Hz and 120 Hz using the panel's horizontal total (2080) and sync placement, with a compact vertical
- * blanking of 30 lines; the pixel clock is derived from those totals so the refresh is exact. */
+ * blanking of 30 lines (10-line front porch, 10-line sync, 10-line back porch); the pixel clock is derived from those
+ * totals so the refresh is exact. */
 static inline int nmg9_1080p_refresh(unsigned hz, struct nmg9_timing *t)
 {
     if (!t || (hz != 60 && hz != 120)) return -1;
     t->hactive = 1920; t->htotal = 2080; t->hss = 2028; t->hse = 2076;
-    t->vactive = 1080; t->vtotal = 1110; t->vss = 1098; t->vse = 1100;
+    t->vactive = 1080; t->vtotal = 1110; t->vss = 1090; t->vse = 1100;
     t->pclk_khz = (uint32_t)(((uint64_t)t->htotal * t->vtotal * hz + 999u) / 1000u);
     return 0;
 }

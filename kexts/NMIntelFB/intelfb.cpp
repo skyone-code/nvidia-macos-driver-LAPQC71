@@ -161,8 +161,8 @@ constexpr unsigned kPanelModeCount = sizeof(kPanelModes) / sizeof(kPanelModes[0]
 struct NMPanelRefresh { uint16_t hz; uint32_t pclk_khz; uint16_t htotal, vtotal, hss, hse, vss, vse; };
 const NMPanelRefresh kPanelRefreshes[] = {
     { 0,   0,      0,    0,    0,    0,    0,    0 },       // native, measured from the pipe
-    { 120, 277056, 2080, 1110, 2028, 2076, 1098, 1100 },
-    { 60,  138528, 2080, 1110, 2028, 2076, 1098, 1100 },
+    { 120, 277056, 2080, 1110, 2028, 2076, 1090, 1100 },
+    { 60,  138528, 2080, 1110, 2028, 2076, 1090, 1100 },
 };
 constexpr unsigned kPanelRefreshCount = sizeof(kPanelRefreshes) / sizeof(kPanelRefreshes[0]);
 constexpr unsigned kPanelDisplayModeCount = kPanelModeCount * kPanelRefreshCount;
@@ -1047,18 +1047,21 @@ bool NMIntelFB::adoptFirmwareMode()
     return false;
 }
 
-// The alternate refresh timings are built for the LAPQC71's 1920x1080 eDP raster (2080-wide, sync at 1098/1100).
+// The alternate refresh timings are built for the LAPQC71's 1920x1080 eDP raster (2080-wide). Horizontal timing and
+// vertical sync placement come from the firmware's native timing, so the 120/60 Hz modes only shorten vertical blanking.
 bool NMIntelFB::gen9ModeTiming(IODisplayModeID mode, nmg9_timing *t) const
 {
     if (!t || mode < 1 || (unsigned)mode > kPanelDisplayModeCount) return false;
     const unsigned ref = nmModeRef(mode);
     if (ref == 0) { *t = fNativeTiming; return nmg9_timing_valid(t); }
     if (fNativeTiming.hactive != 1920 || fNativeTiming.vactive != 1080 || fNativeTiming.htotal != 2080 ||
-        fNativeTiming.vss != 1098 || fNativeTiming.vse != 1100) return false;
+        !nmg9_timing_valid(&fNativeTiming)) return false;
     const NMPanelRefresh &r = kPanelRefreshes[ref];
-    if (!r.hz) return false;
-    t->pclk_khz = r.pclk_khz; t->hactive = 1920; t->htotal = r.htotal; t->hss = r.hss; t->hse = r.hse;
-    t->vactive = 1080; t->vtotal = r.vtotal; t->vss = r.vss; t->vse = r.vse;
+    if (!r.hz || !r.vtotal || fNativeTiming.vse > r.vtotal) return false;
+    t->pclk_khz = r.pclk_khz; t->hactive = 1920; t->htotal = r.htotal;
+    t->hss = fNativeTiming.hss; t->hse = fNativeTiming.hse;
+    t->vactive = 1080; t->vtotal = r.vtotal;
+    t->vss = fNativeTiming.vss; t->vse = fNativeTiming.vse;
     return nmg9_timing_valid(t);
 }
 

@@ -3618,7 +3618,11 @@ static bool nvAccelHybridImport(IOService *fb, unsigned head, IOSurface *s, NVVi
     if (!p2p && !nvAccelSurfCopyReady(s, head)) return true;       // keep the previous picture, as the copy path does
     IOMemoryDescriptor *md = p2p ? nullptr : s->getMemoryDescriptor();
     if (!p2p && (!md || md->getLength() < len)) HYFAIL(NMH_E_PAGES);
-    if (q.needMap) {
+    // The descriptor behind an IOSurface can change even while the surface id stays the same (colour-profile switches
+    // rebuild the surface). A slot is mapped only with a descriptor we prepared; remap when that identity changes so a
+    // later flush can never run on an unwired descriptor.
+    const bool mapNeeded = p2p ? q.needMap : (q.needMap || gHyMd[head][slot] != md || gHyMdId[head][slot] != id);
+    if (mapNeeded) {
         nvAccelHybridRelease(head, slot);
         const unsigned npages = (unsigned)nmh_pages_for(q.pitch, q.height);
         unsigned long long *pa = (unsigned long long *)IOMalloc((size_t)npages * sizeof *pa);
@@ -3637,8 +3641,10 @@ static bool nvAccelHybridImport(IOService *fb, unsigned head, IOSurface *s, NVVi
         if (md) { md->retain(); gHyMd[head][slot] = md; } else gHyMd[head][slot] = nullptr;
         gHyMdId[head][slot] = id;
     }
+    IOMemoryDescriptor *slotMd = p2p ? nullptr : gHyMd[head][slot];
+    if (!p2p && (!slotMd || gHyMdId[head][slot] != id)) HYFAIL(NMH_E_PAGES);
     // the plugin wrote these pixels with the CPU; the other GPU reads memory, so they have to have left the CPU's caches (not needed for VRAM)
-    if (md) md->performOperation(kIOMemoryIncoherentIOFlush, 0, (IOByteCount)len);
+    if (slotMd) slotMd->performOperation(kIOMemoryIncoherentIOFlush, 0, (IOByteCount)len);
     if (p2p && OSAddAtomic64(1, &gCntHyP2p) == 0) ALOG("hybrid: first frame scanned out of the NVIDIA GPU's memory (zero copy, head %u)", head);
     q.op = NMH_OP_FLIP; q.slot = slot;
     rr = fb->callPlatformFunction(sym, false, &q, nullptr, nullptr, nullptr);
