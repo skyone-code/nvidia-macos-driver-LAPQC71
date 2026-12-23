@@ -11,10 +11,18 @@ LAPQC71（TU104 / sm_75）上验证 VideoToolbox → NVDEC/NVENC 链路的最小
 | `vt_decode_probe_runloop.m` | 实测名 vp9probe2 | 解码探针，runloop 版：依赖 XPC 子进程（进程名需匹配 `VTDecoderXPCService` 19 字符前缀），建会话后跑 3 秒 runloop |
 | `vt_decode_probe.m` | 实测名 vp9probe4 | 解码探针，**dlopen 插件版（推荐）**：主进程自己 dlopen bundle 里的 plugin，不依赖进程名 |
 | `vt_encode_probe.m` | 实测名 encprobe | 编码探针：dlopen libnvencvt → `NVEncVT_Register` → 列编码器 → H264/HEVC 各编 30 帧 1080p 噪声帧 |
+| `vt_hevc444_probe.m` | 实测名 hevc444probe | HEVC 4:4:4 单机回环：编 8/10-bit 4:4:4 → 校验 SPS → 本机软件解码并与源帧比较 PSNR |
 
 ## 构建与运行
 
 ```bash
+# HEVC 4:4:4 单机编码→解码回环（不需要第二台 Mac）
+clang -fobjc-arc -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
+      -framework Foundation -o /tmp/hevc444probe vt_hevc444_probe.m
+/tmp/hevc444probe --off-check      # 未开 opt-in 时应拒绝 4:4:4 profile
+/tmp/hevc444probe --enable-444     # 8-bit + 10-bit，打印 SPS 与实际解码 PSNR
+/tmp/hevc444probe --enable-444 --size 1920x1080
+
 # 解码（逐格式改源码里的 kCMVideoCodecType_* 常量后重编）
 clang -framework Metal -framework VideoToolbox -framework CoreMedia \
       -framework Foundation -o /tmp/dprobe vt_decode_probe.m
