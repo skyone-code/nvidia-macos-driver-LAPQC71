@@ -21,6 +21,7 @@
 #include <libkern/OSAtomic.h>
 #include "nvrm_vram_abi.h"
 #include "nm_hybrid.h"
+#include "nm_hybrid_gen9.h"
 #include "nm_hybrid_abi.h"
 #include "nm_hybrid_resume.h"
 #include "nm_hybrid_resume14.h"
@@ -154,6 +155,19 @@ const NMPanelMode kPanelModes[] = {
     { 1024, 576 },
 };
 constexpr unsigned kPanelModeCount = sizeof(kPanelModes) / sizeof(kPanelModes[0]);
+// Refresh rates offered for every source size. Entry 0 is the panel's native timing as the firmware left it; the
+// others are the Gen9 eDP timings in nmg9_1080p_refresh(), keeping the native 2080-wide raster and sync placement.
+struct NMPanelRefresh { uint16_t hz; uint32_t pclk_khz; uint16_t htotal, vtotal, hss, hse, vss, vse; };
+const NMPanelRefresh kPanelRefreshes[] = {
+    { 0,   0,      0,    0,    0,    0,    0,    0 },       // native, measured from the pipe
+    { 120, 277056, 2080, 1110, 2028, 2076, 1098, 1100 },
+    { 60,  138528, 2080, 1110, 2028, 2076, 1098, 1100 },
+};
+constexpr unsigned kPanelRefreshCount = sizeof(kPanelRefreshes) / sizeof(kPanelRefreshes[0]);
+constexpr unsigned kPanelDisplayModeCount = kPanelModeCount * kPanelRefreshCount;
+static inline unsigned nmModeRes(IODisplayModeID mode) { return ((unsigned)mode - 1u) / kPanelRefreshCount; }
+static inline unsigned nmModeRef(IODisplayModeID mode) { return ((unsigned)mode - 1u) % kPanelRefreshCount; }
+static inline IODisplayModeID nmModeId(unsigned res, unsigned ref) { return (IODisplayModeID)(res * kPanelRefreshCount + ref + 1u); }
 static inline uint16_t nmScalerPhase(uint32_t src, uint32_t dst)
 {
     // Linux skl_scaler_calc_phase(1, hscale, false): fixed-point 16.16 scale = src/dst
@@ -383,11 +397,19 @@ private:
     IOPhysicalLength fApertureLen = 0;
     uint32_t fWidth = 0, fHeight = 0, fRowBytes = 0, fSurf = 0, fRefresh16 = 60 << 16;   // native panel raster/surface
     uint32_t fModeW = 0, fModeH = 0, fModeRowBytes = 0;   // selected desktop surface (<= native; scaled by the pipe scaler)
-    unsigned fCurMode = 1;                                // 1-based index into kPanelModes
+    unsigned fCurMode = 1;                                // 1-based display mode id (size and refresh, see nmModeRes/nmModeRef)
     uint64_t fFrameNs = 16666667ull;   // vblank period; measured from the pipe's frame counter on real hardware
     // transcoder timing (active, total, sync start/end) for getTimingInfoForDisplayMode
     uint32_t fHT = 0, fVT = 0, fHSS = 0, fHSE = 0, fVSS = 0, fVSE = 0;
     uint64_t fPclk = 0;
+    nmg9_timing fNativeTiming = {};     // firmware timing, the reference for native-refresh modes
+    uint32_t fNativeRefresh16 = 60 << 16;
+    uint64_t fNativeFrameNs = 16666667ull, fNativePclk = 0;
+    uint32_t fTimeBase = 0;             // 0x6F000 for the eDP transcoder on Gen9, 0 if not identified
+    bool gen9CanSetTiming() const { return fRegs && fVer == 9 && fPipe >= 0 && fPipe <= 2 && fTimeBase == 0x6F000u; }
+    bool gen9ModeTiming(IODisplayModeID mode, nmg9_timing *t) const;
+    bool gen9TimingFeasible(const nmg9_timing &t, nmg9_mn *mn) const;
+    bool gen9SetEdpTiming(const nmg9_timing &t);
     int fPipe = -1;
     uint8_t fVer = 0;
     uint32_t fStrideReg = 0;                     // PLANE_STRIDE as the firmware left it, restored when going back to the boot surface
@@ -486,10 +508,10 @@ public:
     bool isConsoleDevice() override { return true; }
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
     const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
-    IOItemCount getDisplayModeCount() override { return kPanelModeCount; }
+    IOItemCount getDisplayModeCount() override { return kPanelDisplayModeCount; }
     IOReturn getDisplayModes(IODisplayModeID *modes) override {
         if (!modes) return kIOReturnBadArgument;
-        for (unsigned i = 0; i < kPanelModeCount; i++) modes[i] = (IODisplayModeID)(i + 1);
+        for (unsigned i = 0; i < kPanelDisplayModeCount; i++) modes[i] = (IODisplayModeID)(i + 1);
         return kIOReturnSuccess;
     }
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override;
@@ -504,33 +526,61 @@ public:
     IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { return getCurrentDisplayMode(mode, depth); }
     // WindowServer showed the panel at 0.00 Hz without this (virtual panel)
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
-        if (mode < 1 || (unsigned)mode > kPanelModeCount || !info) return kIOReturnUnsupportedMode;
+        if (mode < 1 || (unsigned)mode > kPanelDisplayModeCount || !info) return kIOReturnUnsupportedMode;
         bzero(info, sizeof(*info));
         info->appleTimingID = kIOTimingIDInvalid;
-        if (!fPclk || fHT <= fWidth || fVT <= fHeight) return kIOReturnSuccess;
+        nmg9_timing t;
+        if (!gen9ModeTiming(mode, &t) || !nmg9_timing_valid(&t)) return kIOReturnSuccess;
         IODetailedTimingInformationV2 &d = info->detailedInfo.v2;
-        d.pixelClock = d.minPixelClock = d.maxPixelClock = fPclk;
-        d.horizontalActive = fWidth; d.horizontalBlanking = fHT - fWidth;
-        d.horizontalSyncOffset = fHSS > fWidth ? fHSS - fWidth : 0; d.horizontalSyncPulseWidth = fHSE > fHSS ? fHSE - fHSS : 0;
-        d.verticalActive = fHeight; d.verticalBlanking = fVT - fHeight;
-        d.verticalSyncOffset = fVSS > fHeight ? fVSS - fHeight : 0; d.verticalSyncPulseWidth = fVSE > fVSS ? fVSE - fVSS : 0;
-        // scaled modes keep the native raster; the desktop (surface) is the scaled size the pipe scaler maps up
-        if (mode > 1) {
-            d.horizontalScaled = kPanelModes[mode - 1].w;
-            d.verticalScaled = kPanelModes[mode - 1].h;
+        const uint64_t pclk = (nmModeRef(mode) == 0 && fNativePclk) ? fNativePclk : (uint64_t)t.pclk_khz * 1000ull;
+        d.pixelClock = d.minPixelClock = d.maxPixelClock = pclk;
+        d.horizontalActive = t.hactive; d.horizontalBlanking = t.htotal - t.hactive;
+        d.horizontalSyncOffset = t.hss > t.hactive ? t.hss - t.hactive : 0; d.horizontalSyncPulseWidth = t.hse > t.hss ? t.hse - t.hss : 0;
+        d.verticalActive = t.vactive; d.verticalBlanking = t.vtotal - t.vactive;
+        d.verticalSyncOffset = t.vss > t.vactive ? t.vss - t.vactive : 0; d.verticalSyncPulseWidth = t.vse > t.vss ? t.vse - t.vss : 0;
+        // scaled resolutions keep the selected refresh's native raster; only the desktop surface shrinks
+        const unsigned res = nmModeRes(mode);
+        if (res > 0) {
+            d.horizontalScaled = kPanelModes[res].w;
+            d.verticalScaled = kPanelModes[res].h;
         }
         info->flags = kIODetailedTimingValid;
         return kIOReturnSuccess;
     }
     IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
-        if (mode < 1 || (unsigned)mode > kPanelModeCount || depth != 0) return kIOReturnUnsupported;
+        if (mode < 1 || (unsigned)mode > kPanelDisplayModeCount || depth != 0) return kIOReturnUnsupported;
         if ((unsigned)mode == fCurMode) return kIOReturnSuccess;
-        const NMPanelMode &m = kPanelModes[mode - 1];
-        hybridResetForMode();
+        const unsigned res = nmModeRes(mode);
+        const NMPanelMode &m = kPanelModes[res];
+        nmg9_timing t;
+        if (!gen9ModeTiming(mode, &t)) return kIOReturnUnsupported;
+        const uint32_t curPclkKHz = (uint32_t)((fPclk + 500ull) / 1000ull);
+        const bool sameTiming = t.htotal == fHT && t.vtotal == fVT && t.hss == fHSS && t.hse == fHSE &&
+                                 t.vss == fVSS && t.vse == fVSE && t.pclk_khz == curPclkKHz;
+        if (!sameTiming) {
+            nmg9_mn mn;
+            if (!gen9TimingFeasible(t, &mn)) return kIOReturnUnsupported;   // never take the panel down for a mode we cannot clock
+        }
+        if (fOwnReady && !nmh_own_may_free(&fOwn)) {
+            IFBLOG("hybrid: mode switch deferred: an owned buffer is still in use");
+            return kIOReturnBusy;
+        }
+        hybridResetForMode();   // home the plane and drop import/owned state before touching the timing generator
+        if (!sameTiming && !gen9SetEdpTiming(t)) return kIOReturnUnsupported;
+        if (!sameTiming) {
+            if (nmModeRef(mode) == 0) {
+                fPclk = fNativePclk; fRefresh16 = fNativeRefresh16; fFrameNs = fNativeFrameNs;
+            } else {
+                fPclk = (uint64_t)t.pclk_khz * 1000ull;
+                fRefresh16 = nmg9_refresh16(t.pclk_khz, t.htotal, t.vtotal);
+                fFrameNs = nmg9_frame_ns(t.pclk_khz, t.htotal, t.vtotal);
+            }
+            fHT = t.htotal; fVT = t.vtotal; fHSS = t.hss; fHSE = t.hse; fVSS = t.vss; fVSE = t.vse;
+        }
         fCurMode = (unsigned)mode;
         fModeW = m.w; fModeH = m.h; fModeRowBytes = (uint32_t)m.w * 4;
-        IFBLOG("display mode %u: %ux%u (panel raster %ux%u, pipe scaler %s)", (unsigned)mode, fModeW, fModeH, fWidth, fHeight,
-               fModeW == fWidth ? "off" : "on");
+        IFBLOG("display mode %u: %ux%u @ %u.%02u Hz (panel raster %ux%u, pipe scaler %s)", (unsigned)mode, fModeW, fModeH,
+               fRefresh16 >> 16, ((fRefresh16 & 0xFFFFu) * 100u) >> 16, fWidth, fHeight, fModeW == fWidth ? "off" : "on");
         hybridModeProperties();
         hybridProgramBootSurface();
         return kIOReturnSuccess;
@@ -931,6 +981,13 @@ bool NMIntelFB::adoptFirmwareMode()
             fRefresh16 = (uint32_t)((mhz << 16) / 1000);
             fPclk = (uint64_t)fHT * fVT * mhz / 1000;
         } else fPclk = (uint64_t)fHT * fVT * 60;
+        fTimeBase = tbase;
+        fNativeTiming.pclk_khz = (uint32_t)((fPclk + 500ull) / 1000ull);
+        fNativeTiming.hactive = (uint16_t)fWidth; fNativeTiming.htotal = (uint16_t)fHT;
+        fNativeTiming.hss = (uint16_t)fHSS; fNativeTiming.hse = (uint16_t)fHSE;
+        fNativeTiming.vactive = (uint16_t)fHeight; fNativeTiming.vtotal = (uint16_t)fVT;
+        fNativeTiming.vss = (uint16_t)fVSS; fNativeTiming.vse = (uint16_t)fVSE;
+        fNativeRefresh16 = fRefresh16; fNativeFrameNs = fFrameNs; fNativePclk = fPclk;
         fPipe = p;
         fModeW = fWidth; fModeH = fHeight; fModeRowBytes = fRowBytes; fCurMode = 1;
         IFBLOG("pipe %c: %ux%u stride %u surface 0x%x totals %ux%u (%s timing), %u vblanks in %llu ms -> %u.%02u Hz, pclk %llu", 'A' + p,
@@ -945,12 +1002,95 @@ bool NMIntelFB::adoptFirmwareMode()
     return false;
 }
 
+// The alternate refresh timings are built for the LAPQC71's 1920x1080 eDP raster (2080-wide, sync at 1098/1100).
+bool NMIntelFB::gen9ModeTiming(IODisplayModeID mode, nmg9_timing *t) const
+{
+    if (!t || mode < 1 || (unsigned)mode > kPanelDisplayModeCount) return false;
+    const unsigned ref = nmModeRef(mode);
+    if (ref == 0) { *t = fNativeTiming; return nmg9_timing_valid(t); }
+    if (fNativeTiming.hactive != 1920 || fNativeTiming.vactive != 1080 || fNativeTiming.htotal != 2080 ||
+        fNativeTiming.vss != 1098 || fNativeTiming.vse != 1100) return false;
+    const NMPanelRefresh &r = kPanelRefreshes[ref];
+    if (!r.hz) return false;
+    t->pclk_khz = r.pclk_khz; t->hactive = 1920; t->htotal = r.htotal; t->hss = r.hss; t->hse = r.hse;
+    t->vactive = 1080; t->vtotal = r.vtotal; t->vss = r.vss; t->vse = r.vse;
+    return nmg9_timing_valid(t);
+}
+
+// Check this mode against the clock tree the firmware left running: DPLL0 link rate and CDCLK do not change here, so the
+// link must already carry the pixel clock and CDCLK must be at least the pixel rate.
+bool NMIntelFB::gen9TimingFeasible(const nmg9_timing &t, nmg9_mn *mn) const
+{
+    if (!gen9CanSetTiming() || !nmg9_timing_valid(&t)) { IFBLOG("Gen9 timing: no eDP timing block to program"); return false; }
+    const uint32_t dpll = rd(0x6C058u);
+    const uint32_t link_khz = nmg9_link_rate_khz((dpll >> 1) & 7u);
+    const uint32_t edpctl = rd(0x6F400u);
+    const unsigned lanes = ((edpctl >> 1) & 7u) + 1u;
+    const uint32_t cdclk = nmg9_cdclk_khz(rd(0x46000u), dpll);
+    if (!link_khz || !cdclk || lanes > 4) { IFBLOG("Gen9 timing: link/clock state unknown (link %u kHz, cdclk %u kHz, %u lanes)", link_khz, cdclk, lanes); return false; }
+    if (t.pclk_khz > cdclk) { IFBLOG("Gen9 timing: pixel clock %u kHz exceeds CDCLK %u kHz", t.pclk_khz, cdclk); return false; }
+    nmg9_mn local;
+    if (nmg9_edp_mn(t.pclk_khz, lanes, link_khz, mn ? mn : &local)) {
+        IFBLOG("Gen9 timing: pixel clock %u kHz does not fit link %u kHz x %u lanes", t.pclk_khz, link_khz, lanes); return false; }
+    return true;
+}
+
+// Reprogram the eDP transcoder timing and link M/N for a new refresh while keeping the link rate and CDCLK. The pipe is
+// stopped first (Linux intel_disable_transcoder), the timing block and M/N are written (LINK_N last, which arms the
+// double-buffered M/N update), then the pipe is enabled again and its frame counter is checked.
+bool NMIntelFB::gen9SetEdpTiming(const nmg9_timing &t)
+{
+    nmg9_mn mn;
+    if (!gen9TimingFeasible(t, &mn)) return false;
+    const uint32_t dpll = rd(0x6C058u);
+    const uint32_t link_khz = nmg9_link_rate_khz((dpll >> 1) & 7u);
+    const unsigned lanes = ((rd(0x6F400u) >> 1) & 7u) + 1u;
+    const uint32_t cdclk = nmg9_cdclk_khz(rd(0x46000u), dpll);
+    const uint32_t conf = rd(TRANSCONF(fPipe));
+    if (conf & kEnable) {
+        wr(TRANSCONF(fPipe), conf & ~kEnable);
+        (void)rd(TRANSCONF(fPipe));
+        uint32_t last = rd(FRMCOUNT(fPipe));
+        for (int i = 0; i < 50; i++) { IODelay(1000); const uint32_t now = rd(FRMCOUNT(fPipe)); if (now == last) break; last = now; }
+    }
+    wr(fTimeBase + 0x00u, nmg9_htotal_reg(&t));
+    wr(fTimeBase + 0x04u, nmg9_hblank_reg(&t));
+    wr(fTimeBase + 0x08u, nmg9_hsync_reg(&t));
+    wr(fTimeBase + 0x0Cu, nmg9_vtotal_reg(&t));
+    wr(fTimeBase + 0x10u, nmg9_vblank_reg(&t));
+    wr(fTimeBase + 0x14u, nmg9_vsync_reg(&t));
+    wr(fTimeBase + 0x30u, nmg9_data_m1_reg(&mn));
+    wr(fTimeBase + 0x34u, mn.data_n);
+    wr(fTimeBase + 0x40u, mn.link_m);
+    wr(fTimeBase + 0x44u, mn.link_n);
+    (void)rd(fTimeBase + 0x44u);
+    wr(TRANSCONF(fPipe), conf | kEnable);
+    (void)rd(TRANSCONF(fPipe));
+    IOSleep(20);
+    const uint32_t f0 = rd(FRMCOUNT(fPipe));
+    IOSleep(40);
+    const uint32_t f1 = rd(FRMCOUNT(fPipe));
+    if (f1 == f0) {
+        IFBLOG("Gen9 timing: pipe %c did not restart at %ux%u", 'A' + fPipe, t.hactive, t.vactive);
+        return false;
+    }
+    const uint32_t hz16 = nmg9_refresh16(t.pclk_khz, t.htotal, t.vtotal);
+    IFBLOG("Gen9 eDP timing %ux%u: %u.%02u Hz, htotal %u vtotal %u, pclk %u kHz, link %u kHz %u lanes, cdclk %u kHz",
+           t.hactive, t.vactive, hz16 >> 16, ((hz16 & 0xFFFFu) * 100u) >> 16, t.htotal, t.vtotal,
+           t.pclk_khz, link_khz, lanes, cdclk);
+    return true;
+}
+
 bool NMIntelFB::start(IOService *provider)
 {
 #ifdef NMINTELFB_VIRTUAL
     fWidth = 1920; fHeight = 1080; fRowBytes = 7680; fSurf = 0; fPipe = 0;
     fModeW = 1920; fModeH = 1080; fModeRowBytes = 7680; fCurMode = 1;
     fHT = 2200; fVT = 1125; fHSS = 2008; fHSE = 2052; fVSS = 1084; fVSE = 1089; fPclk = 148500000ull;   // CEA 1080p60
+    fNativeTiming.pclk_khz = 148500; fNativeTiming.hactive = 1920; fNativeTiming.htotal = 2200;
+    fNativeTiming.hss = 2008; fNativeTiming.hse = 2052; fNativeTiming.vactive = 1080; fNativeTiming.vtotal = 1125;
+    fNativeTiming.vss = 1084; fNativeTiming.vse = 1089;
+    fNativeRefresh16 = fRefresh16; fNativeFrameNs = fFrameNs; fNativePclk = fPclk;
     fVBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
                                                              (mach_vm_size_t)fRowBytes * fHeight, 0xFFFFFFFFFFFFF000ull);
     if (!fVBuf || fVBuf->prepare() != kIOReturnSuccess) { IFBLOG("virtual: no contiguous buffer"); OSSafeReleaseNULL(fVBuf); return false; }
@@ -1121,19 +1261,24 @@ IODeviceMemory *NMIntelFB::getApertureRange(IOPixelAperture aperture)
 
 IOReturn NMIntelFB::getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info)
 {
-    if (mode < 1 || (unsigned)mode > kPanelModeCount || !info) return kIOReturnBadArgument;
-    const NMPanelMode &m = kPanelModes[mode - 1];
+    if (mode < 1 || (unsigned)mode > kPanelDisplayModeCount || !info) return kIOReturnBadArgument;
+    const unsigned res = nmModeRes(mode), ref = nmModeRef(mode);
+    const NMPanelMode &m = kPanelModes[res];
     bzero(info, sizeof(*info));
     info->maxDepthIndex = 0; info->nominalWidth = m.w; info->nominalHeight = m.h;
-    info->refreshRate = fRefresh16;
+    if (ref == 0) info->refreshRate = fNativeRefresh16;
+    else {
+        const NMPanelRefresh &r = kPanelRefreshes[ref];
+        info->refreshRate = nmg9_refresh16(r.pclk_khz, r.htotal, r.vtotal);
+    }
     info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
     return kIOReturnSuccess;
 }
 
 IOReturn NMIntelFB::getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi)
 {
-    if (mode < 1 || (unsigned)mode > kPanelModeCount || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
-    const NMPanelMode &m = kPanelModes[mode - 1];
+    if (mode < 1 || (unsigned)mode > kPanelDisplayModeCount || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
+    const NMPanelMode &m = kPanelModes[nmModeRes(mode)];
     bzero(pi, sizeof(*pi));
     pi->bytesPerRow = (uint32_t)m.w * 4; pi->bytesPerPlane = 0; pi->bitsPerPixel = 32; pi->pixelType = kIORGBDirectPixels;
     pi->componentCount = 3; pi->bitsPerComponent = 8;
