@@ -78,6 +78,18 @@ CATALOG = [
       "On by default; off turns every shipped per-application profile off.", effect="relaunch the application"),
     S("local-map-sysmem", "Performance", "Keep CPU-written memory in system RAM", "conf", "NVK_LOCAL_MAP_SYSMEM", "bool",
       "On by default for stability; off places it in video memory (faster in some games, unsafe for the desktop).", effect="restart"),
+    S("vsync", "3D", "Vertical sync", "conf", "NVMTL_VSYNC", "enum",
+      "On waits for the display's refresh; off presents as soon as a frame is ready. app keeps what the application asks for.",
+      values={"app": "app", "on": "on", "off": "off"}, effect="relaunch the application"),
+    S("anisotropy", "3D", "Anisotropic filtering", "conf", "NVMTL_ANISOTROPY", "enum",
+      "Force 2x, 4x, 8x or 16x anisotropic filtering (clamped to the card's maximum), off disables it, app keeps the application's value.",
+      values={"app": "app", "off": "off", "2x": "2", "4x": "4", "8x": "8", "16x": "16"}, effect="relaunch the application"),
+    S("texture-filter", "3D", "Texture filtering quality", "conf", "NVMTL_TEXTURE_FILTER", "enum",
+      "Force nearest, bilinear or trilinear filtering for every sampler; app keeps what the application asks for. Nearest also turns anisotropy off.",
+      values={"app": "app", "nearest": "nearest", "bilinear": "bilinear", "trilinear": "trilinear"}, effect="relaunch the application"),
+    S("aa", "3D", "Anti-aliasing", "conf", "NVMTL_AA", "enum",
+      "off renders MSAA applications at one sample per pixel and copies their resolve targets, for more frame rate; app keeps the application's MSAA setting.",
+      values={"app": "app", "off": "off"}, effect="relaunch the application"),
 ]
 BY_ID = {s["id"]: s for s in CATALOG}
 # Display controls the framebuffer exposes as debug.nvrmfb_* sysctls, so `set --apply` can switch them without a restart.
@@ -342,9 +354,10 @@ def vectors_json():
     """Inputs with the answers THIS implementation gives, for the app's test: its Swift port must give the same ones."""
     import json
     cases = []
-    vals = ["on", "off", "default", "auto", "1", "0", "maybe", "", " 60 ", "5", "10", "60", "1000", "1001", "-1", "3", "255", "256",
+    vals = ["on", "off", "default", "auto", "app", "1", "0", "maybe", "", " 60 ", "5", "10", "60", "1000", "1001", "-1", "3", "255", "256",
             "150", "200", "201", "4", "32", "33", "4096", "Game=60,*=0", "*=30", "=60", "Game=abc", "G=60;rm -rf /", "60 fps",
-            "rgb", "ycbcr422", "ycbcr444", "full", "limited", "6", "8", "9", "12", "10bit", "x" * 200]
+            "rgb", "ycbcr422", "ycbcr444", "full", "limited", "6", "8", "9", "12", "10bit", "2x", "4x", "8x", "16x",
+            "nearest", "bilinear", "trilinear", "x" * 200]
     for st in CATALOG:
         for v in vals:
             try: cases.append({"fn": "normalize", "id": st["id"], "value": v, "expect": normalize(st, v)})
@@ -413,6 +426,10 @@ def selftest():
         and live_value(BY_ID["vibrance"], None) == ("debug.nvrmfb_color_vibrance", "0")
         and live_value(BY_ID["dsr"], "1") is None and live_value(BY_ID["surround"], "3") is None and live_value(BY_ID["fps-limit"], "60") is None)
     arm("every catalogued id is unique and every boot-arg key is an nvfb name", len(BY_ID) == len(CATALOG) and all(s["key"].startswith(("nvfb", "nvmultigpu")) for s in CATALOG if s["where"] == "bootarg"))
+    arm("3D overrides accept their choices and refuse values the plugin would ignore",
+        normalize(BY_ID["vsync"], "off") == "off" and normalize(BY_ID["anisotropy"], "8x") == "8"
+        and normalize(BY_ID["texture-filter"], "Trilinear") == "trilinear" and normalize(BY_ID["aa"], "off") == "off"
+        and refuses("anisotropy", "32x") and refuses("texture-filter", "aniso") and refuses("aa", "4x"))
     pc = ""
     p1 = profile_set(pc, "bundle:com.example.game", "NVK_LOCAL_MAP_SYSMEM", "0")
     p2 = profile_set(p1, "exe:Blender", "NVMTL_METALFX_NATIVE_PROFILE", "1")
@@ -420,6 +437,9 @@ def selftest():
         "NVMTL_APP_BUNDLE_com.example.game__NVK_LOCAL_MAP_SYSMEM=0" in p2
         and "NVMTL_APP_EXE_Blender__NVMTL_METALFX_NATIVE_PROFILE=1" in p2
         and all(KEPT.match(l) for l in p2.split("\n") if l and not l.startswith("#")))
+    arm("a user profile accepts a 3D override knob",
+        profile_set(pc, "exe:Game", "NVMTL_ANISOTROPY", "8") == profile_set(pc, "exe:Game", "NVMTL_ANISOTROPY", "8")
+        and "NVMTL_APP_EXE_Game__NVMTL_ANISOTROPY=8" in profile_set(pc, "exe:Game", "NVMTL_ANISOTROPY", "8"))
     arm("profiles lists both user-defined entries in file order",
         profile_list(p2) == [("BUNDLE", "com.example.game", "NVK_LOCAL_MAP_SYSMEM", "0"),
                              ("EXE", "Blender", "NVMTL_METALFX_NATIVE_PROFILE", "1")])

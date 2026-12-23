@@ -37,6 +37,7 @@ extern void objc_release(id);
 #include "nvmtl_log_failure.h"
 #include "nvmtl_failed_air.h"
 #include "nvmtl_env_knobs.h"
+#include "nvmtl_3d_overrides.h"
 #include "nvmtl_shared_wc.h"
 #include "nvmtl_app_profile.h"
 #import "nvmtl_osver_install.h"
@@ -1589,11 +1590,15 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     t->_fbo = nvmtl_desc_fbo(d);
     t->_fmt = d.pixelFormat;
     uint32_t dvk = 0, dasp = 0;
+    const int aa_off = nvmtl_aa_off_env();
     if (nvmtl_depthfmt(d.pixelFormat, &dvk, &dasp) == 0) {
         t->_q = nvmtl_device_queue();
-        const uint32_t dtt = (uint32_t)d.textureType, dms = (d.textureType == MTLTextureType2DMultisample || dtt == 8) ? (uint32_t)d.sampleCount : 1u;
-        if (nvmtl_vk_depth_create_full((uint32_t)d.width, (uint32_t)d.height, dvk, dasp, dms, dtt,
-                                       nvmtl_vk_layers_for_desc(dtt, (uint32_t)d.arrayLength, 1u), (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1), &t->_i)) { nvlog("depth texture FAILED (format %lu)", (unsigned long)d.pixelFormat); return nil; }
+        uint32_t dtt = (uint32_t)d.textureType;
+        int ms_conv = aa_off && (dtt == 4 || dtt == 8);
+        uint32_t eff_type = ms_conv ? (dtt == 4 ? 2u : 3u) : dtt;
+        const uint32_t dms = (d.textureType == MTLTextureType2DMultisample || dtt == 8) ? (ms_conv ? 1u : (uint32_t)d.sampleCount) : 1u;
+        if (nvmtl_vk_depth_create_full((uint32_t)d.width, (uint32_t)d.height, dvk, dasp, dms, eff_type,
+                                       nvmtl_vk_layers_for_desc(eff_type, (uint32_t)d.arrayLength, 1u), (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1), &t->_i)) { nvlog("depth texture FAILED (format %lu)", (unsigned long)d.pixelFormat); return nil; }
         t->_usage = d.usage;
         nvlog("newTextureWithDescriptor: %lux%lu DEPTH32F type %lu layers %u mips %u -> %p", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.textureType, t->_i.layers, t->_i.mips, (__bridge void *)t);
         return t;
@@ -1603,13 +1608,23 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
     const BOOL rbSwap = nvmtl_bgr10_storage_remap(d, &vkf);
     int wantStex = nvmtl_optimal_storage_requested(d, vkf, a8);
-    if (d.textureType == MTLTextureType2DMultisample || d.textureType == MTLTextureType2DMultisampleArray) {
+    const uint32_t orig_type = (uint32_t)d.textureType;
+    const int ms_conv = aa_off && (orig_type == 4 || orig_type == 8) && d.sampleCount > 1;
+    if (orig_type == 4 || orig_type == 8) {
         if (d.mipmapLevelCount != 1 || d.depth != 1) { nvlog("newTextureWithDescriptor: invalid multisample color descriptor"); return nil; }
-        if (wantStex) { static _Atomic unsigned long msw; const unsigned long k = atomic_fetch_add(&msw, 1) + 1;
-            if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: %lu multisample texture(s) asked for ShaderWrite - created like Apple (M1/D300 create them); no storage view", k); }
-        if (nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount, (uint32_t)d.textureType, (uint32_t)d.arrayLength, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
+        if (ms_conv) {
+            static _Atomic unsigned long conv; const unsigned long k = atomic_fetch_add(&conv, 1) + 1;
+            if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: AA off - %lux%lu %lu-sample texture #%lu created 1-sampled", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.sampleCount, k);
+            const uint32_t eff_type = orig_type == 4 ? 2u : 3u;
+            if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, 1u, 0, eff_type,
+                                            nvmtl_vk_layers_for_desc(eff_type, (uint32_t)d.arrayLength, 1u), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (AA off multisample)"); return nil; }
+        } else {
+            if (wantStex) { static _Atomic unsigned long msw; const unsigned long k = atomic_fetch_add(&msw, 1) + 1;
+                if (!(k & (k - 1))) nvlog("newTextureWithDescriptor: %lu multisample texture(s) asked for ShaderWrite - created like Apple (M1/D300 create them); no storage view", k); }
+            if (nvmtl_vk_image_create_ms_full((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount, orig_type, (uint32_t)d.arrayLength, &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED (multisample)"); return nil; }
+        }
     } else
-    if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
+    if (nvmtl_vk_image_create_typed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex, orig_type, nvmtl_vk_layers_for_desc(orig_type, (uint32_t)d.arrayLength, (uint32_t)d.depth), &t->_i)) { nvmtl_alloc_failed("newTextureWithDescriptor"); nvlog("newTextureWithDescriptor: FAILED"); return nil; }
     nvmtl_alloc_ok();
     t->_q = nvmtl_device_queue();
     t->_stex = t->_i.storage == 1;
@@ -2633,7 +2648,8 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
     MTLPixelFormat dpf = d.depthAttachmentPixelFormat != MTLPixelFormatInvalid ? d.depthAttachmentPixelFormat : d.stencilAttachmentPixelFormat;
     if (dpf != MTLPixelFormatInvalid && nvmtl_depthfmt(dpf, &dvk, &dasp)) return nvmtl_fail(err, @"pipeline: depth/stencil attachment pixel format not carried by this driver");
     rt.dfmt = dvk; rt.discard = d.rasterizationEnabled ? 0u : 1u;
-    rt.a2c = d.alphaToCoverageEnabled ? 1u : 0u; rt.a2one = d.alphaToOneEnabled ? 1u : 0u;
+    const int aa_off_pso = nvmtl_aa_off_env();
+    rt.a2c = (!aa_off_pso && d.alphaToCoverageEnabled) ? 1u : 0u; rt.a2one = (!aa_off_pso && d.alphaToOneEnabled) ? 1u : 0u;
     nvk_blend_state blend = rt.blend[0]; uint32_t cvk = rt.cfmt[0];
     ps->_vname = vf->_fname; ps->_fname = ff->_fname;
     ps->_blend = [NSString stringWithFormat:@"%u rgb(%u,%u,op %u) a(%u,%u,op %u) mask %x fmt %u", blend.enabled, blend.src_rgb, blend.dst_rgb,
@@ -2705,6 +2721,11 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
     }
     // a descriptor without rasterSampleCount answers the older sampleCount message, sent by name since that property is deprecated
     uint32_t rsc = (uint32_t)([d respondsToSelector:@selector(rasterSampleCount)] ? d.rasterSampleCount : ((NSUInteger (*)(id, SEL))objc_msgSend)(d, @selector(sampleCount))); if (!rsc) rsc = 1;
+    if (aa_off_pso && rsc > 1) {
+        static _Atomic unsigned long nconv; const unsigned long k = atomic_fetch_add(&nconv, 1) + 1;
+        if (!(k & (k - 1))) nvlog("pipeline: AA off - %lu-sample pipeline rasterized at 1 sample", (unsigned long)rsc);
+        rsc = 1;
+    }
     NSData *flk = nvmtl_varying_link(vf, ffx); const void *fsb = flk ? flk.bytes : ffx->_spirv.bytes; size_t fsl = flk ? flk.length : ffx->_spirv.length;
     uint32_t tpt = 0, tcps = 0; int prc;
     if (nvmtl_spirv_tess_info(vf->_spirv.bytes, vf->_spirv.length, &tpt, &tcps)) {
@@ -2836,7 +2857,7 @@ static NSString *nvmtl_tile_refusal(MTLTileRenderPipelineDescriptor *d) {
     if (nvmtl_tile_on() && [(id)d.tileFunction isKindOfClass:[NVMTLFunction class]] && ((NVMTLFunction *)d.tileFunction)->_air.length) {
         NVMTLFunction *tf = (NVMTLFunction *)d.tileFunction;
         NVMTLRenderPipelineState *tp = [NVMTLRenderPipelineState new]; tp->_tileFn = tf;
-        tp->_tileSamples = d.rasterSampleCount > 1 ? (uint32_t)d.rasterSampleCount : 1u;
+        tp->_tileSamples = (!nvmtl_aa_off_env() && d.rasterSampleCount > 1) ? (uint32_t)d.rasterSampleCount : 1u;
         if (tp->_tileSamples > 1 && !nvmtl_vk_ms_storage_ok()) return nvmtl_fail(err, @"tile render pipeline: REFUSED - a multisampled tile pipeline needs shaderStorageImageMultisample, which this device does not offer");
         NSString *w = nil;   // translate once now (32x32 tiles) so a function that cannot be carried is refused here, with the reason
         if (!nvmtl_tile_compute_pipeline(tp, 32, 32, &w)) { NSString *why = [NSString stringWithFormat:@"tile render pipeline (%@): REFUSED - %@", tf->_fname, w]; nvlog("%s", why.UTF8String); return nvmtl_fail(err, why); }
@@ -3581,7 +3602,8 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
         b.sourceAlphaBlendFactor = a.sourceAlphaBlendFactor; b.destinationAlphaBlendFactor = a.destinationAlphaBlendFactor; b.alphaBlendOperation = a.alphaBlendOperation;
     }
     d.depthAttachmentPixelFormat = md.depthAttachmentPixelFormat; d.stencilAttachmentPixelFormat = md.stencilAttachmentPixelFormat;
-    d.rasterSampleCount = md.rasterSampleCount ?: 1; d.alphaToCoverageEnabled = md.alphaToCoverageEnabled;
+    d.rasterSampleCount = md.rasterSampleCount ?: 1; if (nvmtl_aa_off_env()) d.rasterSampleCount = 1;
+    d.alphaToCoverageEnabled = nvmtl_aa_off_env() ? NO : md.alphaToCoverageEnabled;
     if (@available(macOS 14.0, *)) {   // both properties reach mesh pipeline descriptors with macOS 14
         d.fragmentLinkedFunctions = md.fragmentLinkedFunctions;
         d.supportIndirectCommandBuffers = md.supportIndirectCommandBuffers;

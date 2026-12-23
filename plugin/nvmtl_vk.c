@@ -39,6 +39,7 @@
 #include "nvmtl_icb_record.h"
 #include "nvmtl_copy_compat.h"
 #include "nvmtl_sampler_state.h"
+#include "nvmtl_3d_overrides.h"
 static int g_sampler_anisotropy, g_sampler_mirror_clamp;
 static int g_scalar_layout;
 static uint32_t g_cbuf_limit, g_cbuf_dynamic_limit, g_cbuf_stage_limit;
@@ -50,6 +51,9 @@ static _Atomic uint64_t g_cbuf_draws[CBUF_RESULT_COUNT];
 static _Atomic uint64_t g_cbuf_pipeline_attempts, g_cbuf_pipeline_promoted;
 
 void nvlog(const char *fmt, ...);
+int nvmtl_vk_cmd_copy_image_sub3(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uint32_t ss, uint32_t sx, uint32_t sy, uint32_t sz,
+                                 nvk_image *dst, uint32_t dl, uint32_t ds, uint32_t dx, uint32_t dy, uint32_t dz,
+                                 uint32_t w, uint32_t h, uint32_t depth);
 
 static __thread uint32_t g_copy_aspect_override, g_copy_bpp_override;
 void nvmtl_vk_copy_aspect_override(uint32_t aspect, uint32_t bpp) { g_copy_aspect_override = aspect; g_copy_bpp_override = bpp; }
@@ -6231,13 +6235,26 @@ int nvmtl_vk_sampler_create(int linear, int repeat, nvk_sampler *out)
     return 0;
 }
 
+static int nvmtl_vk_aniso_override(int *out)
+{
+    static int v = -2;
+    if (v == -2) { v = nvmtl_aniso_override(getenv("NVMTL_ANISOTROPY")); if (v >= 0) nvlog("3D override: anisotropy %s", v ? "forced" : "off"); }
+    *out = v; return v;
+}
+static int nvmtl_vk_filter_override(void)
+{
+    static int v = -1;
+    if (v < 0) { v = nvmtl_filter_override(getenv("NVMTL_TEXTURE_FILTER")) + 1; if (v > 1) nvlog("3D override: texture filter %s", v == 2 ? "nearest" : v == 3 ? "bilinear" : "trilinear"); }
+    return v - 1;
+}
 int nvmtl_vk_sampler_create_desc(const nvmtl_sampler_desc *desc, nvk_sampler *out)
 {
     if (!out) return -1;
     nvmtl_sampler_desc d = {0}; if (desc) d = *desc;
     memset(out, 0, sizeof *out);
     if (!desc || nvmtl_vk_init()) return -1;
-    const nvmtl_sampler_caps caps = { g_sampler_anisotropy, g_sampler_mirror_clamp, g_lim.maxSamplerAnisotropy };
+    int ao = -1; nvmtl_vk_aniso_override(&ao);
+    const nvmtl_sampler_caps caps = { g_sampler_anisotropy, g_sampler_mirror_clamp, g_lim.maxSamplerAnisotropy, ao, nvmtl_vk_filter_override() };
     VkSamplerCreateInfo sci;
     if (nvmtl_sampler_info(&d, &caps, &sci)) { nvlog("sampler descriptor unsupported or invalid - refused, not substituted"); return -1; }
     VkSampler h = VK_NULL_HANDLE;
@@ -7843,6 +7860,25 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
               c->pt_w[c->pt_n] = ps->w; c->pt_h[c->pt_n] = ps->h; c->pt_f[c->pt_n] = ncol ? cf[0] : (p->has_depth ? 1000u + p->dfmt : 0u); c->pt_open = 1;
               memset(c->pt_fs[c->pt_n], 0, sizeof c->pt_fs[c->pt_n]); }
       } }
+    /* Everything that can refuse the pass has passed: remember single-sample resolve targets so end_render can copy them.
+       (NVMTL_AA=off turns MSAA attachments into one-sample images, so Vulkan's multisample resolve has nothing to do.) */
+    c->ss_res_mask = 0; c->ss_dres_on = 0;
+    if (p->samples <= 1) {
+        for (uint32_t i = 0; i < ncol; i++) {
+            if (!cf[i] || !ps->col[i] || !ps->res[i] || !ps->resview[i]) continue;
+            if (ps->col[i]->samples > 1 || ps->res[i]->samples > 1) continue;
+            c->ss_src[i] = ps->col[i]; c->ss_dst[i] = ps->res[i];
+            c->ss_src_level[i] = ps->col_level[i]; c->ss_src_layer[i] = ps->col_layer[i];
+            c->ss_dst_level[i] = ps->res_level[i]; c->ss_dst_layer[i] = ps->res_layer[i];
+            c->ss_res_mask |= 1u << i;
+        }
+        if (ps->ds && ps->dres && ps->dresview && ps->ds->samples <= 1 && ps->dres->samples <= 1) {
+            c->ss_dsrc = ps->ds; c->ss_ddst = ps->dres;
+            c->ss_dsrc_level = ps->ds_level; c->ss_dsrc_layer = ps->ds_layer;
+            c->ss_ddst_level = ps->dres_level; c->ss_ddst_layer = ps->dres_layer;
+            c->ss_dres_on = 1;
+        }
+    }
     if (hzs) hz_pass_enter(c, hzs, hz_nodep);
     atomic_fetch_add(&g_bars[NVMTL_BARS_PASS], 1);
     if (hzs && hz_nodep && nvmtl_hz_mode() == 1) nvmtl_hz_begin_rendering(c, ps, p, ncol, cf);
@@ -8470,8 +8506,33 @@ int nvmtl_pt_armed(void)
 void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c) {
     if (c->hz_dyn) { pvkCmdEndRendering(c->cb); c->hz_dyn = 0; } else pvkCmdEndRenderPass(c->cb);
     nvmtl_order_barrier(c);
-    nvmtl_dwit_mark(c, 0x8000u | (c->fx.total & 0x7FFFu));   // a render pass end: marked, not counted as a dispatch
     c->in_rp = 0; nvmtl_hz_pass_exit(c);
+    if (c->ss_res_mask) {
+        for (uint32_t i = 0; i < NVMTL_NCOL; i++) {
+            if (!(c->ss_res_mask & (1u << i)) || !c->ss_src[i] || !c->ss_dst[i]) continue;
+            nvk_image *src = c->ss_src[i], *dst = c->ss_dst[i];
+            uint32_t w = src->w >> c->ss_src_level[i], h = src->h >> c->ss_src_level[i]; if (!w) w = 1; if (!h) h = 1;
+            const uint32_t dw = dst->w >> c->ss_dst_level[i], dh = dst->h >> c->ss_dst_level[i];
+            if (w > dw) w = dw; if (h > dh) h = dh;
+            if (nvmtl_vk_cmd_copy_image_sub3(c, src, c->ss_src_level[i], c->ss_src_layer[i], 0, 0, 0,
+                                             dst, c->ss_dst_level[i], c->ss_dst_layer[i], 0, 0, 0, w, h, 1))
+                nvlog("AA off: resolve copy for colour attachment %u FAILED", i);
+        }
+        c->ss_res_mask = 0;
+    }
+    if (c->ss_dres_on) {
+        if (c->ss_dsrc && c->ss_ddst) {
+            nvk_image *src = c->ss_dsrc, *dst = c->ss_ddst;
+            uint32_t w = src->w >> c->ss_dsrc_level, h = src->h >> c->ss_dsrc_level; if (!w) w = 1; if (!h) h = 1;
+            const uint32_t dw = dst->w >> c->ss_ddst_level, dh = dst->h >> c->ss_ddst_level;
+            if (w > dw) w = dw; if (h > dh) h = dh;
+            if (nvmtl_vk_cmd_copy_image_sub3(c, src, c->ss_dsrc_level, c->ss_dsrc_layer, 0, 0, 0,
+                                             dst, c->ss_ddst_level, c->ss_ddst_layer, 0, 0, 0, w, h, 1))
+                nvlog("AA off: resolve copy for depth/stencil attachment FAILED");
+        }
+        c->ss_dres_on = 0;
+    }
+    nvmtl_dwit_mark(c, 0x8000u | (c->fx.total & 0x7FFFu));   // a render pass end: marked, not counted as a dispatch
     if (c->pt_open && c->pt_pool) { pvkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, (VkQueryPool)c->pt_pool, 2 * c->pt_n + 1); c->pt_n++; c->pt_open = 0; g_pt_left--; }
     (void)nvmtl_counter_flush(c); }
 

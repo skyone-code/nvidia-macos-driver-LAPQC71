@@ -141,6 +141,11 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  /* the encoder's depth bounds (setDepthTestMinBound:maxBound:), re-emitted when a pipeline that has them as
                     dynamic state is bound, since binding a pipeline without them leaves that state undefined */
                  uint8_t db_on; float db_lo, db_hi;
+                 /* single-sample resolve emulation (NVMTL_AA=off): after the pass, copy each colour/depth
+                    attachment into its Metal resolve texture instead of using Vulkan's multisample resolve. */
+                 void *ss_src[NVMTL_NCOL], *ss_dst[NVMTL_NCOL]; uint32_t ss_src_level[NVMTL_NCOL], ss_src_layer[NVMTL_NCOL],
+                 ss_dst_level[NVMTL_NCOL], ss_dst_layer[NVMTL_NCOL], ss_res_mask;
+                 void *ss_dsrc, *ss_ddst; uint32_t ss_dsrc_level, ss_dsrc_layer, ss_ddst_level, ss_ddst_layer, ss_dres_on;
                  int dead; /* made after the device was lost: records nothing, submits as "device removed" (nvmtl_vk_cmd_begin) */
                } nvk_cmdbuf;
 int  nvmtl_vk_init(void);
@@ -392,7 +397,9 @@ typedef struct { nvk_image *col[NVMTL_NCOL]; void *colview[NVMTL_NCOL]; uint32_t
     nvmtl_sample_pattern sample_pattern; uint32_t depth_store_options, stencil_store_options;
     uint32_t ds_level, ds_layer;
     uint32_t colfmt[NVMTL_NCOL], resfmt[NVMTL_NCOL];
-    uint32_t col_level[NVMTL_NCOL], col_layer[NVMTL_NCOL];  } nvk_pass;
+    uint32_t col_level[NVMTL_NCOL], col_layer[NVMTL_NCOL];
+    uint32_t res_level[NVMTL_NCOL], res_layer[NVMTL_NCOL];
+    uint32_t dres_level, dres_layer;  } nvk_pass;
 typedef struct { uint32_t ncol, cfmts[NVMTL_NCOL], has_depth, dfmt, samples, view_mask; } nvk_rtsig;
 /* the most views one multiview pass can run on this device; 0 when vertex amplification is off or the device cannot do it */
 uint32_t nvmtl_vk_multiview_views(void);

@@ -45,7 +45,7 @@ an exact bundle id beats an executable, which beats a longest bundle prefix, and
 | Laptop panel brightness | NVKMS path, eDP AUX path (`nvfbedpbl`) | none |
 | HDMI/DP audio | ELD mapping (`docs/DISPLAY-AUDIO-MAPPING.md`) | none |
 | DSC / high-bandwidth DP/HDMI modes | DSC hints and timing ranges for modes above uncompressed DP/HDMI bandwidth (`kexts/NVRMFB/fb/nvrm-fb-safety.h`, `nvrm-fb.cpp`) | built; verify on high-refresh/HDR panels |
-| Control panel | `tools/nullmoth_settings.py` (one catalogue of 20 settings with validation). `set --apply` stores the boot argument / conf line and also writes the matching `debug.nvrmfb_*` sysctl, so the HDR, 10-bit, VRR, integer scaling, colour depth, format, range and vibrance switches take effect without a restart when the running framebuffer carries them (`tools/test_fb_runtime.py`, `tools/test_fb_intscale.py`); the rest keep their restart/relaunch effect. | The Mac app has a Driver settings window over the same catalogue. |
+| Control panel | `tools/nullmoth_settings.py` (one catalogue of 24 settings with validation). `set --apply` stores the boot argument / conf line and also writes the matching `debug.nvrmfb_*` sysctl, so the HDR, 10-bit, VRR, integer scaling, colour depth, format, range and vibrance switches take effect without a restart when the running framebuffer carries them (`tools/test_fb_runtime.py`, `tools/test_fb_intscale.py`); the rest keep their restart/relaunch effect. | The Mac app has a Driver settings window over the same catalogue. |
 
 ## Video and compute
 
@@ -68,7 +68,7 @@ an exact bundle id beats an executable, which beats a longest bundle prefix, and
 | Low-latency mode | `NVMTL_GSUB_INFLIGHT` (1 to 32, queue depth) | NVIDIA Reflex needs the game's own SDK calls and NVIDIA's closed runtime: blocked |
 | Per-application profiles | **built:** built-in profiles by executable and bundle id (`plugin/nvmtl_app_profile.h`), user-defined per-application knobs in the kept block of `nvrm610.conf` (`plugin/nvmtl_user_profile.h`); per-application GPU on hybrid laptops (`nvmtl-gpu-policy.txt`); per-application frame limits. `tools/nullmoth_settings.py profile-set/profiles/profile-remove` edits them safely; `tools/test_user_profile.c` covers parsing, matching and precedence. | behavior on a real application is pending a hardware check |
 | Shader cache size control | `NVMTL_SPVCACHE_MAX_MB` (default 2048; 0 turns trimming off) | none |
-| Control-panel 3D overrides | subset through `nullmoth_settings.py` and per-app knobs (frame limit, queue depth, shader cache, per-app GPU, profiles) | Windows-style generic overrides for anisotropic filtering, texture filtering quality, VSync, AA and similar 3D options are not implemented |
+| Control-panel 3D overrides | **built:** `NVMTL_VSYNC` (app/on/off), `NVMTL_ANISOTROPY` (app/off/2x/4x/8x/16x), `NVMTL_TEXTURE_FILTER` (app/nearest/bilinear/trilinear) and `NVMTL_AA` (app/off) are in `tools/nullmoth_settings.py` and the per-application profile keys; `tools/test_3d_overrides.c` proves the parser and sampler translation offline. `NVMTL_AA=off` reduces MSAA textures/pipelines to one sample and copies their resolve attachments after each pass. | VSync, filtering and anisotropy need a relaunch and a hardware run in a real game to confirm; AA off is only proven by the offline host test and build, not yet on a game with MSAA. |
 | Ray tracing | software BVH path plus the Turing SM75 hardware ray-query baseline (`nvk/hwrt/ttu-sm75-rt.patch`, enabled with `NVK_HWRT_QUERY=1`): triangle BLAS and instance TLAS, multi-level complet trees, multiple instances/transforms/geometries, full hit fields; `RAW_HIT`/`OPEN_ONLY` probe bypasses removed | Remaining: AABB/box geometry, non-opaque/any-hit semantics, >4096 primitives per geometry (12-bit raw triangle primitive), compressed/non-fastbuild leaves, indexed/stride/non-opaque/firstVertex combinations, compaction/update, and `VK_KHR_ray_tracing_pipeline` / indirect/host/capture-replay capabilities. DXR under Wine/vkd3d also expects ray-tracing pipelines. |
 
 ## Power, thermal, system
@@ -94,6 +94,7 @@ python3 tools/nullmoth_settings.py --selftest
 python3 tools/test_fb_runtime.py
 python3 tools/test_fb_intscale.py
 cc -I plugin tools/test_fps_limit.c -o /tmp/t && /tmp/t
+cc -I plugin -I <Vulkan-Headers>/include tools/test_3d_overrides.c -o /tmp/t3d && /tmp/t3d
 bash tools/test_vulkan_for_apps.sh
 python3 tools/test_install_keeps_my_settings.py
 ```

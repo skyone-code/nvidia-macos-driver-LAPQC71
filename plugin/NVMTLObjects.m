@@ -111,6 +111,7 @@ static void nvmtl_res2_note_use(NVMTLTexture *t);
 static uint64_t nvmtl_res2_evict(uint64_t want);
 extern uint64_t (*nvmtl_res2_evict_hook)(uint64_t want);
 #include "nvmtl_env_knobs.h"
+#include "nvmtl_3d_overrides.h"
 #include "nvmtl_devtmp.h"
 #include "nvmtl_repeat_bind.h"
 #include "nvmtl_late_frames.h"
@@ -4236,7 +4237,7 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     for (int i = 0; i < NVMTL_NCOL; i++) _colTex[i] = nil;
     _tileW = (uint32_t)NVMTL_SINCE(11.0, NSUInteger, d.tileWidth, 0); _tileH = (uint32_t)NVMTL_SINCE(11.0, NSUInteger, d.tileHeight, 0); _tilePs = nil;
     MTLSamplePosition sample[8];
-    NSUInteger sampleCount = NVMTL_SINCE(10.13, NSUInteger, [d getSamplePositions:NULL count:0], 0);
+    NSUInteger sampleCount = nvmtl_aa_off_env() ? 0 : NVMTL_SINCE(10.13, NSUInteger, [d getSamplePositions:NULL count:0], 0);
     if (sampleCount && sampleCount <= 8) { if (@available(macOS 10.13, *)) [d getSamplePositions:sample count:sampleCount]; }
     if (sampleCount == 1) return [self nvmtlSamplePositionError:@"sample positions: custom single-sample pattern is not a Metal descriptor contract"];
     if (sampleCount > 8) return [self nvmtlSamplePositionError:@"sample positions: more than eight positions; pass refused"];
@@ -4295,8 +4296,10 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
             if (![(id)rx isKindOfClass:[NVMTLTexture class]]) { nvlog("encoder: apps2 resolve %u is a %s, not our texture — pass REFUSED", i, object_getClassName(rx)); return NO; }
             NVMTLTexture *r = (NVMTLTexture *)rx; uint32_t rw = 0, rh = 0;
             int ra8 = 0; uint32_t rvk = nvmtl_tex_attach_vkfmt(r, &ra8);
-            if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, [r nvi], 0, r->_baseLevel + (uint32_t)ca.resolveLevel, r->_baseSlice + (uint32_t)ca.resolveSlice, NL, rvk, ra8, &_pass.resview[i], &rw, &rh)) return NO;
+            const uint32_t rlvl = r->_baseLevel + (uint32_t)ca.resolveLevel, rslc = r->_baseSlice + (uint32_t)ca.resolveSlice;
+            if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, [r nvi], 0, rlvl, rslc, NL, rvk, ra8, &_pass.resview[i], &rw, &rh)) return NO;
             _pass.res[i] = [r nvi]; _pass.resw[i] = rw; _pass.resh[i] = rh;
+            _pass.res_level[i] = rlvl; _pass.res_layer[i] = rslc;
             _pass.resfmt[i] = rvk;
             if (i) { [cb->_resources addObject:r]; NVMTLTexture *rs = r->_parent ? r->_parent : r; if (rs->_surf) nvmtl_surf_dirty(cb, rs); }
         }
@@ -4317,8 +4320,9 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
             if (drx && [(id)drx isKindOfClass:[NVMTLTexture class]]) {
                 NVMTLTexture *r = (NVMTLTexture *)drx; uint32_t rw = 0, rh = 0;
                 MTLRenderPassAttachmentDescriptor *rw_ = dr ? (MTLRenderPassAttachmentDescriptor *)da : (MTLRenderPassAttachmentDescriptor *)sa;
-                if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, [r nvi], 1, r->_baseLevel + (uint32_t)rw_.resolveLevel, r->_baseSlice + (uint32_t)rw_.resolveSlice, NL, 0, 0, &_pass.dresview, &rw, &rh)) return NO;
-                _pass.dres = [r nvi];
+                const uint32_t rlvl = r->_baseLevel + (uint32_t)rw_.resolveLevel, rslc = r->_baseSlice + (uint32_t)rw_.resolveSlice;
+                if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, [r nvi], 1, rlvl, rslc, NL, 0, 0, &_pass.dresview, &rw, &rh)) return NO;
+                _pass.dres = [r nvi]; _pass.dres_level = rlvl; _pass.dres_layer = rslc;
                 _pass.dresmode = dr ? 1u + (uint32_t)NVMTL_SINCE(10.14, NSUInteger, da.depthResolveFilter, 0) : 0u;
                 _pass.sresmode = sr ? 1u + (uint32_t)NVMTL_SINCE(10.14, NSUInteger, sa.stencilResolveFilter, 0) : 0u;
                 [cb->_resources addObject:r];
@@ -7682,6 +7686,16 @@ static void nvmtl_late_present(void) {
 }
 - (void)nvmtlRecordDrawable:(id<MTLDrawable>)drawable presentation:(dispatch_block_t)action {
     if (!drawable || _committed) return;
+    {
+        static int vsync = -2;
+        if (vsync == -2) { vsync = nvmtl_vsync_override(getenv("NVMTL_VSYNC")); if (vsync >= 0) nvlog("3D override: VSync %s", vsync ? "on" : "off"); }
+        if (vsync >= 0) {
+            CAMetalLayer *layer = [(id<CAMetalDrawable>)drawable layer];
+            if ([layer respondsToSelector:@selector(setDisplaySyncEnabled:)]) {
+                if (@available(macOS 10.13, *)) layer.displaySyncEnabled = vsync ? YES : NO;
+            } else { static int said; if (!said++) nvlog("3D override: VSync requested but this drawable's layer has no displaySyncEnabled"); }
+        }
+    }
     nvmtl_late_present();
     {
         // Frame-rate limiter (NVMTL_FPS_LIMIT in the user's conf block; see nvmtl_fps_limit.h). The wait happens on the
