@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <stdlib.h>
 #include "nm_hybrid_gen9.h"
 
 static int failed, arms;
@@ -44,6 +45,9 @@ int main(void)
     ARM("link M/N follows pixel clock over link rate",
         fabs((double)mn60.link_m / mn60.link_n - (double)t60.pclk_khz / 540000.0) < 1e-5);
     ARM("a link too slow for the mode is refused", nmg9_edp_mn(t120.pclk_khz, 1, 162000, &mn120) == -1);
+    ARM("link M/N round-trips the pixel clock", abs((int)nmg9_pclk_from_link_mn(540000, mn60.link_m, mn60.link_n) - (int)t60.pclk_khz) <= 1 &&
+                                                abs((int)nmg9_pclk_from_link_mn(540000, mn120.link_m, mn120.link_n) - (int)t120.pclk_khz) <= 1 &&
+                                                nmg9_pclk_from_link_mn(540000, 0, 1) == 0);
     ARM("the data M register carries TU in bits 30:25",
         (nmg9_data_m1_reg(&mn60) >> 25 & 0x3Fu) == 63 && (nmg9_data_m1_reg(&mn60) & 0xFFFFFFu) == mn60.data_m);
 

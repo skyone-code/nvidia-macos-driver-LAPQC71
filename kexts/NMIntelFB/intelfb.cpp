@@ -144,15 +144,11 @@ constexpr uint32_t PS_HPHASE(int p)  { return 0x68194u + (uint32_t)p * 0x800u; }
 constexpr uint32_t kPsScalerEn = 1u << 31;
 constexpr uint32_t kPsBindingPlane1 = 1u << 25;   // binding value 1 = primary plane (plane 1)
 constexpr uint32_t kPsScalerModeHq = 1u << 28;    // SKL/KBL single-scaler HQ mode (DYN needs programmed coefficients)
-// panel modes: all keep the eDP native raster and only change the source surface; the Intel pipe scaler maps
-// source -> native raster. Widths stay 16:9 and pitches are multiples of 64 bytes so the hybrid DMA path accepts them.
+// Only the panel's native raster is offered to CoreGraphics; scaled desktops belong to the compositor, not to the
+// scanout path, so every refresh mode keeps the same 1920x1080 surface and no pipe scaler is used.
 struct NMPanelMode { uint16_t w, h; };
 const NMPanelMode kPanelModes[] = {
     { 1920, 1080 },   // firmware's own mode (no scaler)
-    { 1600, 900 },
-    { 1440, 810 },
-    { 1280, 720 },
-    { 1024, 576 },
 };
 constexpr unsigned kPanelModeCount = sizeof(kPanelModes) / sizeof(kPanelModes[0]);
 // Refresh rates offered for every source size. Entry 0 is the panel's native timing as the firmware left it; the
@@ -438,7 +434,7 @@ private:
     void hybridWriteSurf(uint32_t surf, uint32_t strideReg);
     void hybridScaler(bool on, uint32_t srcW, uint32_t srcH);
     void hybridProgramBootSurface();
-    void hybridResetForMode();
+    bool hybridResetForMode();
     void hybridModeProperties();
     void hybridHome();
     IOReturn hybridImport(NMHybridReq *q);
@@ -561,11 +557,18 @@ public:
             nmg9_mn mn;
             if (!gen9TimingFeasible(t, &mn)) return kIOReturnUnsupported;   // never take the panel down for a mode we cannot clock
         }
-        if (fOwnReady && !nmh_own_may_free(&fOwn)) {
-            IFBLOG("hybrid: mode switch deferred: an owned buffer is still in use");
-            return kIOReturnBusy;
+        if (fOwnReady) {
+            // WindowServer normally leaves one frame queued for the next vblank; retire it instead of treating
+            // the steady state as busy. Only a live writer or a quarantined buffer really blocks a mode change.
+            retireOwnedFlip();
+            for (int i = 0; fOwn.queued >= 0 && i < 40; i++) { IODelay(500); retireOwnedFlip(); }
+            for (unsigned i = 0; i < NMH_OWN_BUFS; i++)
+                if (fOwn.st[i] == NMH_OB_WRITER || fOwn.st[i] == NMH_OB_QUARANTINE) {
+                    IFBLOG("hybrid: mode switch deferred: an owned buffer is still being written or quarantined");
+                    return kIOReturnBusy;
+                }
         }
-        hybridResetForMode();   // home the plane and drop import/owned state before touching the timing generator
+        if (!hybridResetForMode()) return kIOReturnBusy;   // home the plane and drop import/owned state before the timing change
         if (!sameTiming && !gen9SetEdpTiming(t)) return kIOReturnUnsupported;
         if (!sameTiming) {
             if (nmModeRef(mode) == 0) {
@@ -969,18 +972,39 @@ bool NMIntelFB::adoptFirmwareMode()
         fHT = (rd(tbase) >> 16) + 1; fVT = (rd(tbase + 0x0C) >> 16) + 1;
         fHSS = (rd(tbase + 0x08) & 0xFFFF) + 1; fHSE = (rd(tbase + 0x08) >> 16) + 1;
         fVSS = (rd(tbase + 0x14) & 0xFFFF) + 1; fVSE = (rd(tbase + 0x14) >> 16) + 1;
-        // refresh: count vblanks for 250 ms (a 30-240 Hz panel gives 7-60 counts); fall back to 60 Hz if it does not move
+        // Refresh: prefer the exact pixel clock from the eDP link M/N words and the running DPLL0 link rate. A short
+        // vblank count alone quantises to 143/147 Hz for a 144 Hz panel (one frame more or less in the window).
         uint32_t f0 = rd(FRMCOUNT(p)); uint64_t t0 = mach_absolute_time();
         IOSleep(250);
         uint32_t f1 = rd(FRMCOUNT(p)); uint64_t t1 = mach_absolute_time(), ns = 0;
         absolutetime_to_nanoseconds(t1 - t0, &ns);
         uint32_t frames = f1 - f0;
-        if (frames >= 5 && frames <= 100 && ns) {
+        const bool sampled = frames >= 5 && frames <= 100 && ns;
+        uint64_t sampleHz16 = 0;
+        if (sampled) sampleHz16 = ((uint64_t)frames * 1000000000000ull / ns << 16) / 1000ull;
+        const uint32_t dpll = rd(0x6C058u);
+        const uint32_t linkKHz = nmg9_link_rate_khz((dpll >> 1) & 7u);
+        const uint32_t linkM = rd(tbase + 0x40u), linkN = rd(tbase + 0x44u);
+        const uint32_t mnPclkKHz = nmg9_pclk_from_link_mn(linkKHz, linkM, linkN);
+        const uint64_t den = (uint64_t)fHT * fVT;
+        const uint64_t mnHz16 = (mnPclkKHz && den) ? ((uint64_t)mnPclkKHz * 1000ull * 65536ull) / den : 0;
+        bool exact = false;
+        if (mnHz16 && mnHz16 >= (10ull << 16) && mnHz16 <= (480ull << 16) &&
+            (!sampled || (mnHz16 > sampleHz16 * 9 / 10 && mnHz16 < sampleHz16 * 11 / 10))) exact = true;
+        if (exact) {
+            fPclk = (uint64_t)mnPclkKHz * 1000ull;
+            fRefresh16 = (uint32_t)mnHz16;
+            fFrameNs = (uint64_t)fHT * fVT * 1000000000ull / fPclk;
+        } else if (sampled) {
             fFrameNs = ns / frames;
             uint64_t mhz = (uint64_t)frames * 1000000000000ull / ns;   // refresh in milli-Hz
             fRefresh16 = (uint32_t)((mhz << 16) / 1000);
             fPclk = (uint64_t)fHT * fVT * mhz / 1000;
-        } else fPclk = (uint64_t)fHT * fVT * 60;
+        } else {
+            fPclk = (uint64_t)fHT * fVT * 60;
+            fRefresh16 = 60u << 16;
+            fFrameNs = ns ? ns / (frames ? frames : 1) : 16666667ull;
+        }
         fTimeBase = tbase;
         fNativeTiming.pclk_khz = (uint32_t)((fPclk + 500ull) / 1000ull);
         fNativeTiming.hactive = (uint16_t)fWidth; fNativeTiming.htotal = (uint16_t)fHT;
@@ -990,9 +1014,10 @@ bool NMIntelFB::adoptFirmwareMode()
         fNativeRefresh16 = fRefresh16; fNativeFrameNs = fFrameNs; fNativePclk = fPclk;
         fPipe = p;
         fModeW = fWidth; fModeH = fHeight; fModeRowBytes = fRowBytes; fCurMode = 1;
-        IFBLOG("pipe %c: %ux%u stride %u surface 0x%x totals %ux%u (%s timing), %u vblanks in %llu ms -> %u.%02u Hz, pclk %llu", 'A' + p,
-               fWidth, fHeight, fRowBytes, fSurf, fHT, fVT, p == edpPipe ? "eDP" : "pipe", frames, (unsigned long long)(ns / 1000000),
-               fRefresh16 >> 16, ((fRefresh16 & 0xFFFF) * 100) >> 16, (unsigned long long)fPclk);
+        IFBLOG("pipe %c: %ux%u stride %u surface 0x%x totals %ux%u (%s timing), %u vblanks in %llu ms -> %u.%02u Hz, pclk %llu (%s: link %u kHz M/N %u/%u -> %u kHz)",
+               'A' + p, fWidth, fHeight, fRowBytes, fSurf, fHT, fVT, p == edpPipe ? "eDP" : "pipe", frames,
+               (unsigned long long)(ns / 1000000), fRefresh16 >> 16, ((fRefresh16 & 0xFFFF) * 100) >> 16,
+               (unsigned long long)fPclk, exact ? "exact" : "vbl-estimate", linkKHz, linkM, linkN, mnPclkKHz);
         return true;
     }
     IFBLOG("no pipe is scanning out - the firmware left the panel off; leaving it to the firmware framebuffer (pci cmd 0x%04x)", fPCI ? fPCI->configRead16(kIOPCIConfigCommand) : 0);
@@ -1604,20 +1629,21 @@ void NMIntelFB::hybridProgramBootSurface()
     }
 }
 
-void NMIntelFB::hybridResetForMode()
+bool NMIntelFB::hybridResetForMode()
 {
-    if (!fRegs || fPipe < 0 || fPipe > 2) { fHyReady = false; fHyBad = false; fHyImportMapped = false; fHyImportBad = false; fHyPitch = fHyHeight = 0; fBootModeW = fBootModeH = 0; return; }
+    if (!fRegs || fPipe < 0 || fPipe > 2) { fHyReady = false; fHyBad = false; fHyImportMapped = false; fHyImportBad = false; fHyPitch = fHyHeight = 0; fBootModeW = fBootModeH = 0; return true; }
     if (fHyReady && (fOwnReady || fRing.live != -1 || fRing.pending != NMH_NONE)) hybridHome();
     if (fOwnReady) {
         if (!nmh_own_may_free(&fOwn)) {
             IFBLOG("hybrid: mode switch deferred: an owned buffer is still in use");
-            return;
+            return false;
         }
         ownRelease();
     }
     nmh_ring_init(&fRing, 0, 0);
     fImportPendingAbs = 0;
     fHyReady = false; fHyBad = false; fHyImportMapped = false; fHyImportBad = false; fHyPitch = fHyHeight = 0; fBootModeW = fBootModeH = 0;
+    return true;
 }
 
 void NMIntelFB::hybridWriteSurf(uint32_t surf, uint32_t strideReg)
