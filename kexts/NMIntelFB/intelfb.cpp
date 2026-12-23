@@ -1629,6 +1629,10 @@ void NMIntelFB::hybridModeProperties()
     snprintf(b, sizeof b, "%ux%u@%uHz%s", fModeW, fModeH, hz, fModeW == fWidth && fModeH == fHeight ? " native" : " iGPU-scaled");
     setProperty("NMIntelFBCurrentMode", b);
     setProperty("NMIntelFBIgpuRole", "scanout-only");
+    // One refresh plus a quarter: how long WindowServer may wait for the previous async transaction before the next
+    // frame replaces it. NVAccel reads this instead of falling back to its 50 ms default when the panel is a hybrid one.
+    const uint64_t waitUs = fFrameNs ? (fFrameNs / 1000ull) + (fFrameNs / 4000ull) : 8500ull;
+    setProperty("NVRMFlipWaitUs", (unsigned long long)waitUs, 64);
 }
 
 void NMIntelFB::hybridProgramBootSurface()
