@@ -1,0 +1,105 @@
+diff -ruN a/src/nouveau/compiler/nak/from_nir.rs b/src/nouveau/compiler/nak/from_nir.rs
+--- a/src/nouveau/compiler/nak/from_nir.rs	2026-12-22 21:31:43
++++ b/src/nouveau/compiler/nak/from_nir.rs	2026-12-22 21:31:43
+@@ -2287,7 +2287,13 @@
+         let srcs = intrin.srcs_as_slice();
+         match intrin.intrinsic {
+             nir_intrinsic_ttu_query_nv => {
+-                assert!(b.sm() == 120, "TTU queries are only encoded for SM120");
++                assert!(
++                    b.sm() == 120
++                        || (b.sm() == 75
++                            && (std::env::var_os("NVK_HWRT_TTU_OPEN_ONLY").is_some()
++                                || std::env::var_os("NVK_HWRT_TTU_SM75_FULL").is_some())),
++                    "TTU queries are only encoded for SM120 (SM75 only with NVK_HWRT_TTU_OPEN_ONLY=1 or NVK_HWRT_TTU_SM75_FULL=1)"
++                );
+                 let srcs: [Src; 5] = std::array::from_fn(|i| {
+                     assert!(srcs[i].num_components() == 4);
+                     assert!(srcs[i].bit_size() == 32);
+diff -ruN a/src/nouveau/compiler/nak/sm70_encode.rs b/src/nouveau/compiler/nak/sm70_encode.rs
+--- a/src/nouveau/compiler/nak/sm70_encode.rs	2026-12-22 21:31:43
++++ b/src/nouveau/compiler/nak/sm70_encode.rs	2026-12-22 21:31:43
+@@ -4412,7 +4412,12 @@
+     labels: &FxHashMap<Label, usize>,
+     encoded: &mut Vec<u32>,
+ ) {
+-    assert!(sm == 120, "the TTU query encoding is only known for SM120");
++    let open_only = sm == 75 && std::env::var_os("NVK_HWRT_TTU_OPEN_ONLY").is_some();
++    let sm75_full = sm == 75 && std::env::var_os("NVK_HWRT_TTU_SM75_FULL").is_some();
++    assert!(
++        sm == 120 || open_only || sm75_full,
++        "the TTU query encoding is only known for SM120 (SM75 probes need NVK_HWRT_TTU_OPEN_ONLY=1 or NVK_HWRT_TTU_SM75_FULL=1)"
++    );
+     let mut emit = |deps: InstrDeps, f: &dyn Fn(&mut SM70Encoder<'_>)| {
+         let mut e = SM70Encoder {
+             sm,
+@@ -4430,6 +4435,40 @@
+         d.set_delay(delay);
+         d
+     };
++
++    if open_only {
++        // SM75 presence probe: open a TTU session, macro-fuse a one-instruction group containing only TTULD.CLOSE,
++        // then wait on its scoreboard. No TTUST/TTUGO is issued, so no acceleration structure is read.
++        let mut open = with_delay(6);
++        open.add_wt_bar_mask(deps.wt_bar_mask);
++        emit(open, &|e| {
++            e.set_opcode(0x3d0);
++            e.set_bit(72, op.initialize);
++        });
++        emit(with_delay(4), &|e| {
++            e.set_opcode(0x9d4);
++            e.set_field(40..56, 1_u16);
++        });
++        let rz = RegRef::new(RegFile::GPR, 255, 1);
++        let mut close = with_delay(2);
++        close.set_wr_bar(0);
++        emit(close, &|e| {
++            e.set_opcode(0x3d2);
++            e.set_field(40..56, 768_u16);
++            e.set_reg(16..24, rz);
++            e.set_reg(64..72, rz);
++            e.set_field(81..84, 7_u8);
++            e.set_bit(74, true);
++        });
++        let mut drain = with_delay(4);
++        drain.add_wt_bar_mask(0x1);
++        emit(drain, &|e| e.set_opcode(0x918));
++        // Keep the region at TTU_QUERY_INSTRS so label/IP arithmetic stays valid; the rest are NOPs.
++        for _ in 4..TTU_QUERY_INSTRS {
++            emit(with_delay(1), &|e| e.set_opcode(0x918));
++        }
++        return;
++    }
+ 
+     // TTUOPEN: waits for the payload loads and anything still in flight.
+     let mut open = with_delay(6);
+diff -ruN a/src/nouveau/compiler/nak/sm75_instr_latencies.rs b/src/nouveau/compiler/nak/sm75_instr_latencies.rs
+--- a/src/nouveau/compiler/nak/sm75_instr_latencies.rs	2026-12-22 21:31:43
++++ b/src/nouveau/compiler/nak/sm75_instr_latencies.rs	2026-12-22 21:31:43
+@@ -122,6 +122,7 @@
+ 
+             Op::Mov(_) => CoupledAlu,
+             Op::Movm(_) => Decoupled,
++            Op::TtuQuery(_) => CoupledAlu,
+             Op::Sel(_) => CoupledAlu,
+             Op::BRev(_) => Decoupled,
+             // P2R => CoupledAlu,
+diff -ruN a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
+--- a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c	2026-12-22 21:31:43
++++ b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c	2026-12-22 21:31:43
+@@ -880,6 +880,14 @@
+          nir_def *v4 = nir_vec4(b, nir_unpack_64_2x32_split_x(b, root),
+                                 nir_ior_imm(b, nir_unpack_64_2x32_split_y(b, root), 0x10000000), zero, zero);
+          nir_def *r = nir_ttu_query_nv(b, v0, v1, v2, v3, v4, .flags = 1);
++         if (getenv("NVK_HWRT_TTU_OPEN_ONLY")) {
++            /* Probe-only: the backend emits TTUOPEN/TTUCLOSE without TTUGO, so the result registers are not
++             * written. Feed the miss shape to the lowering so it never interprets stale registers as a hit. */
++            nir_def *vals[16];
++            for (unsigned i = 0; i < 15; i++) vals[i] = zero;
++            vals[15] = nir_imm_int(b, -1);
++            r = nir_vec(b, vals, 16);
++         }
+ 
+          nir_def *w5 = nir_channel(b, r, 5), *w12 = nir_channel(b, r, 12), *w13 = nir_channel(b, r, 13);
+          nir_def *w14 = nir_channel(b, r, 14), *w15 = nir_channel(b, r, 15);

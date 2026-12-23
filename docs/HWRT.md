@@ -249,6 +249,27 @@ What is proven on RTX 2070 Super Max-Q (TU106, SM75) with the probe dylib in `/t
   slot is not read (only `0x200` is); `mesa_shader_cache` must be disabled (`MESA_SHADER_CACHE_DISABLE=true`) and GPU
   probes must run serially (parallel probes pollute fault results).
 
+## Turing (SM75) hardware RT: working path found (probe verified)
+
+A complete TLAS -> instance -> BLAS -> triangle path now produces real RT-core hits on the RTX 2070 Super Max-Q
+(probe case A passes, t=5.0, prim=0, inst=0, frontFace=1; all 4 cull flag sets match). Key findings:
+
+- 128 B complet node header (confirmed): byte0 = mode/leaf type (TLAS instance complet `0x80`,
+  BLAS triangle complet `0x40`), bytes1..3 = per-axis scale exponents `2^(e-127)`, bytes4..15 = corner float3,
+  bytes16..23 = leaf base pointer (64-bit VA), bytes24..31 = two 32-bit misc fields (`0x3f800000` baseline),
+  bytes32..127 = child slots (6 B quantized AABB `[minX,maxX,minY,maxY,minZ,maxZ]` + 16-bit meta; 10 active slots,
+  see the later corrections below).
+- Child slot meta: `0x7fff` works for both complet types; values with bits 8..14 clear take an unrelated path
+  (fault at a fixed VA), so bit 8/leaf-valid semantics still need a final bit map.
+- TLS instance leaf points to a 64 B instance record: bytes0..7 flags, bytes8..15 = BLAS complet root pointer,
+  bytes16..63 = first 3 rows of world->object matrix (row-major, w implicit `0,0,0,1`; identity verified).
+- BLAS triangle complet leaf pointer points to a 128 B triangle block. **Raw uncompressed triangle format is just
+  three float32 vertices (36 B) at offset 0 of the block** and hits natively (no compression required).
+- NVK's post-hit metadata path reads its provisional software TLAS/BLAS tables and faults on a raw hardware hit;
+  temporary probe-only switch `NVK_HWRT_TTU_RAW_HIT=1` bypasses those table loads so the hardware hit can be
+  validated. Real Turing instance/geometry table format still needs to be mapped into the encoder/lowerer.
+
+
 Open items and resume plan:
 
 1. Get one real vendor-driver Turing BLAS/TLAS dump from Windows (Vulkan on the same RTX 2070 Super Max-Q):
@@ -262,6 +283,59 @@ Open items and resume plan:
 4. Archive references: probe source and generators are in `nvk/hwrt/probe/turing/`
    (`poke_probe.c`, `mkpack.py`, `mkframes.py`, `try_layoutA.py`, `gen_cases*.py`); patent OCR/figures and papers
    remain in `/tmp` (`/tmp/ocr_p*.txt`, `/tmp/fig75*.png`, `/tmp/pat_dmm_full2.pdf`, `/tmp/merged_nodes.pdf`).
+
+
+- Raw uncompressed triangle packing: one triangle per 128 B block only at block offset 0 (36 B); moving the same
+  three vertices to offsets 32/36/40/48/64/72/80/92 all miss. So a single complet level holds at most
+  10 children x 7 blocks = 70 raw triangles.
+- `mode` bytes `0x00`/`0x10`/`0x20`/`0x30` do not dereference `leafPtr` at all (a `0xdead0000` leafPtr causes no TTU
+  fault), so they are not an internal-complet mode that reads leafPtr. `0x60`/`0x70` fall back to the software BVH.
+
+### Turing layout corrections (probe verified, later same day)
+
+These supersede the earlier tentative notes above:
+
+- The Turing complet has **10 child slots**, not 12: only offsets 32..111 are active; offsets 112..127 (what would be
+  slots 10/11) are ignored as child records and behave like padding/unused tail (writing pointers there had no effect).
+- Child meta block selector is not an opaque "0x7fff valid" flag. For a triangle leaf, `meta` bits 8..10 are the
+  number of 128 B triangle blocks consumed by that child, value 1..7 (`meta=0x100 -> 1 block`, `0x200 -> 2`,
+  `0x700 -> 7`); blocks are allocated sequentially in child-slot order from `leafPtr`, independent of whether earlier
+  children hit the ray. When bits 8..10 are zero, bits 11/12/13/14 alone still cause exactly block 0 to be read, while
+  meta=0 and certain bit-15 combinations miss; exact upper-bit semantics remain un-decoded. Avoid `0x7fff` as a generic
+  default because it enables 7 blocks.
+- A direct triangle leaf hits only with mode bytes `0x40` or `0x50`; low-nibble sweep 0x00..0x0f on those high nibbles
+  shows no other valid low nibble, and other high nibbles did not hit.
+- `misc` words at bytes 24..31 must both be nonzero for a triangle leaf; arbitrary nonzero values work.
+- Internal child-complet reference is still un-decoded. Tested and rejected: child complet at `leafPtr`, at parent+128,
+  at nearby offsets, with all high-nibble/low-nibble modes, meta bits 0..15 sweeps, trailing 16 B pointers, and
+  mode-0x80 instance chaining inside a BLAS. Highest-priority hypothesis left is that child complets are addressed by
+  a still-unknown compressed field/flag; until decoded, the verified format supports one complet level only (10 children
+  x up to 7 blocks of 128 B before a 64-bit pointer/limit issue).
+
+### Real NVK encoder path on Turing (probe PASS)
+
+The build-tree `encode_ttu.comp` was replaced with a single-level Turing encoder and the C layout was resized
+accordingly (`nvk_hwrt_place` uses 128 B complet + 128 B triangle / 64 B instance leaf blocks, 256 B aligned).
+With `NVK_HWRT_TTU_SM75_FULL=1 NVK_HWRT_TTU_RAW_HIT=1`, real Vulkan acceleration-structure builds now traverse the
+hardware path and pass `hwrt_probe`:
+
+- `A`, `n1`, `big`: PASS all four cull/opaque flag sets (A/n1 90 reference hits, big 618).
+- `n7` / `n64`: nearest-hit `t` and front-face match on all rays; primitive/geometry index decode is still the
+  provisional `w12` field, which reads 0 on Turing (result register w12 = 0; w13 = float bits of t; w14/w15 =
+  barycentric bits). Multi-block BLAS traversal itself is verified working through child meta `count << 8`.
+
+Additional Turing TLAS findings from the same run:
+
+- Mode `0x80` complet's `leafPtr` directly addresses a 64 B instance block; adding `k * 64` selects the k-th
+  instance record (verified k=0,1,2 by moving the triangle and observing t). Child slots do not select the instance
+  record in a single-level complet; only block 0 at `leafPtr` is traversed.
+- TLS root child meta validity is still quirky: for one instance `0x7fff` works, `0x0100` alone misses, single-bit
+  values miss, and many mixed patterns pass while some (`0x8000`, `0x1000`) miss. `0x7fff` is currently emitted for
+  the TLAS root child; exact meta bit semantics remain open.
+- Multi-instance TLAS still requires decoding the internal child-complet reference; the current real-path encoder
+  is single-instance / single-level and documents this limitation.
+- `putu8` and dynamic-offset `put64` writes on the root complet triggered a truncated-address TTU fault
+  (`0x025d0000`); using `put32` (and splitting 64-bit pointers into two 32-bit stores) avoids it.
 
 ## Checks that run without a card
 
