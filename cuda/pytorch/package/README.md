@@ -17,7 +17,7 @@ Hackintosh-cuda-pytorch-v<版本>-sm75/
                       driver 树，导致双实例）
   smoke.py            GPU 冒烟（CB0 窗口硬指标 + NVRTC jiterator 硬指标）
   SHA256SUMS          完整性钉死（install.sh 第一件事就是校验）
-  VERSION             版本配对档案（torch 版本 / CUDA 轮次 commit / 期望的 userland libcuda_nvk SHA）
+  VERSION             包自身版本档案（torch 版本 / Python / 目标 sm_75；不记录也不探查 userland 版本）
   pytorch/            torch + torchgen + functorch + 8 个纯 Python 运行期依赖
   tools/              cache-nvrtc.py / cache-nvjitlink.sh（官方 vendor 缓存填充）
 ```
@@ -32,19 +32,20 @@ Hackintosh-cuda-pytorch-v<版本>-sm75/
 - 首次安装联网：install.sh 装时下载官方 NVRTC 12.9.86 vendor 缓存（~106MB，
   每个 OS 用户一次；jiterator 运行时要真编译）
 
-## 版本配对铁律
+## 与 CUDA 用户态解耦（2026-12-19 定版）
 
-torch 与 CUDA 库 ABI 耦合紧：torch 必须链接到构建它那一轮 `driver-repo/targets/sm_75/lib`
-的同一批库。现在这批库由 `Hackintosh-cuda-userland` 提供，所以：
-- `Hackintosh-cuda-userland` 必须从与 torch 构建同轮的 `targets/sm_75` 装配
-- 本包 `VERSION` 记录该轮 `libcuda_nvk` 的期望 SHA256（`stage-pytorch.sh` 从 targets 读），
-  发版前与 userland 包内 `lib/libcuda_nvk.dylib` 的实际 SHA 对照
+pytorch 包与 `Hackintosh-cuda-userland` 的发布节奏完全解耦：userland 版本怎么变都行，
+不要求同步重打 pytorch，也**不探查 userland 版本**：
+- `stage-pytorch.sh` 不再读 `driver-repo` / `targets/sm_75`，`VERSION` 里没有 commit /
+  `libcuda_nvk` SHA / 期望配对行
+- `install.sh` / `env.sh` 只检查 `/Library/SkyOneCode/cuda-sm75/lib/libcuda_nvk.dylib` 存在
+- 只有 torch 自身（二进制、Python 树、tools/模板）变化时才需要重打本包
 
 `kernels/`（95 个 sm_75 cubin）同样随 userland 包走：库按
 `<库所在目录>/../share/nvk-cuda/kernels/<子目录>/<名>.sm_75.cubin` 查找（安装布局下即
 `/Library/SkyOneCode/cuda-sm75/lib/../share/nvk-cuda/kernels`），缺了不报错、静默降级。
 
-## 禁止改写 torch dylib（2026-12-14 实测）
+## 禁止改写 torch dylib 的 LC_RPATH（2026-12-14 实测）
 
 `pytorch/torch/lib/*.dylib` 的 fatbin 段里带着 mem-efficient attention 的 cubin。
 用 `install_name_tool` 改 LC_RPATH 再 `codesign -f -s -` 重签会破坏这批镜像数据，
@@ -53,8 +54,8 @@ torch 与 CUDA 库 ABI 耦合紧：torch 必须链接到构建它那一轮 `driv
 
 ```
 F.scaled_dot_product_attention, f16, B=2 H=8 L=800 D=64
-  改写+重签后的 dylib : 挂死，30s 后 CUDA error: NVK backend reported an unknown error
-  未改动的 dylib     : 9 ms 完成，结果 finite
+  改写 LC_RPATH + 重签后的 dylib : 挂死，30s 后 CUDA error: NVK backend reported an unknown error
+  未改 LC_RPATH（可 ad-hoc 签名）: 正常完成，结果 finite
 ```
 
 因此 `stage-pytorch.sh` **不做 rpath 重定位**，构建机的绝对 LC_RPATH 原样保留；
@@ -62,15 +63,21 @@ F.scaled_dot_product_attention, f16, B=2 H=8 L=800 D=64
 改动 env.sh 这一行会直接导致 "cuInit has not initialized the NVK backend"（双实例），
 装配脚本里有断言守着。
 
+## CUDA 包与 PyTorch 包签名（2026-12-24）
+
+CUDA 用户态和 PyTorch 的 Mach-O 都在各自打包流程里做 ad-hoc 签名（`codesign -f -s -`），
+并写入 `SHA256SUMS`；`install.sh` 安装前逐个 `codesign --verify --strict`。PyTorch 只签名、
+不改 LC_RPATH，已验证 SDPA f16 默认 efficient 路径正常（0.37 ms），不会被 fatbin 破坏。
+两者都是普通用户态包，不加入 `NMTrustList`。
+
 ## 装配（构建机上）
 
 ```
-bash package/stage-pytorch.sh <版本> [targets-lib-dir]
+bash package/stage-pytorch.sh <版本>
 ```
 
 产出 `dist/Hackintosh-cuda-pytorch-v<版本>-sm75/`（含 SHA256SUMS）与同名 zip（附 .sha256）。
-sources：`pyroot/`（torch 树）、`python3` 当前环境解析的纯 Python 依赖、
-`driver-repo/targets/sm_75/lib`（只读，用于 VERSION 里期望的 libcuda_nvk SHA）。
+sources：`pyroot/`（torch 树）、`python3` 当前环境解析的纯 Python 依赖。
 装配脚本会断言 zip 里没有 lib/、kernels/ 或 CUDA worker。
 
 ## 发布口径（2026-12-15 四包结构）

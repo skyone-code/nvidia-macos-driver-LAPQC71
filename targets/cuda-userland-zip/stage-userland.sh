@@ -66,6 +66,25 @@ cubin_count=$(find "$stage/share/nvk-cuda/kernels" -name "*.sm_75.cubin" | wc -l
 [ "$cubin_count" -ge 90 ] || die "only $cubin_count sm_75 cubins staged; kernels tree looks truncated"
 echo "staged $cubin_count sm_75 cubins"
 
+step "sign Mach-O files"
+# CUDA userland is ordinary userspace (it does not belong in NMTrustList), but
+# every Mach-O in the package should carry a valid ad-hoc signature before the
+# manifest is generated, so checksums cover the signed bytes and install.sh can
+# verify the tree before deploying it.
+signed=0
+while IFS= read -r f; do
+  case "$(/usr/bin/file -b "$f" 2>/dev/null)" in
+    *Mach-O*) ;;
+    *) continue ;;
+  esac
+  if [ -L "$f" ]; then continue; fi
+  /usr/bin/codesign -f -s - "$f" >/dev/null 2>&1 || die "could not sign $f"
+  /usr/bin/codesign --verify --strict "$f" >/dev/null 2>&1 || die "signature check failed: $f"
+  signed=$((signed + 1))
+done < <(/usr/bin/find "$stage/lib" "$stage/bin" -type f | /usr/bin/sort)
+[ "$signed" -gt 0 ] || die "no Mach-O files found to sign"
+echo "signed $signed Mach-O files"
+
 step "VERSION provenance"
 # The commit that last touched the CUDA sources or the sm_75 library set.
 # Build output (cuda/build-sm75) is tracked for historical reasons; its object
@@ -98,7 +117,7 @@ zip_path="$out_dir/$name.zip"
 rm -f "$zip_path"
 ditto -c -k --sequesterRsrc --keepParent "$stage" "$zip_path"
 echo "zip: $zip_path ($(du -h "$zip_path" | cut -f1))"
-shasum -a 256 "$zip_path" | tee "$zip_path.sha256"
+( cd "$out_dir" && shasum -a 256 "$name.zip" | tee "$name.zip.sha256" )
 
 cat <<NOTE
 

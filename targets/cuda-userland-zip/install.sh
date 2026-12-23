@@ -36,6 +36,20 @@ for n in libcuda libcudart libcublas libcublasLt libcudnn libcufft libcurand lib
   [ -L "$here/lib/$n.dylib" ] || die "lib/$n.dylib is not a symlink; package corrupted"
 done
 
+step "signature check"
+signed=0
+while IFS= read -r f; do
+  case "$(/usr/bin/file -b "$f" 2>/dev/null)" in
+    *Mach-O*) ;;
+    *) continue ;;
+  esac
+  if [ -L "$f" ]; then continue; fi
+  /usr/bin/codesign --verify --strict "$f" >/dev/null 2>&1 || die "unsigned or invalid Mach-O signature: ${f#"$here/"}"
+  signed=$((signed + 1))
+done < <(/usr/bin/find "$here/lib" "$here/bin" -type f | /usr/bin/sort)
+[ "$signed" -gt 0 ] || die "no Mach-O files found to verify"
+echo "ok  $signed Mach-O files carry valid signatures"
+
 step "install to $dest"
 mkdir -p /Library/SkyOneCode
 rm -rf "$dest"
