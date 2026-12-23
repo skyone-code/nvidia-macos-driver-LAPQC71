@@ -236,7 +236,7 @@ constexpr uint32_t tileOf(uint32_t ctl) { return (ctl >> 10) & 0x7; }
 // and gets no slider.
 static const uint32_t kBlcPwmCtl = 0xC8250, kBlcPwmFreq = 0xC8254, kBlcPwmDuty = 0xC8258;
 static const uint32_t kBlcPwmEnable = 1u << 31;
-static const SInt32 kIntelMinBacklight = 5;   // never 0: some panels switch the backlight off completely
+static const SInt32 kIntelMinBacklight = 0;   // zero duty turns the backlight off at the lowest slider position
 static const SInt32 kIntelBacklightMax = 0xFFFF;   // same normalized range as the NVRM handler AppleBacklightDisplay is tested with
 class NMIntelFB;
 class NMIntelBacklight : public IODisplayParameterHandler {
