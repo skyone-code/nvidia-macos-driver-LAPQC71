@@ -12,7 +12,7 @@ M=$T/prefix/share/vulkan/icd.d/nullmoth_nvk_icd.json
 arm "install without the driver's NVK library stops and writes nothing" bash -c "! bash '$S' --install >/dev/null 2>&1 && [ ! -e '$T/prefix' ]"
 mkdir -p "$T/lib"; : > "$T/lib/libvulkan_nouveau.dylib"
 arm "install with the library present succeeds" runs --install
-arm "the manifest is valid JSON naming the NVK library" python3 -c "import json; d=json.load(open('$M')); assert d['ICD']['library_path']=='$T/lib/libvulkan_nouveau.dylib' and d['file_format_version']=='1.0.0'"
+arm "the manifest is valid JSON naming the NVK library and API 1.4" python3 -c "import json; d=json.load(open('$M')); assert d['ICD']['library_path']=='$T/lib/libvulkan_nouveau.dylib' and d['file_format_version']=='1.0.0' and d['ICD']['api_version']=='1.4.0'"
 arm "no temporary file is left in the loader folder" bash -c "[ \$(ls -A '$T/prefix/share/vulkan/icd.d' | wc -l) -eq 1 ]"
 arm "installing twice is harmless" runs --install
 arm "status reports it installed" bash -c "bash '$S' --status | grep -q 'manifest: installed'"
@@ -21,6 +21,10 @@ printf 'int arm64only;\n' > "$T/a.c"; cc -arch arm64 -dynamiclib "$T/a.c" -o "$T
 arm "a missing loader file is refused and nothing is copied" bash -c "! bash '$S' --install --with-loader '$T/missing.dylib' >/dev/null 2>&1 && [ ! -e '$T/prefix/lib' ]"
 arm "an arm64-only loader is refused" bash -c "! bash '$S' --install --with-loader '$T/arm.dylib' >/dev/null 2>&1 && [ ! -e '$T/prefix/lib' ]"
 arm "an x86_64 loader is installed with the manifest" bash -c "bash '$S' --install --with-loader '$T/libvulkan.1.dylib' >/dev/null 2>&1 && [ -x '$T/prefix/lib/libvulkan.1.dylib' ] && [ -f '$M' ]"
+mkdir -p "$T/pkg/Library/NullMoth/vulkan"; cp "$S" "$T/pkg/Library/NullMoth/vulkan/vulkan-for-apps.sh"
+cp "$T/libvulkan.1.dylib" "$T/pkg/Library/NullMoth/vulkan/libvulkan.1.dylib"
+runs --remove
+arm "with-loader without a path uses the loader beside the script" bash -c "bash '$T/pkg/Library/NullMoth/vulkan/vulkan-for-apps.sh' --install --with-loader >/dev/null 2>&1 && [ -x '$T/prefix/lib/libvulkan.1.dylib' ] && [ -f '$M' ]"
 runs --remove
 arm "remove deletes the manifest" bash -c "[ ! -e '$M' ]"
 arm "removing when absent is harmless" runs --remove

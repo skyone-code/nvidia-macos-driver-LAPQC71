@@ -3,6 +3,7 @@
 ## 3.4.8 (LAPQC71 fork)
 
 ### New
+- Vulkan for apps 的通用路径可用：发行包内置 Khronos Vulkan-Loader 1.4.367，`vulkan-for-apps.sh --install --with-loader` 默认安装包内 loader 并生成 API 1.4 的 NVK ICD manifest；`VK_EXT_metal_surface` 经 Khronos loader → NVK ICD 的窗口创建、swapchain 与 5 帧呈现探针已在 RTX 2070 SUPER 上通过。
 - NVEncVT 支持 macOS 26 的 VBR/VBV 码率控制属性：`VariableBitRate`、`VBVMaxBitRate`、`VBVBufferDuration`、`VBVInitialDelayPercentage`；VBR 峰值与 VBV 缓冲时长可配置，初始 CPB 填充按百分比生效，并按 VideoToolbox 规则拒绝与 `AverageBitRate`/`ConstantBitRate`/`DataRateLimits`/`EnableLowLatencyRateControl` 的冲突组合。
 - NVEncVT 的 HEVC 编码默认提供 HEVC Main 4:4:4 与 Main 4:4:4 10，可响应 Screen Sharing 高性能模式对 `HEVC_Main444_AutoLevel` 的请求；显式设置 `NVMTL_NVENC_HEVC_444=0`（或配置文件中 `NVENCVT_HEVC_444=0`）可关闭。4:4:4 码流缓冲扩大到每宏块 768 字节，避免 1080p 高码率帧溢出。
 - 混合显示内屏支持多刷新率：Gen9 eDP 在保持面板原生 1920x1080 光栅和同步位置的前提下，通过链路 M/N 与转码器时序编程提供 60 Hz、120 Hz 及面板原生刷新率，5 个分辨率（1920x1080 及 4 档缩放桌面）均可分别选择，扫描光栅和刷新时序始终保持原生 1920x1080。
