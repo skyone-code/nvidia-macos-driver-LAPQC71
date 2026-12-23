@@ -144,11 +144,16 @@ constexpr uint32_t PS_HPHASE(int p)  { return 0x68194u + (uint32_t)p * 0x800u; }
 constexpr uint32_t kPsScalerEn = 1u << 31;
 constexpr uint32_t kPsBindingPlane1 = 1u << 25;   // binding value 1 = primary plane (plane 1)
 constexpr uint32_t kPsScalerModeHq = 1u << 28;    // SKL/KBL single-scaler HQ mode (DYN needs programmed coefficients)
-// Only the panel's native raster is offered to CoreGraphics; scaled desktops belong to the compositor, not to the
-// scanout path, so every refresh mode keeps the same 1920x1080 surface and no pipe scaler is used.
+// System Settings offers the native mode plus scaled desktop sizes; every mode keeps the panel's native 1920x1080
+// raster and refresh timing, with the Intel pipe scaler mapping the smaller source surface to the native raster.
+// Widths stay 16:9 and pitches are multiples of 64 bytes so the hybrid DMA path accepts them.
 struct NMPanelMode { uint16_t w, h; };
 const NMPanelMode kPanelModes[] = {
     { 1920, 1080 },   // firmware's own mode (no scaler)
+    { 1600, 900 },
+    { 1440, 810 },
+    { 1280, 720 },
+    { 1024, 576 },
 };
 constexpr unsigned kPanelModeCount = sizeof(kPanelModes) / sizeof(kPanelModes[0]);
 // Refresh rates offered for every source size. Entry 0 is the panel's native timing as the firmware left it; the
