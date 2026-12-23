@@ -578,6 +578,9 @@ static NSString *nvmtl_air_text_made(NSString *s) {
     if (s.length >= 4096) objc_setAssociatedObject(s, NVMTL_AIRTEXT_KEY, @YES, OBJC_ASSOCIATION_RETAIN);
     return s;
 }
+static BOOL nvmtl_air_analysis_cacheable(NSString *ll) {
+    return ll.length >= 4096 && objc_getAssociatedObject(ll, NVMTL_AIRTEXT_KEY) != nil;
+}
 // Linkers and lowerers return fresh bytes too. Copy and mark their immutable text just like decoded AIR, so dispatch
 // does not rehash a linked module.
 static NSString *nvmtl_air_text_from_bytes(const void *bytes, NSUInteger length) {
@@ -589,7 +592,7 @@ static NSString *nvmtl_air_text_from_bytes(const void *bytes, NSUInteger length)
 static const void *NVMTL_AIRFLAGS_KEY = &NVMTL_AIRFLAGS_KEY;
 uint32_t nvmtl_air_text_flags(NSString *ll) {
     if (!ll) return 0;
-    const BOOL keep = ll.length >= 4096 && objc_getAssociatedObject(ll, NVMTL_AIRTEXT_KEY) != nil;
+    const BOOL keep = nvmtl_air_analysis_cacheable(ll);
     NSNumber *have = keep ? objc_getAssociatedObject(ll, NVMTL_AIRFLAGS_KEY) : nil;
     if (have) return have.unsignedIntValue;
     uint32_t f = NVMTL_AIRF_KNOWN;
@@ -601,7 +604,7 @@ uint32_t nvmtl_air_text_flags(NSString *ll) {
 static NVMTLAirDigest *nvmtl_air_state(NSString *ll) {
     if (!ll) return nil;
     // Only long strings we marked: every CF-backed string is a kind of NSMutableString, so a class test keeps nothing.
-    const BOOL cacheable = ll.length >= 4096 && objc_getAssociatedObject(ll, NVMTL_AIRTEXT_KEY) != nil;
+    const BOOL cacheable = nvmtl_air_analysis_cacheable(ll);
     NVMTLAirDigest *d = cacheable ? objc_getAssociatedObject(ll, NVMTL_AIRDIGEST_KEY) : nil;
     if (d) return d;
     NSData *air = [ll dataUsingEncoding:NSUTF8StringEncoding];
@@ -3028,8 +3031,11 @@ BOOL nvmtl_air_reads_function_table(NSString *air)
                   @"!\"air.visible_function_table\"",
                   @"!\"air.intersection_function_table\""];
     });
+    // Every ASCII form contains this suffix. Reject ordinary modules with one
+    // literal search before checking the individual intrinsics and metadata.
+    if ([air rangeOfString:@"_function_table" options:NSLiteralSearch].location == NSNotFound) return NO;
     for (NSString *f in forms)
-        if ([air rangeOfString:f].location != NSNotFound) return YES;
+        if ([air rangeOfString:f options:NSLiteralSearch].location != NSNotFound) return YES;
     return NO;
 }
 

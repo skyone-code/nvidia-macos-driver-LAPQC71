@@ -4,6 +4,7 @@
 
 ### New
 - Metal 路径性能与稳定性更新：链接器/降低器返回的 AIR 文本复用预计算哈希，避免重复 dispatch 重哈希整模块；WindowServer 的小尺寸 optimal 图像默认共享 VRAM 块，并保持其他进程的显式开关；release 构建跳过 MPS 卷积回退路径的诊断格式化。
+- Metal 元数据与绑定路径继续优化：AIR 缓存键按模块复用，IOSurface 包装缓存改用无碰撞字节键，资源集合增加直接映射缓存，稀疏 descriptor mask 只遍历已绑定项，纹理地址表仅更新变化的槽位，并跳过 release 下不需要的诊断格式化。
 - 控制面板 3D 覆盖项：`NVMTL_VSYNC`（app/on/off，设置 `CAMetalDrawable.layer.displaySyncEnabled`）、`NVMTL_ANISOTROPY`（app/off/2x/4x/8x/16x，按设备上限裁剪）、`NVMTL_TEXTURE_FILTER`（app/nearest/bilinear/trilinear，nearest 同时关闭各向异性过滤）、`NVMTL_AA`（app/off，把 MSAA 纹理与管线降为单采样，并在 pass 结束后把颜色/深度解析附件拷贝到应用指定的 resolve 纹理）。四项已加入 `tools/nullmoth_settings.py` 目录与 per-app 配置键，新增 `tools/test_3d_overrides.c` 主机测试。
 - Vulkan for apps 的通用路径可用：发行包内置 Khronos Vulkan-Loader 1.4.367，`vulkan-for-apps.sh --install --with-loader` 默认安装包内 loader 并生成 API 1.4 的 NVK ICD manifest；`VK_EXT_metal_surface` 经 Khronos loader → NVK ICD 的窗口创建、swapchain 与 5 帧呈现探针已在 RTX 2070 SUPER 上通过。
 - NVEncVT 支持 macOS 26 的 VBR/VBV 码率控制属性：`VariableBitRate`、`VBVMaxBitRate`、`VBVBufferDuration`、`VBVInitialDelayPercentage`；VBR 峰值与 VBV 缓冲时长可配置，初始 CPB 填充按百分比生效，并按 VideoToolbox 规则拒绝与 `AverageBitRate`/`ConstantBitRate`/`DataRateLimits`/`EnableLowLatencyRateControl` 的冲突组合。
