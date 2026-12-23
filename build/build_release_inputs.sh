@@ -1,7 +1,7 @@
 #!/bin/bash
 # build_release_inputs.sh <out dir>: everything a release package takes from this tree that is built on the build Mac
 # itself, from the tree this script sits in, laid out the way the release step reads it:
-#   <out>/kexts/{nvrm,fb,accel,accel26,agdc,nmsmn}/<Name>.kext   <out>/userland/nvmtl-air-dis   <out>/nvk/libvulkan_nouveau.dylib
+#   <out>/kexts/{nvrm,fb,accel,accel26,agdc,nmintel,nmsmn}/<Name>.kext   <out>/userland/nvmtl-air-dis   <out>/nvk/libvulkan_nouveau.dylib
 #   <out>/dlss-pkg/   <out>/boost/nvmtl-boost   <out>/nvmtl/   <out>/vulkan-loader/
 # The Metal plugin, the shader translator and the video codec library are built by their own scripts
 # (build_plugin_release.sh, build_xlate_release.sh, build_nvencvt.sh), which take a git revision; the audio driver comes
@@ -29,7 +29,7 @@ OGKM=${NM_OGKM620:-$R/build/rm620/ogkm-620.85.02}
 PRISTINE=${NM_OGKM620_PRISTINE:-$R/build/ogkm620/open-gpu-kernel-modules-620.85.02}
 OGKM610=${NM_OGKM610:-$R/build/ogkm620/nvk-headers}
 MESA=${NM_MESA_GIT:-$R/build/gpu-src/mesa}
-STEPS=${STEPS:-nvrm fb accel agdc nmsmn nmkbl nmhda efizip airdis dlss nvk boost nvmtl vulkan}
+STEPS=${STEPS:-nvrm fb accel agdc nmintel nmsmn nmkbl nmhda efizip airdis dlss nvk boost nvmtl vulkan}
 for d in "$OGKM/src/nvidia" "$PRISTINE/src/nvidia" "$OGKM610/src/common" "$MESA/.git"; do
   [ -e "$d" ] || { echo "STOP: $d does not exist (see the paths at the top of this script)"; exit 2; }
 done
@@ -69,6 +69,7 @@ step nvrm   env NVRM_PRISTINE_OGKM="$PRISTINE" bash "$HERE/build/build_nvrm.sh" 
 step fb     env OGKM="$OGKM" bash "$HERE/build/fb_build.sh" "$HERE/kexts" "$OUT/kexts/fb"
 step accel  accel
 step agdc   bash "$HERE/build/build_agdc.sh" "$HERE/kexts/NVRMAGDC" "$OUT/kexts/agdc"
+step nmintel bash "$HERE/kexts/NMIntelFB/build.sh" "$OUT/kexts/nmintel"
 step nmsmn  bash "$HERE/kexts/NMSMN/build.sh" "$OUT/kexts/nmsmn" 15.0
 if [ -n "${NM_LILU_DEBUG_KEXT:-}" ] && [ -n "${NM_VIRTUALSMC_SRC:-}" ] && [ -n "${NM_MACKERNELSDK:-}" ]; then
   step nmkbl bash "$HERE/kexts/NMKbdBacklight/build.sh" "$NM_LILU_DEBUG_KEXT" "$NM_VIRTUALSMC_SRC" "$NM_MACKERNELSDK" "$OUT/kexts/nmkbl"
@@ -93,5 +94,5 @@ step vulkan env PATH="${NVK_PATH:+$NVK_PATH:}$PATH" bash "$HERE/build/build_vulk
 want() { case " $STEPS " in *" $1 "*) shift; for k in "$@"; do n=${k##*/}
   [ -f "$OUT/kexts/$k.kext/Contents/MacOS/$n" ] && [ -f "$OUT/kexts/$k.kext/Contents/Info.plist" ] || { echo "STOP: $OUT/kexts/$k.kext is not complete"; exit 1; }
   done;; esac; }
-want nvrm nvrm/NVRM; want fb fb/NVRMFB; want accel accel/NVAccel accel26/NVAccel; want agdc agdc/NVRMAGDC; want nmsmn nmsmn/NMSMN
+want nvrm nvrm/NVRM; want fb fb/NVRMFB; want accel accel/NVAccel accel26/NVAccel; want agdc agdc/NVRMAGDC; want nmintel nmintel/NMIntelFB; want nmsmn nmsmn/NMSMN
 echo "release inputs built from $REV in $OUT"

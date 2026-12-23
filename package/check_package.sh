@@ -53,6 +53,23 @@ else
     grep -qE "^$w  (\./)?$f\$" "$ROOT/SHA256SUMS" 2>/dev/null || { echo "STOP: SHA256SUMS has no matching line for $f"; fail=1; }
   done < <(cd "$ROOT" && find "$N" "Library/NullMoth/ryzenadj" -type f | LC_ALL=C sort)
 fi
+# The LAPQC71 hybrid panel driver: when carried, it must be in Library/Extensions for install.sh and in the
+# optional-kext cache, both signed and listed, with the same binary.
+I="Library/Extensions/NMIntelFB.kext"; IC="Library/NullMoth/kexts/NMIntelFB.kext"
+if [ -d "$ROOT/$I" ] || [ -d "$ROOT/$IC" ]; then
+  for d in "$I" "$IC"; do
+    if [ ! -f "$ROOT/$d/Contents/MacOS/NMIntelFB" ] || [ ! -f "$ROOT/$d/Contents/Info.plist" ]; then
+      echo "STOP: $d is missing or incomplete (run package/stage_nmintelfb.sh)"; fail=1; continue
+    fi
+    [ "$(plutil -extract CFBundleIdentifier raw -o - "$ROOT/$d/Contents/Info.plist" 2>/dev/null)" = com.nullmoth.NMIntelFB ] || { echo "STOP: $d is not com.nullmoth.NMIntelFB"; fail=1; }
+    codesign --verify --strict "$ROOT/$d" >/dev/null 2>&1 || { echo "STOP: $d is not signed"; fail=1; }
+    while IFS= read -r f; do
+      w=$(shasum -a 256 "$ROOT/$f" | cut -d' ' -f1)
+      grep -qE "^$w  (\./)?$f\$" "$ROOT/SHA256SUMS" 2>/dev/null || { echo "STOP: SHA256SUMS has no matching line for $f"; fail=1; }
+    done < <(cd "$ROOT" && find "$d" -type f | LC_ALL=C sort)
+  done
+  [ "$(shasum -a 256 "$ROOT/$I/Contents/MacOS/NMIntelFB" | cut -d' ' -f1)" = "$(shasum -a 256 "$ROOT/$IC/Contents/MacOS/NMIntelFB" | cut -d' ' -f1)" ] || { echo "STOP: NMIntelFB differs between Library/Extensions and Library/NullMoth/kexts"; fail=1; }
+fi
 # The plugin must be the release flavour: the dev flavour reads request files in /tmp and writes frame dumps there.
 PLUG="$ROOT/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
 # (install.sh refuses a package with no plugin at all, so a missing file is not repeated here.)

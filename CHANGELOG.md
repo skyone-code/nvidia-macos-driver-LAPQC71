@@ -16,6 +16,7 @@
 
 ### Changed
 - 安装与卸载流程纳入遥测工具，并在回滚时恢复旧工具与配置。
+- `NMIntelFB.kext` 纳入安装器 KEXTS、备份/回滚、AuxKC 校验和签名授权流程（同时放入 `Library/Extensions` 与可选 kext 缓存），不再遗漏或停留在旧版。
 - `NMIntelFB.kext`、遥测工具、3.4.7 版本号与 NVK 布局校验同步进包；全部版本化组件与 `VERSION` 统一为 3.4.7。
 
 

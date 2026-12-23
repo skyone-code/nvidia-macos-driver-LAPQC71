@@ -1,7 +1,7 @@
 #!/bin/bash
 # finish_package.sh <pkgroot> --nvencvt <libnvencvt.dylib> --air-dis <nvmtl-air-dis> --nmsmn <NMSMN.kext> <ryzenadj> <sha256>
 #                   [--boost <nvmtl-boost>] [--vulkan-loader <loader out dir>] [--ai <Hackintosh-cuda zip>] [--trust <NMTrust.kext>]
-#                   [--nvmtl <dir built by tools/nvmtl-smi/build.sh>]
+#                   [--nvmtl <dir built by tools/nvmtl-smi/build.sh>] [--nmintelfb <NMIntelFB.kext>]
 # The package build's last stage, in one fixed order: the video codec library, the Ryzen power parts, the optional boost
 # daemon and Vulkan loader, then sums_complete.sh, then check_package.sh. Each staging script refreshes its own SHA256SUMS
 # lines; nothing here rewrites the whole list, so a file the base tree carries without a line still fails the check instead
@@ -11,7 +11,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=${1:?usage: finish_package.sh <pkgroot> --nvencvt <lib> --air-dis <bin> --nmsmn <kext> <ryzenadj> <sha256> [--boost <bin>] [--vulkan-loader <dir>]}
 shift
-NVENC=; AIRDIS=; NKEXT=; NBIN=; NSHA=; BOOST=; VLOAD=; AIZIP=; TRUST=; NVMTL=
+NVENC=; AIRDIS=; NKEXT=; NBIN=; NSHA=; BOOST=; VLOAD=; AIZIP=; TRUST=; NVMTL=; NMINTELFB=
 while [ $# -gt 0 ]; do
   case "$1" in
     --nvencvt) NVENC=${2:?}; shift 2;;
@@ -22,6 +22,7 @@ while [ $# -gt 0 ]; do
     --ai) AIZIP=${2:?}; shift 2;;
     --trust) TRUST=${2:?}; shift 2;;
     --nvmtl) NVMTL=${2:?}; shift 2;;
+    --nmintelfb) NMINTELFB=${2:?}; shift 2;;
     *) echo "finish_package: unknown argument $1" >&2; exit 2;;
   esac
 done
@@ -51,6 +52,13 @@ if [ -f "$ROOT/$B/Contents/MacOS/NVMTLDriver" ]; then
   done < <(cd "$ROOT" && find "$B" -type f | LC_ALL=C sort)
 fi
 bash "$HERE/stage_nmsmn.sh" "$NKEXT" "$NBIN" "$NSHA" "$ROOT"
+# NMIntelFB is the LAPQC71 hybrid panel driver; a release build puts it beside NMSMN in <out>/kexts/nmintel.
+if [ -z "$NMINTELFB" ]; then
+  guess="$(dirname "$NKEXT")/../nmintel/NMIntelFB.kext"
+  [ ! -d "$guess" ] || NMINTELFB=$guess
+fi
+if [ -n "$NMINTELFB" ]; then bash "$HERE/stage_nmintelfb.sh" "$ROOT" "$NMINTELFB"
+else echo "finish_package: NOTE no NMIntelFB.kext given or found beside NMSMN: this package will not carry the LAPQC71 panel driver"; fi
 [ -z "$BOOST" ] || bash "$HERE/stage_boost.sh" "$ROOT" "$BOOST"
 [ -z "$VLOAD" ] || bash "$HERE/stage_vulkan_loader.sh" "$ROOT" "$VLOAD"
 [ -z "$AIZIP" ] || bash "$HERE/stage_ai.sh" "$ROOT" "$AIZIP"

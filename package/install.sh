@@ -15,6 +15,7 @@ while [ "$#" != 0 ]; do
   esac
 done
 KEXTS="NVRM NVAccel NVRMFB NVRMAGDC"
+[ ! -d "$HERE/Library/Extensions/NMIntelFB.kext" ] || KEXTS="$KEXTS NMIntelFB"
 EXT=/Library/Extensions; GB=/Library/GPUBundles; FW=/Library/NullMoth/nvfw; FWOLD=/Users/Shared/nvfw
 # Apple's auxiliary kexts (AppleMobileDevice, com.apple.nke.rvi) live here, outside $EXT, yet this Mac's auxiliary
 # collection carries them; kmutil create needs each named with -p to put it in a collection built from $EXT.
@@ -176,7 +177,7 @@ BUILD=$(sw_vers -buildVersion)
 printf '%s\n' "$BUILD" | grep -Eq '^[0-9]+[A-Za-z][A-Za-z0-9]+$' || die "cannot identify the current macOS build"
 case $MAJ in 15|26) ;; *) die "This driver is built for macOS 15 and 26 (this is $v); no changes made";; esac
 # NVAccel is the one kext built per macOS: Tahoe made the IOAcceleratorFamily2 methods it inherits private (see
-# kexts/NVRM/accel/gen_tahoe_fwd.py). The other three kexts are the same binaries on 15 and 26.
+# kexts/NVRM/accel/gen_tahoe_fwd.py). The other kexts are the same binaries on 15 and 26.
 VAR="$HERE/Library/NullMoth/kexts/$MAJ"; [ "$AUDIO_ONLY" = 1 ] || [ -d "$VAR/NVAccel.kext" ] || die "this package has no NVAccel for macOS $MAJ"
 kpath() {
   case "$1" in
@@ -444,7 +445,7 @@ kmutil create -n aux --volume-root / ${KARG[@]+"${KARG[@]}"} -B $KB -S $KS --rep
 [ -s "$T/aux.kc" ] || die "test kernel collection build produced no output"
 INS=$(kmutil inspect -a x86_64 -A "$T/aux.kc" 2>/dev/null) || die "cannot inspect the test kernel collection"
 for k in $KEXTS; do printf '%s\n' "$INS" | grep -oE '(com\.nullmoth\.[A-Za-z0-9]+|org\.hackintosh\.experimental\.NVPrimarySelector)' | grep -Fxq "$(primary_bundle_id "$k")" || { tail -20 "$T/kmutil.log"; die "kmutil refused com.nullmoth.$k (log above)"; }; done
-ok "test collection holds all four kexts"
+ok "test collection holds all $(printf '%s\n' $KEXTS | grep -c . ) kexts"
 [ "${CHECK:-0}" = 1 ] && { rm -rf "$T"; echo; echo "CHECK PASS (nothing changed)"; exit 0; }
 
 # /Library/GPUBundles and /Library/KernelCollections belong to macOS's kext management (rootless.conf), so with SIP's
