@@ -55,9 +55,11 @@ mode timings and EDIDs, and drives vblank from the GPU. **NVAccel.kext** is the 
 IOSurface use for the shared surfaces the plugin renders into. **NVRMAGDC.kext** answers Apple's graphics-device-control
 policy queries for the card.
 
-All four kexts install into `/Library/Extensions` and load from the Auxiliary Kernel Collection that `install.sh`
+All four NVIDIA core kexts install into `/Library/Extensions` and load from the Auxiliary Kernel Collection that `install.sh`
 rebuilds with `kmutil`. They are not injected by OpenCore: the display kexts link against Apple frameworks
-(IOGraphicsFamily, IOAcceleratorFamily2) that only exist in macOS's own kernel collections.
+(IOGraphicsFamily, IOAcceleratorFamily2) that only exist in macOS's own kernel collections. On hybrid laptops such as
+LAPQC71, `NMIntelFB.kext` is a separate opt-in integrated-GPU panel driver installed alongside them; support kexts
+`NVPrimarySelector.kext` and `NMTrustList.kext` are staged/loaded by the same installer path.
 
 ## 3. User space
 

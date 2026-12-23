@@ -5,8 +5,9 @@ state in this tree (file, switch or document), and what is missing. "Blocked" al
 detailed in [WINDOWS-PARITY-MEDIA.md](WINDOWS-PARITY-MEDIA.md); card coverage in [CARD-SUPPORT.md](CARD-SUPPORT.md).
 
 Current baseline in this tree: driver 3.4.6, NVIDIA kernel/display base 620.85.02, Mesa/NVK 26.3.2 (complete `REL=3.1`
-patch chain), four kexts (NVRM, NVRMFB, NVAccel, NVRMAGDC), Metal plugin, NVK Vulkan renderer and the Turing sm_75 CUDA
-userland. `NVK_HWRT_QUERY=1` enables the Turing hardware ray-query path; `NVK_HWRT_QUERY` unset keeps the software BVH.
+patch chain), four NVIDIA core kexts (NVRM, NVAccel, NVRMFB, NVRMAGDC) plus the separate opt-in `NMIntelFB.kext` hybrid-panel
+driver (installed on LAPQC71) and support kexts (NVPrimarySelector, NMTrustList), Metal plugin, NVK Vulkan renderer and
+the Turing sm_75 CUDA userland. `NVK_HWRT_QUERY=1` enables the Turing hardware ray-query path; `NVK_HWRT_QUERY` unset keeps the software BVH.
 
 Settings that are boot arguments or `nvrm610.conf` lines are all listed, validated, and changed safely by
 `tools/nullmoth_settings.py` (`list`, `get`, `set`, `profiles`, `profile-set`, `profile-remove`, `--selftest`). It never touches a boot argument or conf line it was not
