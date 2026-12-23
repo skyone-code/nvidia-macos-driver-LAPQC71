@@ -408,6 +408,7 @@ private:
     uint32_t fHyPitch = 0, fHyHeight = 0;
     uint32_t fBootModeW = 0, fBootModeH = 0;   // geometry the boot surface was last programmed for
     unsigned fScalerLogs = 0;
+    uint64_t fImportPendingAbs = 0;  // first arm of the current import pending streak; 0 = nothing waiting
     [[maybe_unused]] uint32_t fHyFlips = 0;
     bool hybridSetup(uint32_t pitch, uint32_t height);
     bool hybridWaitLive(int slot);
@@ -1093,6 +1094,7 @@ void NMIntelFB::hybridClearMapped()
         fHyImportMapped = false;
     }
     nmh_ring_init(&fRing, 0, 0);
+    fImportPendingAbs = 0;
     fHyReady = false;
 }
 
@@ -1469,6 +1471,7 @@ void NMIntelFB::hybridResetForMode()
         ownRelease();
     }
     nmh_ring_init(&fRing, 0, 0);
+    fImportPendingAbs = 0;
     fHyReady = false; fHyBad = false; fHyImportMapped = false; fHyImportBad = false; fHyPitch = fHyHeight = 0; fBootModeW = fBootModeH = 0;
 }
 
@@ -1516,12 +1519,13 @@ bool NMIntelFB::hybridWaitLive(int slot)
 {
     for (int i = 0; i < 160; i++) {
         const int rc = nmh_flip_poll(&fRing, rd(PLANE_SURFLIVE(fPipe)), fSurf, 160);
-        if (rc == 1) return true;
+        if (rc == 1) { fImportPendingAbs = 0; return true; }
         if (rc < 0) break;
         IODelay(250);
     }
     IFBLOG("hybrid: flip to %s did not reach the screen in 40 ms", slot < 0 ? "the boot surface" : "an import slot");
     nmh_flip_abandon(&fRing);
+    fImportPendingAbs = 0;
     return false;
 }
 
@@ -1529,7 +1533,7 @@ void NMIntelFB::hybridHome()
 {
     if (!nmh_need_home(&fRing)) return;
     if (fRing.pending != NMH_NONE) nmh_flip_abandon(&fRing);
-    fRing.pending = NMH_NONE;
+    fRing.pending = NMH_NONE; fImportPendingAbs = 0;
     if (nmh_flip_begin(&fRing, -1) != NMH_OK) return;
     hybridWriteSurf(fSurf, fStrideReg);
     if (hybridWaitLive(-1)) IFBLOG("hybrid: plane back on the boot surface");
@@ -1900,7 +1904,7 @@ void NMIntelFB::resumeRun()
     ifbStep(rc == NMR_OK || rc == NMR_ALREADY_LIT ? NMH_STEP_RESUME_DONE : NMH_STEP_RESUME_FAILED);
     if (rc == NMR_OK || rc == NMR_ALREADY_LIT) {
         // the plane is on the firmware surface again; import slots and owned buffers must be mapped anew
-        if (fHyReady) { nmh_ring_init(&fRing, fRing.base, fRing.slot_bytes); }
+        if (fHyReady) { nmh_ring_init(&fRing, fRing.base, fRing.slot_bytes); fImportPendingAbs = 0; }
         if (fOwnReady) { nmh_own_home(&fOwn); }
     }
 }
@@ -2018,27 +2022,63 @@ IOReturn NMIntelFB::hybridImport(NMHybridReq *q)
     }
     if (q->op == NMH_OP_FLIP) {
         if (!fRing.s[q->slot].mapped) { q->result = NMH_E_PAGES; return kIOReturnNotReady; }
-        if (nmh_flip_begin(&fRing, q->slot) != NMH_OK) { q->result = NMH_E_BUSY; return kIOReturnBusy; }
-        if (fRing.pending == NMH_NONE) return kIOReturnSuccess;             // already on screen
-        hybridWriteSurf((uint32_t)nmh_slot_surf(&fRing, q->slot), (fStrideReg & ~0x7FFu) | (q->pitch / 64));
-        if (!hybridWaitLive(q->slot)) {
-            // import is over for this boot; levels 3/4 keep their owned/DMA path, level 2 falls back to CPU copy
-            if (fHyLevel >= NMH_OWNED) {
-                fHyImportBad = true;
-                fRing.live = -3;
+        // Levels 3/4 can have an owned buffer armed from a frame import could not take (10-bit login window, odd pitch).
+        // Let that flip land before touching the shared surface register, so a brief overlap does not turn into a copy.
+        if (fOwnReady && fOwn.queued >= 0) {
+            retireOwnedFlip();
+            for (int i = 0; fOwn.queued >= 0 && i < 8; i++) { IODelay(250); retireOwnedFlip(); }
+            if (fOwn.queued >= 0) { q->result = NMH_E_BUSY; return kIOReturnBusy; }
+        }
+        // Retire a previous import flip without waiting for a vblank. If the plane is still showing an older surface,
+        // a new frame may replace the pending one (latest wins, exactly like the owned path).
+        if (nmh_flip_observe(&fRing, rd(PLANE_SURFLIVE(fPipe)), fSurf)) fImportPendingAbs = 0;
+        if (fRing.pending != NMH_NONE && fImportPendingAbs) {
+            uint64_t dt = 0;
+            const uint64_t now = mach_absolute_time();
+            if (now >= fImportPendingAbs) absolutetime_to_nanoseconds(now - fImportPendingAbs, &dt);
+            if (dt / 1000ull >= 40000ull) {
+                // A pending chain that never landed means the plane is not taking our surface register writes.
+                IFBLOG("hybrid: flip to an import slot did not reach the screen in 40 ms");
+                nmh_flip_abandon(&fRing);
+                fImportPendingAbs = 0;
+                // import is over for this boot; levels 3/4 keep their owned/DMA path, level 2 falls back to CPU copy
+                if (fHyLevel >= NMH_OWNED) {
+                    fHyImportBad = true;
+                    q->result = NMH_E_STUCK;
+                    IFBLOG("hybrid: import stopped: %s; owned/DMA presents stay active", nmh_why_name(NMH_E_STUCK));
+                    return kIOReturnTimeout;
+                }
+                fHyLevel = NMH_COPY;
+                hybridWriteSurf(fSurf, fStrideReg);
                 q->result = NMH_E_STUCK;
-                IFBLOG("hybrid: import stopped: %s; owned/DMA presents stay active", nmh_why_name(NMH_E_STUCK));
+                IFBLOG("hybrid: fallback to copy: %s", nmh_why_name(NMH_E_STUCK));
                 return kIOReturnTimeout;
             }
-            fHyLevel = NMH_COPY;
-            hybridWriteSurf(fSurf, fStrideReg);
-            fRing.live = -3;
-            q->result = NMH_E_STUCK;
-            IFBLOG("hybrid: fallback to copy: %s", nmh_why_name(NMH_E_STUCK));
-            return kIOReturnTimeout;
+        }
+        if (fRing.pending == NMH_NONE && q->slot == fRing.live) return kIOReturnSuccess;  // already on screen
+        const int oldP = fRing.pending;
+        const uint32_t oldSurf = oldP != NMH_NONE ? (uint32_t)nmh_slot_surf(&fRing, oldP) : 0;
+        nmh_flip_replace(&fRing, q->slot);
+        const uint32_t newSurf = (uint32_t)nmh_slot_surf(&fRing, q->slot);
+        hybridWriteSurf(newSurf, (fStrideReg & ~0x7FFu) | (q->pitch / 64));
+        // If the old armed surface latched just before this write it is live now and must stay reserved; if the new
+        // one latched, the flip is already done. A blank racing the write is caught by reading SURFLIVE for a moment.
+        int oldLatched = 0, newLatched = 0;
+        const int guard = oldP != NMH_NONE ? 20 : 1;
+        for (int i = 0; i < guard; i++) {
+            const uint32_t live = rd(PLANE_SURFLIVE(fPipe)) & ~0xFFFu;
+            if (live == newSurf) { newLatched = 1; break; }
+            if (oldP != NMH_NONE && live == oldSurf) { oldLatched = 1; break; }
+            if (i + 1 < guard) IODelay(10);
+        }
+        if (oldLatched) fRing.live = oldP;
+        if (newLatched) {
+            fRing.live = q->slot; fRing.pending = NMH_NONE; fRing.polls = 0; fImportPendingAbs = 0;
+        } else if (oldLatched || fImportPendingAbs == 0) {
+            fImportPendingAbs = mach_absolute_time();
         }
         if (fHyFlips == 0) ifbStep(NMH_STEP_FLIP);
-        if (++fHyFlips == 1) IFBLOG("hybrid: zero-copy flip #1 surface 0x%x slot %d live", q->surfaceId, q->slot);
+        if (++fHyFlips == 1) IFBLOG("hybrid: zero-copy flip #1 surface 0x%x slot %d armed", q->surfaceId, q->slot);
         return kIOReturnSuccess;
     }
     q->result = NMH_E_PROVIDER;

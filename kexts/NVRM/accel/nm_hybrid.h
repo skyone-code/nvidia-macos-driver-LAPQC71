@@ -288,6 +288,38 @@ static inline int nmh_flip_begin(struct nmh_ring *r, int slot)
     return NMH_OK;
 }
 
+/* Arm 'slot' even when an earlier flip is still pending: the plane holds one pending surface, so a newer write replaces
+ * the older one (the latest frame wins). Returns the slot that was pending before (NMH_NONE when none), which the caller
+ * can release once it is no longer live. The caller still writes the surface register. */
+static inline int nmh_flip_replace(struct nmh_ring *r, int slot)
+{
+    const int old = r->pending;
+    r->pending = slot; r->polls = 0;
+    return old;
+}
+
+/* Reconcile the ring with what the plane is actually scanning out. Unlike nmh_flip_poll this also notices a slot that
+ * latched after its pending entry had already been replaced, and keeps 'live' correct across latest-wins flips. Returns
+ * 1 when the pending flip is no longer in flight (landed, or none was armed), 0 while it still waits. */
+static inline int nmh_flip_observe(struct nmh_ring *r, uint32_t surflive, uint32_t home)
+{
+    const uint64_t surf = (uint64_t)(surflive & ~0xFFFu);
+    int i;
+    if (surf == home) {
+        r->live = -1;
+        if (r->pending == -1) { r->pending = NMH_NONE; r->polls = 0; return 1; }
+        return r->pending == NMH_NONE;
+    }
+    for (i = 0; i < NMH_SLOTS; i++) {
+        if (surf == nmh_slot_surf(r, i)) {
+            r->live = i;
+            if (r->pending == i) { r->pending = NMH_NONE; r->polls = 0; return 1; }
+            return r->pending == NMH_NONE;
+        }
+    }
+    return r->pending == NMH_NONE;
+}
+
 /* 'surflive' is the plane's live surface register (what is being scanned out now), 'home' the boot surface's offset.
  * Returns 1 when no flip is in flight or the pending one has landed, 0 while it waits, -1 once it has waited 'limit'
  * polls (the caller then gives import up and goes home). */

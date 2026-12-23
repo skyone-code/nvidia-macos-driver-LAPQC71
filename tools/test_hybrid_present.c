@@ -208,6 +208,21 @@ int main(void)
       nmh_flip_abandon(&r);
       ARM("an abandoned flip leaves nothing assumed about the plane", r.pending == NMH_NONE && r.live == -3 && nmh_need_home(&r)); }
 
+    /* latest-wins import flips: a new frame replaces a pending one instead of falling back to copy */
+    { struct nmh_ring r; nmh_ring_init(&r, 0x10000000ull, 0x800000ull);
+      const uint32_t home = 0x100000u;
+      nmh_flip_begin(&r, 2);
+      int old = nmh_flip_replace(&r, 3);
+      ARM("a newer flip replaces the pending one (latest wins)", old == 2 && r.pending == 3 && r.polls == 0);
+      ARM("observe keeps waiting while the older picture is still scanned", nmh_flip_observe(&r, home, home) == 0 && r.live == -1 && r.pending == 3);
+      ARM("observe notices a slot that latched after its pending entry was replaced",
+          nmh_flip_observe(&r, (uint32_t)nmh_slot_surf(&r, 2) | 3u, home) == 0 && r.live == 2 && r.pending == 3);
+      ARM("observe retires the pending flip when it reaches the screen",
+          nmh_flip_observe(&r, (uint32_t)nmh_slot_surf(&r, 3) | 3u, home) == 1 && r.live == 3 && r.pending == NMH_NONE);
+      nmh_flip_begin(&r, 1); nmh_flip_replace(&r, 3);
+      ARM("observing the live surface also cancels a pending flip to it",
+          nmh_flip_observe(&r, (uint32_t)nmh_slot_surf(&r, 3), home) == 1 && r.live == 3 && r.pending == NMH_NONE); }
+
     /* ---- the state machine */
     { struct nmh_sm m; nmh_sm_init(&m, NMH_OFF);
       ARM("level 0: every event leaves it off", nmh_sm_step(&m, NMH_EV_PROVIDER, 0) == NMH_S_OFF && nmh_sm_step(&m, NMH_EV_IMPORT_OK, 0) == NMH_S_OFF);
