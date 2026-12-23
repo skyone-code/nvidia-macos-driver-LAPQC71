@@ -33,7 +33,7 @@ poll event in `kern_fsp.c`. `tools/test_patch_chain.sh` runs the whole chain aga
 The check is `tools/test_patch_chain.py` (SKIP without a pristine tree) and an optional step of `build/build_nvrm.sh`:
 `NVRM_PRISTINE_OGKM=<pristine 620.73.04 tree> bash build/build_nvrm.sh ...` stops before building if any patch no longer applies.
 
-`630-head-hwstate-debug.patch` applies to `interface/nvkms-api.h`, `src/nvkms.c`, `kapi/interface/nvkms-kapi.h` and
+`620-head-hwstate-debug.patch` applies to `interface/nvkms-api.h`, `src/nvkms.c`, `kapi/interface/nvkms-kapi.h` and
 `kapi/src/nvkms-kapi.c` of NVIDIA 620.73.04 with the patches above already applied. It adds one debug ioctl
 (`NVKMS_IOCTL_QUERY_HEAD_HW_STATE`) that snapshots an api head's EVO state -- head active, connector driven, OR
 assignment (type/protocol/mask/owner), hwHeadsMask, activeDpys, activeRmId, color format and display rate -- plus

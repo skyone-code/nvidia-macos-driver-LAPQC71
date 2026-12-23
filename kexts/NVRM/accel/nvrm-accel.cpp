@@ -2321,7 +2321,7 @@ static int nvaccel_crcsup_sysctl SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, nvaccel_crc_sup, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, nvaccel_crcsup_sysctl, "I",
             "b85k-crc: bitmask of CRC sources this head supports (1 compositor, 2 output, 4 query failed)");
 
-// ---- head hardware-state debug (ogkm patch 630-head-hwstate-debug) --------
+// ---- head hardware-state debug (ogkm patch 620-head-hwstate-debug) --------
 // One reader, many names: each oid's arg2 selects the field.  Head fields
 // come from the head nvaccel_crc_head selects; the counters are kapi-global
 // (display events that reached kapi's dispatcher since load).
