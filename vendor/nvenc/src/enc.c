@@ -112,12 +112,14 @@ int enc_open(Enc *e, const EncConfig *cfg)
     if (av1)   // nvenc_drv.h: AV1_HIST_PIXEL_FRAME_SIZE + AV1_HIST_MV_SB_SIZE per superblock (generous: per superblock of the frame)
         histSz = ((size_t)AV1_HIST_PIXEL_FRAME_SIZE + (size_t)e->av1SbCols * e->av1SbRows * AV1_HIST_MV_SB_SIZE + (1 << 20) + 0xffff) & ~(size_t)0xffff;
     size_t meSz = (mbs * 64 + 0xffff) & ~(size_t)0xffff;   // ME predictor data per MB (the reference client uses 4 MB at any size)
+    // 4:4:4 noise at high Quality can need about twice the 4:2:0 bitstream space per MB (a 1080p IDR overflowed 384 bytes/MB).
+    const size_t bsSz = (mbs * (e->cfg.chroma444 && !av1 ? 768 : 384) + (1 << 20) + 0xffff) & ~(size_t)0xffff;
     if (e->cfg.depth < 1) e->cfg.depth = 1;
     if (e->cfg.depth > ENC_MAX_DEPTH) e->cfg.depth = ENC_MAX_DEPTH;
     for (int d = 0; d < e->cfg.depth; d++)
         if (rm_mem_alloc(rm, &e->in[d], e->lumaSz + e->chromaSz + (64 << 10), 0x1000, true, true, true) ||
             rm_mem_alloc(rm, &e->setup[d], SETUP_SIZE, 0x1000, true, true, true) ||
-            rm_mem_alloc(rm, &e->bs[d], (mbs * 384 + (1 << 20) + 0xffff) & ~(size_t)0xffff, 0x1000, true, true, true) ||
+            rm_mem_alloc(rm, &e->bs[d], bsSz, 0x1000, true, true, true) ||
             rm_mem_alloc(rm, &e->status[d], av1 ? 0x40000 : 0x10000, 0x1000, true, true, true)) { fprintf(stderr, "enc: allocation failed\n"); return -1; }
         else memset(e->in[d].cpu, 0, e->in[d].size);
     if (rm_mem_alloc(rm, &e->recon, e->rSlot * (size_t)slots, 0x10000, false, false, true) ||

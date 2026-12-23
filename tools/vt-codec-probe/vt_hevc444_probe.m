@@ -6,8 +6,8 @@
  * the source. No second Mac or Screen Sharing peer is involved.
  *
  * usage: vt_hevc444_probe [--enable-444] [--off-check] [--size WxH] [libnvencvt.dylib]
- *   --enable-444  exports NVMTL_NVENC_HEVC_444=1 before loading the library
- *   --off-check   only checks that requesting a 4:4:4 profile is refused without the opt-in
+ *   --enable-444  exports NVMTL_NVENC_HEVC_444=1 (the library defaults to on)
+ *   --off-check   exports NVMTL_NVENC_HEVC_444=0 and checks that the 4:4:4 profile is refused
  */
 #import <VideoToolbox/VideoToolbox.h>
 #import <CoreMedia/CoreMedia.h>
@@ -418,8 +418,8 @@ static int run_mode(int ten)
     VTSessionSetProperty(sess, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFTypeRef)@(30));
     VTSessionSetProperty(sess, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFTypeRef)@(30));
     /* Constant-QP mode: leave AverageBitRate unset so the CBR/VBV rate control cannot starve the noise test frames.
-     * 0.8 keeps a 1080p noise IDR inside NVEncVT's current mbs*384+1MiB bitstream buffer; 0.9 overflows it. */
-    VTSessionSetProperty(sess, kVTCompressionPropertyKey_Quality, (__bridge CFTypeRef)@(0.8));
+     * 0.9 gives a 1080p 4:4:4 noise IDR large enough to exercise the 4:4:4 bitstream buffer. */
+    VTSessionSetProperty(sess, kVTCompressionPropertyKey_Quality, (__bridge CFTypeRef)@(0.9));
     VTCompressionSessionPrepareToEncodeFrames(sess);
 
     CVPixelBufferRef inputs[MAX_FRAMES] = {0};
@@ -536,8 +536,10 @@ int main(int argc, char **argv)
             } else lib = argv[i];
         }
         if (enable) setenv("NVMTL_NVENC_HEVC_444", "1", 1);
+        else if (offcheck) setenv("NVMTL_NVENC_HEVC_444", "0", 1);
         else unsetenv("NVMTL_NVENC_HEVC_444");
-        printf("lib: %s (HEVC 4:4:4 opt-in %s)\n", lib, enable ? "on" : "off");
+        printf("lib: %s (NVMTL_NVENC_HEVC_444 %s)\n", lib,
+               enable ? "=1" : offcheck ? "=0" : "unset (default on)");
         void *h = dlopen(lib, RTLD_NOW | RTLD_GLOBAL);
         if (!h) { printf("dlopen failed: %s\n", dlerror()); return 1; }
         typedef OSStatus (*RegFn)(int);
@@ -564,7 +566,7 @@ int main(int argc, char **argv)
                                                      NULL, enc_cb, &ec, &s);
             if (st || !s) { printf("FAIL: could not create HEVC session (%d)\n", (int)st); return 1; }
             OSStatus ps = VTSessionSetProperty(s, kVTCompressionPropertyKey_ProfileLevel, CFSTR("HEVC_Main444_AutoLevel"));
-            printf("off-check set HEVC_Main444_AutoLevel -> %d (%s)\n", (int)ps,
+            printf("off-check (NVMTL_NVENC_HEVC_444=0) set HEVC_Main444_AutoLevel -> %d (%s)\n", (int)ps,
                    ps == kVTPropertyNotSupportedErr ? "refused as expected" : "UNEXPECTED");
             VTCompressionSessionInvalidate(s); CFRelease(s);
             return ps == kVTPropertyNotSupportedErr ? 0 : 1;

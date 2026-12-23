@@ -19,9 +19,9 @@ LAPQC71（TU104 / sm_75）上验证 VideoToolbox → NVDEC/NVENC 链路的最小
 # HEVC 4:4:4 单机编码→解码回环（不需要第二台 Mac）
 clang -fobjc-arc -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
       -framework Foundation -o /tmp/hevc444probe vt_hevc444_probe.m
-/tmp/hevc444probe --off-check      # 未开 opt-in 时应拒绝 4:4:4 profile
-/tmp/hevc444probe --enable-444     # 8-bit + 10-bit，打印 SPS 与实际解码 PSNR
-/tmp/hevc444probe --enable-444 --size 1920x1080
+/tmp/hevc444probe --off-check      # NVMTL_NVENC_HEVC_444=0 时应拒绝 4:4:4 profile
+/tmp/hevc444probe                  # 默认开启：8-bit + 10-bit，打印 SPS 与实际解码 PSNR
+/tmp/hevc444probe --size 1920x1080
 
 # 解码（逐格式改源码里的 kCMVideoCodecType_* 常量后重编）
 clang -framework Metal -framework VideoToolbox -framework CoreMedia \
