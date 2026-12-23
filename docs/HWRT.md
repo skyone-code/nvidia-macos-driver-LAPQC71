@@ -195,6 +195,10 @@ number for the same settings with RT on. Flip the default only on that evidence.
 
 ## Turing (SM75) status
 
+> Historical note: the subsections below preserve the chronological probe findings (single-level experiments, temporary
+> `RAW_HIT`/`OPEN_ONLY`/`SM75_FULL` switches and the first Windows-dump fitting). They are superseded by
+> **"Turing (SM75) full hardware RT path"** below, which describes the current committed encoder and remaining gaps.
+
 The same TTU opcode classes exist on SM75 (`ttucctl` 0x3d5, `ttuclose` 0x3d2 alternate, `ttugo` 0x3d3, `ttuld` 0x3d2,
 `ttumacrofuse` 0x9d4, `ttuopen` 0x3d0, `ttust` 0x3d1), with the same bit fields as SM120 in the disassembler's encoding
 table. What differs is the compiler and the acceleration-structure layout:
