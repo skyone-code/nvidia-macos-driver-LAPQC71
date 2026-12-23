@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.4.8 (LAPQC71 fork)
+
+### Fixed
+- NVRM 620 底座在自动颜色格式下会优先选择硬件 YUV 4:2:0，导致 HDMI 采集卡等按 RGB 表面扫描的接收端把画面纵向压缩/重复成条。现在模式设置先显式验证 RGB（保留 HDR/指定位深请求，其次 RGB 8bpc），只有 RGB 8bpc 也无法成立时才回退硬件 YUV 4:2:0；显式 `nvfbformat=0` 仍严格按 RGB 处理。
+
+
 ## 3.4.7 (LAPQC71 fork)
 
 ### New

@@ -1,19 +1,33 @@
 --- a/kapi/src/nvkms-kapi.c
 +++ b/kapi/src/nvkms-kapi.c
-@@ -2528,6 +2528,25 @@
+@@ -2526,6 +2526,75 @@
+      * if possible.
+      */
      params->overrides = NVKMS_MODE_VALIDATION_NO_RRX1K_CHECK;
- }
- 
++}
++
 +/*
-+ * HDMI 4K60 that RGB 4:4:4 cannot carry (a DisplayPort-to-HDMI adapter or a TMDS link limited to HDMI 1.4 rates): NVKMS
-+ * refuses the mode with its default preference, but validates the very same timing when asked to prefer YUV 4:2:0 and
-+ * the GPU can do it in hardware. A mode refused as RGB is therefore listed, validated and set again with that
-+ * preference, and only when the retry
-+ *   - is valid, and
-+ *   - was decided as HARDWARE 4:2:0 (software 4:2:0 would need the client to convert the surface, which none does), and
-+ *   - describes the same timing as the one that was refused.
-+ * Modes that RGB already accepts are never touched.
++ * NVKMS may pick hardware YUV 4:2:0 for a mode even when RGB 4:4:4 works, and
++ * NVRMFB always hands over an RGB surface.  A client that scans an RGB surface
++ * through a YUV 4:2:0 output shows the desktop compressed/wrapped, so decide
++ * the output colour here for every full mode set (pure flips inherit it):
++ *
++ *   1. RGB at the requested/default bpc,
++ *   2. RGB 8 bpc,
++ *   3. only when both RGB attempts are refused, hardware YUV 4:2:0.
++ *
++ * Explicitly requested colour formats (for example nvfbformat=0) are left
++ * alone; only the automatic/UNKNOWN baseline is resolved here.  Hardware
++ * YUV 4:2:0 is accepted only when NVKMS itself marks the disposition HW and
++ * only for the same timing that was validated.
 + */
++enum KapiOutputColorChoice {
++    KAPI_OUTPUT_COLOR_NONE = 0,
++    KAPI_OUTPUT_COLOR_RGB,
++    KAPI_OUTPUT_COLOR_RGB8,
++    KAPI_OUTPUT_COLOR_YUV420_HW,
++};
++
 +static NvBool Y420SameTiming(const NvModeTimings *a, const NvModeTimings *b)
 +{
 +    return a->pixelClockHz == b->pixelClockHz &&
@@ -23,113 +37,300 @@
 +           a->interlaced == b->interlaced && a->doubleScan == b->doubleScan;
 +}
 +
++static NvBool RetryValidateModeIndex
++(
++    struct NvKmsKapiDevice *device,
++    const struct NvKmsValidateModeIndexParams *base,
++    enum NvKmsDpyAttributeRequestedColorFormatValue format,
++    NvBool formatSpecified,
++    enum NvKmsDpyAttributeColorBpcValue bpc,
++    NvBool bpcSpecified,
++    NvBool preferYuv420,
++    struct NvKmsValidateModeIndexParams *out
++)
++{
++    struct NvKmsValidateModeIndexParams *retry = nvKmsKapiCalloc(1, sizeof(*retry));
++    NvBool ok = NV_FALSE;
++
++    if (retry == NULL) {
++        return NV_FALSE;
++    }
++
++    retry->request = base->request;
++    retry->request.modeValidation.preferYUV420 = preferYuv420;
++    retry->request.dpyOutputColor.format = format;
++    retry->request.dpyOutputColor.formatSpecified = formatSpecified;
++    retry->request.dpyOutputColor.bpc = bpc;
++    retry->request.dpyOutputColor.bpcSpecified = bpcSpecified;
++
++    if (nvkms_ioctl_from_kapi(device->pKmsOpen, NVKMS_IOCTL_VALIDATE_MODE_INDEX,
++                              retry, sizeof(*retry)) &&
++        !retry->reply.end && retry->reply.valid &&
++        Y420SameTiming(&retry->reply.mode.timings, &base->reply.mode.timings)) {
++        out->reply = retry->reply;
++        ok = NV_TRUE;
++    }
++
++    nvKmsKapiFree(retry);
++    return ok;
+ }
+ 
  static int GetDisplayMode
- (
-     struct NvKmsKapiDevice *device,
-@@ -2563,6 +2582,25 @@
+@@ -2563,6 +2632,43 @@
              "Failed to get validated mode index 0x%x for NvKmsKapiDisplay 0x%08x",
              modeIndex, display);
          return -1;
 +    }
 +
-+    if (!paramsValidate.reply.end && !paramsValidate.reply.valid) {
-+        struct NvKmsValidateModeIndexParams *retry = nvKmsKapiCalloc(1, sizeof(*retry));
++    if (!paramsValidate.reply.end) {
++        struct NvKmsValidateModeIndexParams retry;
 +
-+        if (retry != NULL) {
-+            retry->request = paramsValidate.request;
-+            retry->request.modeValidation.preferYUV420 = NV_TRUE;
-+
-+            if (nvkms_ioctl_from_kapi(device->pKmsOpen, NVKMS_IOCTL_VALIDATE_MODE_INDEX,
-+                                      retry, sizeof(*retry)) &&
-+                !retry->reply.end && retry->reply.valid &&
-+                retry->reply.yuv420Mode == NV_YUV420_MODE_HW &&
-+                Y420SameTiming(&retry->reply.mode.timings, &paramsValidate.reply.mode.timings)) {
-+                paramsValidate.reply = retry->reply;
++        if (paramsValidate.reply.valid &&
++            paramsValidate.reply.yuv420Mode != NV_YUV420_MODE_NONE) {
++            /* Auto validation chose YUV 4:2:0: prefer RGB when RGB fits. */
++            if (RetryValidateModeIndex(device, &paramsValidate,
++                                       NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB, NV_TRUE,
++                                       NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN, NV_FALSE,
++                                       NV_FALSE, &retry) &&
++                retry.reply.yuv420Mode == NV_YUV420_MODE_NONE) {
++                paramsValidate.reply = retry.reply;
++            } else if (RetryValidateModeIndex(device, &paramsValidate,
++                                              NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB, NV_TRUE,
++                                              NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8, NV_TRUE,
++                                              NV_FALSE, &retry) &&
++                       retry.reply.yuv420Mode == NV_YUV420_MODE_NONE) {
++                paramsValidate.reply = retry.reply;
 +            }
-+
-+            nvKmsKapiFree(retry);
++        } else if (!paramsValidate.reply.valid) {
++            /* RGB at the default bpc was refused: try RGB 8 bpc before YUV 4:2:0. */
++            if (RetryValidateModeIndex(device, &paramsValidate,
++                                       NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB, NV_TRUE,
++                                       NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8, NV_TRUE,
++                                       NV_FALSE, &retry) &&
++                retry.reply.yuv420Mode == NV_YUV420_MODE_NONE) {
++                paramsValidate.reply = retry.reply;
++            } else if (RetryValidateModeIndex(device, &paramsValidate,
++                                              NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB, NV_FALSE,
++                                              NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN, NV_FALSE,
++                                              NV_TRUE, &retry) &&
++                       retry.reply.yuv420Mode == NV_YUV420_MODE_HW) {
++                paramsValidate.reply = retry.reply;
++            }
 +        }
      }
  
      if (mode != NULL) {
-@@ -2619,12 +2657,43 @@
+@@ -2619,48 +2725,138 @@
      timings->sizeMM.h = mode->timings.heightMM;
  }
  
 -static NvBool ValidateDisplayMode
-+static NvBool Y420HwValidateMode
++static NvBool TryValidateDisplayModeColor
  (
      struct NvKmsKapiDevice *device,
-     NvKmsKapiDisplay display, const struct NvKmsKapiDisplayMode *mode
+-    NvKmsKapiDisplay display, const struct NvKmsKapiDisplayMode *mode
++    NvKmsKapiDisplay display, const struct NvKmsKapiDisplayMode *mode,
++    enum NvKmsDpyAttributeRequestedColorFormatValue format,
++    NvBool formatSpecified,
++    enum NvKmsDpyAttributeColorBpcValue bpc,
++    NvBool bpcSpecified,
++    NvBool preferYuv420,
++    enum NvYuv420Mode *yuv420Mode
  )
  {
+-    struct NvKmsValidateModeParams paramsValidate;
+-    NvBool status;
 +    struct NvKmsValidateModeParams *params = nvKmsKapiCalloc(1, sizeof(*params));
 +    NvBool ok = NV_FALSE;
-+
+ 
+-    if (device == NULL) {
 +    if (params == NULL) {
-+        return NV_FALSE;
-+    }
-+
+         return NV_FALSE;
+     }
+ 
+-    nvkms_memset(&paramsValidate, 0, sizeof(paramsValidate));
 +    params->request.deviceHandle = device->hKmsDevice;
 +    params->request.dispHandle   = device->hKmsDisp;
 +    params->request.dpyId        = nvNvU32ToDpyId(display);
 +    InitNvKmsModeValidationParams(device, &params->request.modeValidation);
-+    params->request.modeValidation.preferYUV420 = NV_TRUE;
++    params->request.modeValidation.preferYUV420 = preferYuv420;
++    params->request.dpyOutputColor.format = format;
++    params->request.dpyOutputColor.formatSpecified = formatSpecified;
++    params->request.dpyOutputColor.bpc = bpc;
++    params->request.dpyOutputColor.bpcSpecified = bpcSpecified;
 +    NvKmsKapiDisplayModeToKapi(mode, &params->request.mode);
-+
+ 
+-    paramsValidate.request.deviceHandle = device->hKmsDevice;
+-    paramsValidate.request.dispHandle   = device->hKmsDisp;
 +    if (nvkms_ioctl_from_kapi(device->pKmsOpen, NVKMS_IOCTL_VALIDATE_MODE,
 +                              params, sizeof(*params)) &&
-+        params->reply.valid &&
-+        params->reply.yuv420Mode == NV_YUV420_MODE_HW) {
++        params->reply.valid) {
++        if (yuv420Mode != NULL) {
++            *yuv420Mode = params->reply.yuv420Mode;
++        }
 +        ok = NV_TRUE;
 +    }
-+
+ 
+-    paramsValidate.request.dpyId = nvNvU32ToDpyId(display);
 +    nvKmsKapiFree(params);
 +    return ok;
 +}
-+
+ 
+-    InitNvKmsModeValidationParams(device,
+-                                  &paramsValidate.request.modeValidation);
++static NvBool ValidateDisplayModeRgbBpc
++(
++    struct NvKmsKapiDevice *device,
++    NvKmsKapiDisplay display, const struct NvKmsKapiDisplayMode *mode,
++    enum NvKmsDpyAttributeColorBpcValue bpc
++)
++{
++    enum NvYuv420Mode yuv420Mode = NV_YUV420_MODE_NONE;
++    NvBool bpcSpecified = bpc != NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN;
+ 
++    return TryValidateDisplayModeColor(device, display, mode,
++                                       NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB, NV_TRUE,
++                                       bpc, bpcSpecified,
++                                       NV_FALSE, &yuv420Mode) &&
++           yuv420Mode == NV_YUV420_MODE_NONE;
++}
+ 
+-    NvKmsKapiDisplayModeToKapi(mode, &paramsValidate.request.mode);
 +static NvBool ValidateDisplayModeRgb
 +(
 +    struct NvKmsKapiDevice *device,
 +    NvKmsKapiDisplay display, const struct NvKmsKapiDisplayMode *mode
 +)
 +{
-     struct NvKmsValidateModeParams paramsValidate;
-     NvBool status;
++    return ValidateDisplayModeRgbBpc(device, display, mode,
++                                     NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN);
++}
  
-@@ -2663,6 +2732,16 @@
-     return paramsValidate.reply.valid;
- }
+-    status = nvkms_ioctl_from_kapi(device->pKmsOpen,
+-                                   NVKMS_IOCTL_VALIDATE_MODE,
+-                                   &paramsValidate, sizeof(paramsValidate));
++static NvBool ValidateDisplayModeRgb8
++(
++    struct NvKmsKapiDevice *device,
++    NvKmsKapiDisplay display, const struct NvKmsKapiDisplayMode *mode
++)
++{
++    enum NvYuv420Mode yuv420Mode = NV_YUV420_MODE_NONE;
  
+-    if (!status) {
+-        nvKmsKapiLogDeviceDebug(
+-            device,
+-            "Failed to get validated mode %ux%u@%uHz for NvKmsKapiDisplay 0x%08x of "
+-            "NvKmsKapiDevice 0x%p",
+-            mode->timings.hVisible, mode->timings.vVisible,
+-            mode->timings.refreshRate/1000, display,
+-            device);
+-        return NV_FALSE;
++    return TryValidateDisplayModeColor(device, display, mode,
++                                       NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB, NV_TRUE,
++                                       NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8, NV_TRUE,
++                                       NV_FALSE, &yuv420Mode) &&
++           yuv420Mode == NV_YUV420_MODE_NONE;
++}
++
++static NvBool Y420HwValidateMode
++(
++    struct NvKmsKapiDevice *device,
++    NvKmsKapiDisplay display, const struct NvKmsKapiDisplayMode *mode
++)
++{
++    enum NvYuv420Mode yuv420Mode = NV_YUV420_MODE_NONE;
++
++    return TryValidateDisplayModeColor(device, display, mode,
++                                       NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB, NV_FALSE,
++                                       NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN, NV_FALSE,
++                                       NV_TRUE, &yuv420Mode) &&
++           yuv420Mode == NV_YUV420_MODE_HW;
++}
++
++static enum KapiOutputColorChoice KapiChooseDisplayModeColor
++(
++    struct NvKmsKapiDevice *device,
++    NvKmsKapiDisplay display, const struct NvKmsKapiDisplayMode *mode,
++    enum NvKmsDpyAttributeColorBpcValue requestedBpc
++)
++{
++    /* Keep the caller's HDR/10-bit request when RGB can carry it. */
++    if (requestedBpc != NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN) {
++        if (ValidateDisplayModeRgbBpc(device, display, mode, requestedBpc)) {
++            return KAPI_OUTPUT_COLOR_RGB;
++        }
++    } else if (ValidateDisplayModeRgb(device, display, mode)) {
++        return KAPI_OUTPUT_COLOR_RGB;
+     }
++    if (ValidateDisplayModeRgb8(device, display, mode)) {
++        return KAPI_OUTPUT_COLOR_RGB8;
++    }
++    if (Y420HwValidateMode(device, display, mode)) {
++        return KAPI_OUTPUT_COLOR_YUV420_HW;
++    }
++    return KAPI_OUTPUT_COLOR_NONE;
++}
+ 
+-    return paramsValidate.reply.valid;
 +static NvBool ValidateDisplayMode
 +(
 +    struct NvKmsKapiDevice *device,
 +    NvKmsKapiDisplay display, const struct NvKmsKapiDisplayMode *mode
 +)
 +{
-+    return ValidateDisplayModeRgb(device, display, mode) ||
-+           Y420HwValidateMode(device, display, mode);
-+}
-+
++    return KapiChooseDisplayModeColor(device, display, mode, NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN) !=
++           KAPI_OUTPUT_COLOR_NONE;
+ }
+ 
  static NvBool AssignSyncObjectConfig(
-     struct NvKmsKapiDevice *device,
-     const struct NvKmsKapiLayerConfig *pLayerConfig,
-@@ -3396,6 +3475,18 @@
-         }
+@@ -3514,6 +3710,49 @@
+             (headModeSetConfig->colorBpc !=
+              NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_UNKNOWN);
  
-         NvKmsKapiDisplayModeToKapi(&headModeSetConfig->mode, &paramsHead->mode);
-+
 +        /*
-+         * A mode RGB cannot carry but hardware YUV 4:2:0 can (see Y420HwValidateMode) is set as such: the same
-+         * preference for validation and the decided disposition for the head.
++         * Keep the output colour chosen above on every full mode set of this head:
++         * RGB whenever RGB works (otherwise hardware YUV 4:2:0 only when the
++         * mode truly needs it).  An explicit colorFormat from the client is
++         * respected, with YUV 4:2:0 disabled when it asked for RGB.
 +         */
-+        if (headModeSetConfig->bActive && headModeSetConfig->numDisplays == 1 &&
-+            !ValidateDisplayModeRgb(device, headModeSetConfig->displays[0], &headModeSetConfig->mode) &&
-+            Y420HwValidateMode(device, headModeSetConfig->displays[0], &headModeSetConfig->mode)) {
-+            paramsHead->modeValidationParams.preferYUV420 = NV_TRUE;
-+            paramsHead->yuv420Mode.specified = NV_TRUE;
-+            paramsHead->yuv420Mode.val = NV_YUV420_MODE_HW;
++        if (headModeSetConfig->bActive && headModeSetConfig->numDisplays == 1) {
++            if (headModeSetConfig->colorFormat ==
++                NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN) {
++                switch (KapiChooseDisplayModeColor(device,
++                                                   headModeSetConfig->displays[0],
++                                                   &headModeSetConfig->mode,
++                                                   (enum NvKmsDpyAttributeColorBpcValue)
++                                                       headModeSetConfig->colorBpc)) {
++                case KAPI_OUTPUT_COLOR_RGB:
++                    paramsHead->colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB;
++                    paramsHead->colorFormatSpecified = TRUE;
++                    paramsHead->yuv420Mode.specified = TRUE;
++                    paramsHead->yuv420Mode.val = NV_YUV420_MODE_NONE;
++                    break;
++                case KAPI_OUTPUT_COLOR_RGB8:
++                    paramsHead->colorFormat = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB;
++                    paramsHead->colorFormatSpecified = TRUE;
++                    paramsHead->colorBpc = NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8;
++                    paramsHead->colorBpcSpecified = TRUE;
++                    paramsHead->yuv420Mode.specified = TRUE;
++                    paramsHead->yuv420Mode.val = NV_YUV420_MODE_NONE;
++                    break;
++                case KAPI_OUTPUT_COLOR_YUV420_HW:
++                    paramsHead->modeValidationParams.preferYUV420 = NV_TRUE;
++                    paramsHead->yuv420Mode.specified = TRUE;
++                    paramsHead->yuv420Mode.val = NV_YUV420_MODE_HW;
++                    break;
++                default:
++                    return NV_FALSE;
++                }
++            } else if (headModeSetConfig->colorFormat ==
++                       NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_RGB) {
++                paramsHead->yuv420Mode.specified = TRUE;
++                paramsHead->yuv420Mode.val = NV_YUV420_MODE_NONE;
++            }
 +        }
- 
-         if (device->lutCaps.olut.supported) {
-             paramsHead->flip.olut.specified = TRUE;
++
+         /* 0 = leave the range to NVKMS; 1 = full; 2 = limited. */
+         if (headModeSetConfig->colorRange == 1 || headModeSetConfig->colorRange == 2) {
+             paramsHead->colorRange = (headModeSetConfig->colorRange == 1) ?
