@@ -1065,21 +1065,23 @@ bool NMIntelFB::gen9ModeTiming(IODisplayModeID mode, nmg9_timing *t) const
     return nmg9_timing_valid(t);
 }
 
-// Check this mode against the clock tree the firmware left running: DPLL0 link rate and CDCLK do not change here, so the
-// link must already carry the pixel clock and CDCLK must be at least the pixel rate.
+// Check this mode against the clock tree the firmware left running: the eDP port's selected DPLL link rate and CDCLK
+// do not change here, so the link must already carry the pixel clock and CDCLK must be at least the pixel rate.
 bool NMIntelFB::gen9TimingFeasible(const nmg9_timing &t, nmg9_mn *mn) const
 {
     if (!gen9CanSetTiming() || !nmg9_timing_valid(&t)) { IFBLOG("Gen9 timing: no eDP timing block to program"); return false; }
     const uint32_t dpll = rd(0x6C058u);
-    const uint32_t link_khz = nmg9_link_rate_khz((dpll >> 1) & 7u);
+    const uint32_t dpll2 = rd(0x6C05Cu);
+    unsigned pll = 0, code = 0;
+    const uint32_t link_khz = nmg9_edp_link_khz(dpll, dpll2, &pll, &code);
     const uint32_t edpctl = rd(0x6F400u);
     const unsigned lanes = ((edpctl >> 1) & 7u) + 1u;
     const uint32_t cdclk = nmg9_cdclk_khz(rd(0x46000u), dpll);
-    if (!link_khz || !cdclk || lanes > 4) { IFBLOG("Gen9 timing: link/clock state unknown (link %u kHz, cdclk %u kHz, %u lanes)", link_khz, cdclk, lanes); return false; }
+    if (!link_khz || !cdclk || lanes > 4) { IFBLOG("Gen9 timing: link/clock state unknown (ctrl1 0x%08x ctrl2 0x%08x pll %u code %u link %u kHz, cdclk %u kHz, %u lanes)", dpll, dpll2, pll, code, link_khz, cdclk, lanes); return false; }
     if (t.pclk_khz > cdclk) { IFBLOG("Gen9 timing: pixel clock %u kHz exceeds CDCLK %u kHz", t.pclk_khz, cdclk); return false; }
     nmg9_mn local;
     if (nmg9_edp_mn(t.pclk_khz, lanes, link_khz, mn ? mn : &local)) {
-        IFBLOG("Gen9 timing: pixel clock %u kHz does not fit link %u kHz x %u lanes", t.pclk_khz, link_khz, lanes); return false; }
+        IFBLOG("Gen9 timing: pixel clock %u kHz does not fit link %u kHz x %u lanes (ctrl1 0x%08x ctrl2 0x%08x pll %u code %u)", t.pclk_khz, link_khz, lanes, dpll, dpll2, pll, code); return false; }
     return true;
 }
 
@@ -1091,7 +1093,7 @@ bool NMIntelFB::gen9SetEdpTiming(const nmg9_timing &t)
     nmg9_mn mn;
     if (!gen9TimingFeasible(t, &mn)) return false;
     const uint32_t dpll = rd(0x6C058u);
-    const uint32_t link_khz = nmg9_link_rate_khz((dpll >> 1) & 7u);
+    const uint32_t link_khz = nmg9_edp_link_khz(dpll, rd(0x6C05Cu), nullptr, nullptr);
     const unsigned lanes = ((rd(0x6F400u) >> 1) & 7u) + 1u;
     const uint32_t cdclk = nmg9_cdclk_khz(rd(0x46000u), dpll);
     const uint32_t conf = rd(TRANSCONF(fPipe));

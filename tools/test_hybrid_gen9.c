@@ -30,6 +30,11 @@ int main(void)
                                                     nmg9_link_rate_khz(2) == 162000 && nmg9_link_rate_khz(3) == 324000 &&
                                                     nmg9_link_rate_khz(4) == 216000 && nmg9_link_rate_khz(5) == 432000 &&
                                                     nmg9_link_rate_khz(7) == 0);
+    unsigned pll = 9, code = 9;
+    ARM("the eDP port decodes DPLL0 when DPLL_CTRL2 selects it",
+        nmg9_edp_link_khz(2u << 1, 1u, &pll, &code) == 162000 && pll == 0 && code == 2);
+    ARM("the eDP port follows DPLL_CTRL2 to another DPLL",
+        nmg9_edp_link_khz((2u << 1) | (1u << 7), 1u | (1u << 1), &pll, &code) == 270000 && pll == 1 && code == 1);
     ARM("CDCLK selects come from CDCLK_CTL and the DPLL0 VCO",
         nmg9_cdclk_khz(0u << 26, 0) == 450000 && nmg9_cdclk_khz(1u << 26, 0) == 540000 &&
         nmg9_cdclk_khz(2u << 26, 0) == 337500 && nmg9_cdclk_khz(3u << 26, 0) == 675000 &&

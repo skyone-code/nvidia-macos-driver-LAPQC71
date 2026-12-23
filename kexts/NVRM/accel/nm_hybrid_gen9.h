@@ -59,6 +59,17 @@ static inline uint32_t nmg9_link_rate_khz(unsigned code)
     }
 }
 
+/* Port clock of the DPLL currently driving DDI port A (eDP), decoded from DPLL_CTRL1 and the DPLL_CTRL2 port select.
+ * DPLL0's link-rate field is not necessarily the eDP PLL on firmware left running, so never assume DPLL0. */
+static inline uint32_t nmg9_edp_link_khz(uint32_t dpll_ctrl1, uint32_t dpll_ctrl2, unsigned *pll_out, unsigned *code_out)
+{
+    const unsigned id = (dpll_ctrl2 & 1u) ? ((dpll_ctrl2 >> 1) & 3u) : 0u;
+    const unsigned code = (dpll_ctrl1 >> (id * 6u + 1u)) & 7u;
+    if (pll_out) *pll_out = id;
+    if (code_out) *code_out = code;
+    return nmg9_link_rate_khz(code);
+}
+
 /* Current CDCLK in kHz from CDCLK_CTL and DPLL_CTRL1 (skl_get_cdclk: the DPLL0 VCO selects whether sel 0/2 are
  * 450/337.5 MHz or the eDP 1.4 432/308.571 MHz pair). 0 when the select is unknown. */
 static inline uint32_t nmg9_cdclk_khz(uint32_t cdclk_ctl, uint32_t dpll_ctrl1)
