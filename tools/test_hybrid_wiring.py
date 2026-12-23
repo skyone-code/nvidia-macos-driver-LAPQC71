@@ -29,6 +29,8 @@ arm("the surface's pixels are final before it is flipped to (same checks as the 
 arm("the panel driver takes the panel only with the switch on", re.search(r"nmh_level_parse\(present, lv\);\s*if \(!fHyLevel\) return nullptr;", ifb) is not None)
 arm("the panel driver writes translation-table entries only in a run of equal unused entries", "nmh_find_free_run(ggttRead" in ifb)
 arm("the panel driver never edits entries of the firmware surface", "fwLo, fwHi" in ifb)
+reset_fn = ifb[ifb.find("bool NMIntelFB::hybridResetForMode()"):ifb.find("void NMIntelFB::hybridWriteSurf")]
+arm("switching mode releases the import slots before the ring is cleared", "hybridReleaseImports();" in reset_fn and 0 <= reset_fn.find("hybridReleaseImports();") < reset_fn.find("nmh_ring_init(&fRing, 0, 0);"))
 arm("a flip that never lands ends import for the boot and puts the firmware surface back", "fHyLevel = NMH_COPY;" in ifb and "hybridWriteSurf(fSurf, fStrideReg);" in ifb)
 arm("going home is honoured even after import was switched off", 0 <= ifb.find("q->op == NMH_OP_HOME") < ifb.find("fHyLevel < NMH_IMPORT || !fRegs"))
 arm("auto-go waits for head 4 only when the switch is on", "hyWait = present && lv >= 1 && lv <= 4" in nvrm and "if (hyWait) {" in nvrm)

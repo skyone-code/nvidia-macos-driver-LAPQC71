@@ -452,6 +452,7 @@ private:
     bool fOwnReady = false;
     bool ownSetup();
     void ownRelease();
+    void hybridReleaseImports();
     void hybridClearMapped();
     // sleep and wake (nm_hybrid_resume.h): boot-arg nmhybridresume=1
     bool fResumeOn = false, fSlept = false;
@@ -1266,6 +1267,19 @@ void NMIntelFB::startUnwind()
     OSSafeReleaseNULL(fSurfMap); OSSafeReleaseNULL(fMMIO); fRegs = nullptr;
 }
 
+// Clear the PTEs of the import slots mapped at the current ring base. Called both when the driver stops and before
+// a mode switch reuses the table, so the old ring never leaves fragments that block the next setup.
+void NMIntelFB::hybridReleaseImports()
+{
+    if (!fGsm || !fHyImportMapped) return;
+    const uint64_t pages = fRing.slot_bytes / NMH_PAGE;
+    const uint64_t at = fRing.base / NMH_PAGE;
+    for (unsigned sl = 0; sl < NMH_SLOTS; sl++)
+        for (uint64_t p = 0; p < pages; p++) fGsm[at + (uint64_t)sl * pages + p] = 0;
+    wr(kGfxFlshCntl, 1);
+    fHyImportMapped = false;
+}
+
 // Bring the plane home and clear every graphics-table entry this driver mapped, so a warm reboot does not inherit
 // stale PTEs and gradually exhaust the uniform free runs that hybridSetup looks for.
 void NMIntelFB::hybridClearMapped()
@@ -1276,14 +1290,7 @@ void NMIntelFB::hybridClearMapped()
         if (!nmh_own_may_free(&fOwn)) return;
         ownRelease();
     }
-    if (fHyImportMapped) {
-        const uint64_t pages = fRing.slot_bytes / NMH_PAGE;
-        const uint64_t at = fRing.base / NMH_PAGE;
-        for (unsigned sl = 0; sl < NMH_SLOTS; sl++)
-            for (uint64_t p = 0; p < pages; p++) fGsm[at + (uint64_t)sl * pages + p] = 0;
-        wr(kGfxFlshCntl, 1);
-        fHyImportMapped = false;
-    }
+    hybridReleaseImports();
     nmh_ring_init(&fRing, 0, 0);
     fImportPendingAbs = 0;
     fHyReady = false;
@@ -1670,6 +1677,7 @@ bool NMIntelFB::hybridResetForMode()
         }
         ownRelease();
     }
+    hybridReleaseImports();
     nmh_ring_init(&fRing, 0, 0);
     fImportPendingAbs = 0;
     fHyReady = false; fHyBad = false; fHyImportMapped = false; fHyImportBad = false; fHyPitch = fHyHeight = 0; fBootModeW = fBootModeH = 0;
