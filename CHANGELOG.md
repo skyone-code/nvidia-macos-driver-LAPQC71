@@ -1,5 +1,24 @@
 # Changelog
 
+## 3.4.7 (LAPQC71 fork)
+
+### New
+- LAPQC71 混合输出面板驱动 `NMIntelFB.kext` 新增 PWM 背光切换：通过 eDP AUX 控制内屏背光，并新增 5 档缩放分辨率与硬件 VBL 中断。
+- 驱动包集成显卡遥测工具套件：`nvmtl-smi`、`nvidia-smi`、只读 `libnvidia-ml` 兼容库与 `nvmtl-hud.app`。
+- 混合显示模式支持 Gen9 零拷贝导入，并回收残留 GGTT 映射。
+- Turing（sm_75）硬件光追新增多级 BLAS 编码与完整命中返回字段（默认关闭，剩余功能继续补齐）。
+
+### Fixed
+- 混合显示模式开机等待约 60 秒：GFX0 改为无连接 IOFramebuffer 占位，GPUWrangler 不再等待 iGPU 发布。
+- RTD3 电源资源不再要求手工指定路径：自动读取 GPU 的 `_PR3`，读不到时使用同节点 PowerResource。
+- 混合显示模式的内屏输出画面与合成异常：完善 DMA 扫描输出、表面共享与 AGDC 初始化。
+- 更新驱动时 per-app 图形配置键可能丢失：保留带点号和连字符的应用键。
+
+### Changed
+- 安装与卸载流程纳入遥测工具，并在回滚时恢复旧工具与配置。
+- `NMIntelFB.kext`、遥测工具、3.4.7 版本号与 NVK 布局校验同步进包；全部版本化组件与 `VERSION` 统一为 3.4.7。
+
+
 ## 3.4.6 (LAPQC71 fork)
 
 ### New

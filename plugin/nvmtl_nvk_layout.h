@@ -12,7 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define NVMTL_NVK_LAYOUT_UUID "3F559AB6-71DA-3E39-8A17-C9F7DE818DA9"   /* 3.4.6 libvulkan_nouveau.dylib (Mesa/NVK 26.3.2, 620-header build + #682 private stubs, measured 2026-12-19) */
+#define NVMTL_NVK_LAYOUT_UUID "33B918BF-A85D-35CF-9EEF-619BA0520042"   /* 3.4.7 libvulkan_nouveau.dylib (Mesa/NVK 26.3.2, 620-header build + #682 private stubs; offsets unchanged from the 3.4.6 measured build, 2026-12-23) */
 enum {
     NVK_L_VIEW_PLANE_COUNT = 161, NVK_L_VIEW_SAMPLED_DESC = 168, NVK_L_VIEW_SAMPLED_INDEX = 200, NVK_L_VIEW_STORAGE_DESC = 204, NVK_L_VIEW_STORAGE_INDEX = 236, NVK_L_VIEW_SIZE = 392,
     NVK_L_DEV_IMAGES = 28648, NVK_L_TABLE_DESC_SIZE = 392, NVK_L_TABLE_ALLOC = 396,
