@@ -3,6 +3,7 @@
 ## 3.4.8 (LAPQC71 fork)
 
 ### New
+- Metal 路径性能与稳定性更新：链接器/降低器返回的 AIR 文本复用预计算哈希，避免重复 dispatch 重哈希整模块；WindowServer 的小尺寸 optimal 图像默认共享 VRAM 块，并保持其他进程的显式开关；release 构建跳过 MPS 卷积回退路径的诊断格式化。
 - 控制面板 3D 覆盖项：`NVMTL_VSYNC`（app/on/off，设置 `CAMetalDrawable.layer.displaySyncEnabled`）、`NVMTL_ANISOTROPY`（app/off/2x/4x/8x/16x，按设备上限裁剪）、`NVMTL_TEXTURE_FILTER`（app/nearest/bilinear/trilinear，nearest 同时关闭各向异性过滤）、`NVMTL_AA`（app/off，把 MSAA 纹理与管线降为单采样，并在 pass 结束后把颜色/深度解析附件拷贝到应用指定的 resolve 纹理）。四项已加入 `tools/nullmoth_settings.py` 目录与 per-app 配置键，新增 `tools/test_3d_overrides.c` 主机测试。
 - Vulkan for apps 的通用路径可用：发行包内置 Khronos Vulkan-Loader 1.4.367，`vulkan-for-apps.sh --install --with-loader` 默认安装包内 loader 并生成 API 1.4 的 NVK ICD manifest；`VK_EXT_metal_surface` 经 Khronos loader → NVK ICD 的窗口创建、swapchain 与 5 帧呈现探针已在 RTX 2070 SUPER 上通过。
 - NVEncVT 支持 macOS 26 的 VBR/VBV 码率控制属性：`VariableBitRate`、`VBVMaxBitRate`、`VBVBufferDuration`、`VBVInitialDelayPercentage`；VBR 峰值与 VBV 缓冲时长可配置，初始 CPB 填充按百分比生效，并按 VideoToolbox 规则拒绝与 `AverageBitRate`/`ConstantBitRate`/`DataRateLimits`/`EnableLowLatencyRateControl` 的冲突组合。
@@ -11,6 +12,7 @@
 - 混合显示内屏的每帧提交改为按 head 运行的异步事务：GPU 完成等待、DMA/零拷贝 import 与 present 不再占用 WindowServer 线程，新帧覆盖尚未处理的旧帧，并保留同步回退和 `debug.nmhybrid_async=0` 对照开关。
 
 ### Fixed
+- 256 MiB 小 BAR1 孔径下为 H.264 编码器多预留显存余量（孔径的四分之一，最低 16 MiB），避免桌面 surface 占满后录制报 RM 0x51；VRAM 图像池新建块在清零完成前不再发布到共享链表，消除并发首分配时写入被清零覆盖的竞态。
 - 内屏 PWM 亮度不再强制保留 5% 下限：亮度滑到最低档时 PWM duty 归零并关闭背光，屏幕完全熄灭，调高后恢复。
 - 混合显示内屏切换缩放分辨率时释放旧 import 槽位占用的 GGTT 表项，避免回切到原生分辨率后找不到连续空闲区而让零拷贝与 DMA 全部回退到 CPU 拷贝。
 - NVRM 620 底座在自动颜色格式下会优先选择硬件 YUV 4:2:0，导致 HDMI 采集卡等按 RGB 表面扫描的接收端把画面纵向压缩/重复成条。现在模式设置先显式验证 RGB（保留 HDR/指定位深请求，其次 RGB 8bpc），只有 RGB 8bpc 也无法成立时才回退硬件 YUV 4:2:0；显式 `nvfbformat=0` 仍严格按 RGB 处理。
