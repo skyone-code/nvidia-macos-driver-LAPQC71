@@ -365,6 +365,42 @@ dual-geometry BLAS returns the correct geometry index for both geometry 0 and ge
 Known limits: the raw triangle block carries a 12-bit triangle index per geometry (4096 primitives per geometry);
 compressed leaves, indexed/stride/non-opaque/firstVertex geometry, AABB/OMM, compaction and update remain unimplemented.
 
+### SM75 remaining gaps: code audit (2026-12-24, no card run)
+
+The encoder consumes the common BVH IR (`vk_ir_triangle_node`), so indexed triangles, vertex stride, `firstVertex` and
+the opaque geometry flag are already resolved before `ttu-sm75-rt.patch`: `triangle_id` is the primitive index inside
+the geometry (0-based) and `geometry_id_and_flags` carries the geometry index plus its flags. The lowering already
+classifies ray flags, force-opaque/force-no-opaque, cull/facing and `SkipTriangles`, and reports non-opaque
+triangles through the "ask again from just past the hit" loop (only the bit-identical-distance tie is lost). Those
+items do not need a new hardware format; they need a probe matrix to confirm the flags on the card.
+
+The real missing pieces and their exact code causes:
+
+1. **More than 4096 triangles in one geometry.** `ttu-sm75-rt.patch` writes the raw block as
+   `0x80000000 | ((geom & 0xFFFF) << 12) | (triangle_id & 0xFFF)`; both ids are truncated. The geometry table has one
+   8-byte entry per logical geometry and is filled only when `triangle_id == 0`, while the lowering reads `prim`
+   straight from the hardware word and uses `geom` as the returned geometry index. Proposed split: turn every logical
+   geometry with `n > 4096` triangles into `ceil(n / 4096)` hardware sub-geometries; extend
+   `nvk_hwrt_geometry` with `logical_geometry` and `primitive_base`; allocate `sum(ceil(n / 4096))` table entries; the
+   encoder emits the sub-geometry index as the hardware `geom`, `triangle_id & 0xFFF` as the low primitive, and fills
+   the table from the first primitive of each sub-geometry; the lowering adds `primitive_base` to `prim` and returns
+   `logical_geometry`. This is host-testable in `hwrt_ref.c` before any card run; the 16-bit hardware geometry field
+   still caps the number of sub-geometries at 65536.
+2. **Hardware AABB/OMM.** No verified raw box leaf format exists on SM75. The black-box extent sweeps above never
+   produced a nonzero child box; the current lowering therefore runs the software box walk after the hardware
+   triangle asks (`has_procedural`). Do not guess a box leaf into the encoder: the next step is a vendor-driver dump
+   from Windows (the open item in the P3 list) or a targeted `poke_box` probe.
+3. **Compressed/fast-build variants.** The SM75 encoder always writes the measured uncompressed one-triangle-per-128-B
+   block with a fixed header (`0x7` fast-trace flags); compressed leaf encoding and non-fast-build layouts remain
+   unmeasured. Compaction/update are not advertised by NVK for software structures either; copy relocation remains
+   the only supported transform.
+4. **Candidate/any-hit parity probe.** Even though the lowering's classification is CPU-tested, the hardware-facing
+   boundary combinations (geometry opaque vs instance force flags, cull front/back, skip triangles, terminate) should
+   be run as one probe matrix once a card run is allowed, with `NVK_HWRT_QUERY=1` and the software answer compared
+   ray by ray.
+
+No clock or driver-setting change is required for item 1; it is a pure encoder/lowering/table-size change.
+
 ## Checks that run without a card
 
 ```
