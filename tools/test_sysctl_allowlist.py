@@ -32,7 +32,10 @@ WRITABLE = {"nvrmfb_backlight_restore", "nvaccel_igpu", "nvaccel_iop", "nvaccelf
             # Reviewed 3.1 (this fork): the scan-out colour-strip probe. An on/off integer read only as zero/non-zero; it
             # paints into this GPU's own scan-out destination every 8th copy, so it cannot reach another process's memory,
             # and it is root-only like every other switch here.
-            "nvaccel_bars"}
+            "nvaccel_bars",
+            # Reviewed 3.4.8: hybrid scan-out async switch (0/1, root-only), and the live HDR10 / 10-bit /
+            # VRR / integer-scale display switches (handler accepts only 0/1, root-only).
+            "nmhybrid_async", "nvrmfb_hdr", "nvrmfb_tenbit", "nvrmfb_vrr", "nvrmfb_intscale"}
 # Read-only diagnostics that print physical addresses or memory: registered only with boot-arg nvrmdiag=1, root only.
 PHYSICAL = {"nvrm_watchpage", "nvrm_physmap", "nvrm_pvsentinel", "nvrm_winwhy", "nvrm_pvchain", "nvrm_winraw"}
 DECL = re.compile(r"SYSCTL_(?:INT|UINT|QUAD|PROC|STRING|OPAQUE|LONG|ULONG)\s*\(\s*_debug\s*,\s*OID_AUTO\s*,\s*(\w+)\s*,(.*?)\)\s*;", re.S)

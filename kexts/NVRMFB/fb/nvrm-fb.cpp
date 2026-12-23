@@ -656,7 +656,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     static bool vrrAllowed();
     IOReturn setVrr(bool on);
     friend void nvrmfbColorChanged(bool needsModeset);   // a debug.nvrmfb_color_* sysctl changed: apply to every lit head
-    friend void nvrmfbDisplayChanged(int which);         // a debug.nvrmfb_{hdr,tenbit,vrr} sysctl changed: re-advertise
+    friend void nvrmfbDisplayChanged(int which);         // a debug.nvrmfb_{hdr,tenbit,vrr,intscale} sysctl changed: re-advertise
     bool applyVibrance();
     void republishDisplaySetting(int which);
     NVRMBacklightHandler *fBacklight = nullptr;   // the panel's brightness control, see NVRMBacklightHandler
@@ -5569,7 +5569,7 @@ static int nvrmfbDisplaySysctl SYSCTL_HANDLER_ARGS
     if (v != 0 && v != 1) return EINVAL;
     if (v == *(int *)arg1) return 0;
     *(int *)arg1 = v;
-    nvrmfbDisplayChanged(arg2);   // 0 HDR10, 1 10-bit scanout, 2 variable refresh
+    nvrmfbDisplayChanged(arg2);   // 0 HDR10, 1 10-bit scanout, 2 variable refresh, 3 integer scaling
     return 0;
 }
 SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_hdr, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gHdrOn, 0, nvrmfbDisplaySysctl, "I", "HDR10 offered on PQ displays: 0 off, 1 on");
