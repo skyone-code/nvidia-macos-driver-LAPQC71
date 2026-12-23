@@ -2868,10 +2868,22 @@ id nvmtl_tile_compute_pipeline(NVMTLRenderPipelineState *tp, uint32_t tw, uint32
         // the function's constant values apply to the rewritten kernel exactly as they would to the original
         NSDictionary *fcs = tp->_tileFn->_fc; const size_t nfc = fcs.count;
         uint32_t *fidx = calloc(nfc ? nfc : 1, sizeof *fidx), *fsz = calloc(nfc ? nfc : 1, sizeof *fsz); uint8_t **fpay = calloc(nfc ? nfc : 1, sizeof *fpay);
+        if (!fidx || !fsz || !fpay) {
+            free(fidx); free(fsz); free(fpay);
+            if (why) *why = @"out of memory while collecting the tile function's constant values";
+            return nil;
+        }
         size_t nf = 0;
         for (NSString *key in fcs) {
             NSArray *bytes = fcs[key]; if (![bytes isKindOfClass:[NSArray class]] || !bytes.count || bytes.count > 64) continue;
-            uint8_t *b = malloc(bytes.count); for (NSUInteger j = 0; j < bytes.count; j++) b[j] = (uint8_t)[bytes[j] unsignedIntValue];
+            uint8_t *b = malloc(bytes.count);
+            if (!b) {
+                for (size_t j = 0; j < nf; j++) free(fpay[j]);
+                free(fidx); free(fsz); free(fpay);
+                if (why) *why = @"out of memory while collecting the tile function's constant values";
+                return nil;
+            }
+            for (NSUInteger j = 0; j < bytes.count; j++) b[j] = (uint8_t)[bytes[j] unsignedIntValue];
             fidx[nf] = (uint32_t)key.integerValue; fsz[nf] = (uint32_t)bytes.count; fpay[nf] = b; nf++;
         }
         NSData *spv = text ? nvmtl_translate_with_fc(text, @"kernel", fidx, fsz, (const uint8_t *const *)fpay, nf, &w) : nil;
