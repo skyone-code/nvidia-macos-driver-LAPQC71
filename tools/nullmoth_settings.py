@@ -75,7 +75,7 @@ CATALOG = [
       "With more than one card: 0 is the primary, 1 the second and so on (up to 7), for every application (1) or per application (Game=1,*=0).",
       effect="relaunch the application"),
     S("app-profiles", "Performance", "Built-in per-application profiles", "conf", "NVMTL_APP_PROFILE", "bool",
-      "On by default; off turns every shipped per-application profile off.", effect="relaunch the application"),
+      "On by default; off turns every per-application profile off (built-in and user-defined).", effect="relaunch the application"),
     S("local-map-sysmem", "Performance", "Keep CPU-written memory in system RAM", "conf", "NVK_LOCAL_MAP_SYSMEM", "bool",
       "On by default for stability; off places it in video memory (faster in some games, unsafe for the desktop).", effect="restart"),
     S("vsync", "3D", "Vertical sync", "conf", "NVMTL_VSYNC", "enum",
@@ -195,6 +195,16 @@ def conf_get(text, key):
         elif inside and l.split("=", 1)[0] == key: val = l.split("=", 1)[1]
     return val
 
+def conf_file_get(text, key):
+    """The last value for `key` anywhere in the conf, the same view the plugin gets (shipped lines and user block)."""
+    val = None
+    for l in text.split("\n"):
+        s = l.strip()
+        if not s or s.startswith("#") or "=" not in s: continue
+        k, v = s.split("=", 1)
+        if k.strip() == key: val = v.strip()
+    return val
+
 # ---- user-defined per-application settings (NVMTL_APP_BUNDLE_* / NVMTL_APP_EXE_* in the user's block) ----
 def parse_selector(text):
     if text.startswith("bundle:"): kind, sel = "BUNDLE", text[7:]
@@ -311,6 +321,8 @@ def profile_command(argv):
     pos = [a for a in argv[2:] if a != "--apply"]
     apply = "--apply" in argv
     conf = read_conf()
+    if conf_file_get(conf, "NVMTL_APP_PROFILE") == "0":
+        print("warning: NVMTL_APP_PROFILE=0 is set; per-application profiles stay off until `set app-profiles on --apply`", file=sys.stderr)
     try:
         if cmd == "profiles":
             rows = profile_list(conf)
@@ -404,6 +416,10 @@ def selftest():
     c2 = conf_set(c1, "NVMTL_FPS_LIMIT", "90")
     arm("changing it again replaces the line inside the block", c2.count("NVMTL_FPS_LIMIT") == 1 and "NVMTL_FPS_LIMIT=90" in c2 and conf_get(c2, "NVMTL_FPS_LIMIT") == "90")
     arm("a shipped line with the same key outside the block is never edited", conf_set("NVMTL_FPS_LIMIT=30\n", "NVMTL_FPS_LIMIT", "60").startswith("NVMTL_FPS_LIMIT=30\n"))
+    arm("the all-lines conf reader sees app-profiles=0 whether it is shipped or in the user block",
+        conf_file_get("NVMTL_APP_PROFILE=1\n" + BLOCK_START + "\nNVMTL_APP_PROFILE=0\n" + BLOCK_END + "\n", "NVMTL_APP_PROFILE") == "0"
+        and conf_file_get("NVMTL_APP_PROFILE=0\n", "NVMTL_APP_PROFILE") == "0"
+        and conf_file_get("", "NVMTL_APP_PROFILE") is None)
     arm("removing the last setting removes the empty block", conf_set(c2, "NVMTL_FPS_LIMIT", None) == conf)
     arm("every line this tool writes passes the installer's keep rule",
         all(KEPT.match("%s=%s" % (s["key"], normalize(s, v))) for s, v in [(BY_ID["fps-limit"], "Game=60,*=0"), (BY_ID["app-profiles"], "off"), (BY_ID["local-map-sysmem"], "on")]))
