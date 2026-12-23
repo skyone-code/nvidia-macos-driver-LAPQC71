@@ -337,6 +337,30 @@ Additional Turing TLAS findings from the same run:
 - `putu8` and dynamic-offset `put64` writes on the root complet triggered a truncated-address TTU fault
   (`0x025d0000`); using `put32` (and splitting 64-bit pointers into two 32-bit stores) avoids it.
 
+### Turing (SM75) full hardware RT path
+
+`nvk/hwrt/ttu-sm75-rt.patch` (applied after the standard HWRt chain) makes the SM75 TTU query encoding
+unconditional and completes the Turing hardware path; the probe-only environment switches
+(`NVK_HWRT_TTU_OPEN_ONLY`, `NVK_HWRT_TTU_SM75_FULL`, `NVK_HWRT_TTU_RAW_HIT`, `ROOT_HI/ROOT_ADD`, `FUSE/STORE/LOAD/SWAP`)
+are removed.
+
+- Acceleration-structure memory gets a dedicated low VA alias (< 4 GiB) while ordinary allocations stay above the
+  SM shared/local windows at `[4 GiB, 8 GiB)`: the client VAS starts at `0x100000`, fixed aliases start at
+  `0x10000000`, and normal allocations use `rangeLo = 0x200000000`.
+- TLAS completion trees (`mode 0xa0`) and BLAS completion trees are multi-level. A BLAS leaf completion (`mode 0x60`)
+  holds up to 10 slots x 7 raw 128 B triangle blocks (70 triangles); larger BLASs use a `mode 0x40` root and
+  `mode 0x60` child completions. Child back-pointers are `w20 = parent_slot << 28` and `w24 = parent_index - index`.
+- Raw triangle blocks encode `0x78 = 0x80000000 | (geometry_index << 12) | triangle_index_in_geometry`; geometry
+  tables are emitted per geometry. Returned fields (`t`, primitive, instance, geometry, custom index, SBT offset,
+  front face, barycentrics, object-space ray and object/world matrices) are read through the normal lowering path.
+
+Verified on RTX 2070 Super Max-Q (TU106, SM75): single-instance n64/n70/n71/n128/n512/n1024 BLASs pass;
+multi-instance (12 instances, non-trivial transforms, custom/SBT fields) with multi-level BLAS returns full fields;
+dual-geometry BLAS returns the correct geometry index for both geometry 0 and geometry 1.
+
+Known limits: the raw triangle block carries a 12-bit triangle index per geometry (4096 primitives per geometry);
+compressed leaves, indexed/stride/non-opaque/firstVertex geometry, AABB/OMM, compaction and update remain unimplemented.
+
 ## Checks that run without a card
 
 ```
