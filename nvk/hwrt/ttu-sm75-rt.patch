@@ -63,7 +63,7 @@
              // P2R => CoupledAlu,
 --- a/src/nouveau/vulkan/bvh/encode_ttu.comp
 +++ b/src/nouveau/vulkan/bvh/encode_ttu.comp
-@@ -59,184 +59,488 @@
+@@ -59,7 +59,38 @@
     put32(base, off, floatBitsToUint(v));
  }
  
@@ -102,27 +102,16 @@
  main()
  {
     uint32_t gid = gl_GlobalInvocationID.x;
--   /* mode 1 runs on a finished structure, so it reads where the appendix is from the structure itself */
--   uint32_t hw_offset = args.mode == 1u ? DEREF(REF(nvk_bvh_header)(args.output_bvh)).hw_offset : args.hw_offset;
-+   uint32_t hw_offset = args.hw_offset;
-    uint64_t app_addr = OFFSET(args.output_bvh, hw_offset);
+@@ -69,174 +100,461 @@
     uint64_t hw = OFFSET(app_addr, NVK_HWRT_STRUCT_OFFSET);
-+   uint32_t leaf_count = args.leaf_node_count;
-+   bool tlas = args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
-+   bool triangles = args.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-+   bool fast_build = triangles && (args.build_flags & 0x8u) != 0u;
-+   const uint32_t root_off = 0x80u;
-+   const uint32_t leaves_off = 0x100u;
-+   uint64_t root = OFFSET(hw, root_off);
-+   uint64_t leaves = OFFSET(hw, leaves_off);
  
--   if (args.mode == 1u) {
+    if (args.mode == 1u) {
 -      if (gid == 0u && hw_offset != 0u)
 -         put64(hw, NVK_HWL_OFF_SELF, hw);
-+   if (gid != 0u)
++      /* Every reference in the Turing layout is relative to the structure base; there is no self address to rewrite. */
        return;
--   }
--   if (args.mode == 2u) {
+    }
+    if (args.mode == 2u) {
 -      /* clear the appendix before the pass: the top level ORs into it */
 -      if (gid == 0u) {
 -         REF(nvk_hwrt_appendix) a = REF(nvk_hwrt_appendix)(app_addr);
@@ -134,29 +123,15 @@
 -         DEREF(a).has_procedural = 0u;
 -         DEREF(a).curve_table_offset = 0u;
 -         DEREF(a).curve_geometry_count = 0u;
-+
-+   /* One hardware geometry holds at most 4096 triangles: the 12-bit primitive field is low 12 bits of triangle_id
-+    * and the hardware geometry id is a dense index over the sub-geometries of all logical geometries. */
-+   uint32_t geometry_entries = 0u;
-+   if (triangles && leaf_count > 0u) {
-+      uint32_t cur_geom = 0xffffffffu, cur_count = 0u, cur_sub_base = 0u;
-+      for (uint32_t i = 0u; i < leaf_count; i++) {
-+         vk_ir_triangle_node s = DEREF(REF(vk_ir_triangle_node)(OFFSET(args.intermediate_bvh, i * SIZEOF(vk_ir_triangle_node))));
-+         uint32_t geom = s.geometry_id_and_flags & 0xffffffu;
-+         if (geom != cur_geom) {
-+            if (cur_geom != 0xffffffffu)
-+               cur_sub_base += (cur_count + 4095u) / 4096u;
-+            cur_geom = geom;
-+            cur_count = 0u;
-+         }
-+         cur_count = max(cur_count, s.triangle_id + 1u);
-       }
--      return;
-+      if (cur_geom != 0xffffffffu)
-+         geometry_entries = cur_sub_base + (cur_count + 4095u) / 4096u;
+-      }
++      /* clear the appendix before the build pass */
++      if (gid == 0u)
++         for (uint32_t i = 0u; i < 8u; i++)
++            put32(app_addr, i * 4u, 0u);
+       return;
     }
  
--   uint32_t leaf_count = args.leaf_node_count;
+    uint32_t leaf_count = args.leaf_node_count;
 -   uint32_t ir_leaf_size;
 -   uint32_t out_leaf_size;
 -   uint32_t leaf_type;
@@ -177,31 +152,19 @@
 -      leaf_type = nvk_bvh_node_instance;
 -      break;
 -   }
-+   /* appendix */
-+   put32(app_addr, 0, NVK_HWRT_APPENDIX_MAGIC);
-+   put32(app_addr, 4, NVK_HWRT_LAYOUT_PROVISIONAL);
-+   put32(app_addr, 8, args.hw_size);
-+   put32(app_addr, 12, tlas ? 0u : args.geometry_table_offset);
-+   put32(app_addr, 16, tlas ? 0u : (triangles ? geometry_entries : args.geometry_count));
-+   put32(app_addr, 20, 0u);
-+   put32(app_addr, 24, 0u);
-+   put32(app_addr, 28, 0u);
++   bool tlas = args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
++   bool triangles = args.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
++   bool fast_build = triangles && (args.build_flags & 0x8u) != 0u;
++   const uint32_t root_off = 0x80u;
++   const uint32_t leaves_off = 0x100u;
++   uint64_t root = OFFSET(hw, root_off);
++   uint64_t leaves = OFFSET(hw, leaves_off);
  
 -   uint32_t internal_count = max(DEREF(args.header).ir_internal_node_count, 1u);
 -   uint32_t leaves_base = NVK_HWL_HEADER_SIZE + internal_count * NVK_HWL_NODE_SIZE;
 -   uint32_t root_offset = leaf_count * ir_leaf_size;
-+   /* vendor-like header */
-+   for (uint32_t i = 0; i < 32u; i++)
-+      put32(hw, i * 4u, 0u);
-+   put32(hw, 0, tlas ? 0x00080003u : 0x00100003u);
-+   put32(hw, 4, 5u);
-+   put32(hw, 8, args.hw_size);
-+   put32(hw, 0x20, root_off);
-+   put32(hw, 0x24, 0u);
-+   put32(hw, 0x58, tlas ? 1u : 0u);
-+   put32(hw, 0x60, leaf_count);
-+   put32(hw, 0xd0, uint32_t(hw));
-+   put32(hw, 0xd4, uint32_t(hw >> 32u));
++   if (gid != 0u)
++      return;
  
 -   if (gid < leaf_count) {
 -      VOID_REF src = OFFSET(args.intermediate_bvh, gid * ir_leaf_size);
@@ -221,6 +184,55 @@
 -            put32(entry, 0, s.geometry_id_and_flags);
 -            put32(entry, 4, gid);
 -            put32(entry, 8, 0u);
++   /* One hardware geometry holds at most 4096 triangles: the 12-bit primitive field is low 12 bits of triangle_id
++    * and the hardware geometry id is a dense index over the sub-geometries of all logical geometries. */
++   uint32_t geometry_entries = 0u;
++   if (triangles && leaf_count > 0u) {
++      uint32_t cur_geom = 0xffffffffu, cur_count = 0u, cur_sub_base = 0u;
++      for (uint32_t i = 0u; i < leaf_count; i++) {
++         vk_ir_triangle_node s = DEREF(REF(vk_ir_triangle_node)(OFFSET(args.intermediate_bvh, i * SIZEOF(vk_ir_triangle_node))));
++         uint32_t geom = s.geometry_id_and_flags & 0xffffffu;
++         if (geom != cur_geom) {
++            if (cur_geom != 0xffffffffu)
++               cur_sub_base += (cur_count + 4095u) / 4096u;
++            cur_geom = geom;
++            cur_count = 0u;
+          }
+-         break;
++         cur_count = max(cur_count, s.triangle_id + 1u);
+       }
+-      case VK_GEOMETRY_TYPE_AABBS_KHR: {
+-         vk_ir_aabb_node s = DEREF(REF(vk_ir_aabb_node)(src));
+-         for (uint32_t j = 0; j < 3; j++) {
+-            putf(dst, j * 4, s.base.aabb.min[j]);
+-            putf(dst, 12 + j * 4, s.base.aabb.max[j]);
++      if (cur_geom != 0xffffffffu)
++         geometry_entries = cur_sub_base + (cur_count + 4095u) / 4096u;
++   }
++
++   /* appendix */
++   put32(app_addr, 0, NVK_HWRT_APPENDIX_MAGIC);
++   put32(app_addr, 4, NVK_HWRT_LAYOUT_PROVISIONAL);
++   put32(app_addr, 8, args.hw_size);
++   put32(app_addr, 12, tlas ? 0u : args.geometry_table_offset);
++   put32(app_addr, 16, tlas ? 0u : (triangles ? geometry_entries : args.geometry_count));
++   put32(app_addr, 20, 0u);
++   put32(app_addr, 24, 0u);
++   put32(app_addr, 28, 0u);
++
++   /* vendor-like header */
++   for (uint32_t i = 0; i < 32u; i++)
++      put32(hw, i * 4u, 0u);
++   put32(hw, 0, tlas ? 0x00080003u : 0x00100003u);
++   put32(hw, 4, 5u);
++   put32(hw, 8, args.hw_size);
++   put32(hw, 0x20, root_off);
++   put32(hw, 0x24, 0u);
++   put32(hw, 0x58, tlas ? 1u : 0u);
++   put32(hw, 0x60, leaf_count);
++   put32(hw, 0xd0, uint32_t(hw));
++   put32(hw, 0xd4, uint32_t(hw >> 32u));
++
 +   if (triangles) {
 +      if (leaf_count == 0u)
 +         return;
@@ -233,37 +245,6 @@
 +            mn[0] = min(mn[0], p.x); mx[0] = max(mx[0], p.x);
 +            mn[1] = min(mn[1], p.y); mx[1] = max(mx[1], p.y);
 +            mn[2] = min(mn[2], p.z); mx[2] = max(mx[2], p.z);
-          }
--         break;
-       }
--      case VK_GEOMETRY_TYPE_AABBS_KHR: {
--         vk_ir_aabb_node s = DEREF(REF(vk_ir_aabb_node)(src));
--         for (uint32_t j = 0; j < 3; j++) {
--            putf(dst, j * 4, s.base.aabb.min[j]);
--            putf(dst, 12 + j * 4, s.base.aabb.max[j]);
-+      /* Completion tree: a leaf completion (mode 0x60) holds at most 10 slots x 7
-+       * raw triangle blocks = 70 triangles. Larger BLASs get a mode 0x40 internal
-+       * root whose 10 child completions follow it contiguously. */
-+      uint st[2048];
-+      uint cn[2048];
-+      uint first[2048];
-+      uint par[2048];
-+      uint pslot[2048];
-+      uint head = 0u, tail = 1u;
-+      st[0] = 0u; cn[0] = leaf_count; par[0] = 0u; pslot[0] = 0u;
-+      while (head < tail) {
-+         uint idx = head++;
-+         uint c = cn[idx];
-+         if (c > 70u) {
-+            first[idx] = tail;
-+            uint base = c / 10u, rem = c % 10u, cur = st[idx];
-+            for (uint k = 0u; k < 10u; k++) {
-+               uint cc = base + (k < rem ? 1u : 0u);
-+               st[tail] = cur; cn[tail] = cc; par[tail] = idx; pslot[tail] = k;
-+               tail++; cur += cc;
-+            }
-+         } else {
-+            first[idx] = 0xffffffffu;
           }
 -         put32(dst, 24, s.primitive_id);
 -         put32(dst, 28, s.geometry_id_and_flags);
@@ -287,7 +268,40 @@
 -                        DEREF(REF(nvk_hwrt_appendix)(blas_app)).has_procedural & 1u);
 -            } else {
 -               missing = 2u;
--            }
++      /* Completion tree: a leaf completion (mode 0x60) holds at most 10 slots x 7
++       * raw triangle blocks = 70 triangles. Larger BLASs get a mode 0x40 internal
++       * root whose 10 child completions follow it contiguously. */
++      uint st[2048];
++      uint cn[2048];
++      uint first[2048];
++      uint par[2048];
++      uint pslot[2048];
++      uint head = 0u, tail = 1u;
++      st[0] = 0u; cn[0] = leaf_count; par[0] = 0u; pslot[0] = 0u;
++      while (head < tail) {
++         uint idx = head++;
++         uint c = cn[idx];
++         if (c > 70u) {
++            first[idx] = tail;
++            uint base = c / 10u, rem = c % 10u, cur = st[idx];
++            for (uint k = 0u; k < 10u; k++) {
++               uint cc = base + (k < rem ? 1u : 0u);
++               st[tail] = cur; cn[tail] = cc; par[tail] = idx; pslot[tail] = k;
++               tail++; cur += cc;
+             }
++         } else {
++            first[idx] = 0xffffffffu;
+          }
+-         if (missing != 0u)
+-            atomicOr(DEREF(REF(nvk_hwrt_appendix)(app_addr)).has_procedural, missing);
+-         put64(dst, NVK_HWL_INST_ROOT, root);
+-         put32(dst, NVK_HWL_INST_MASK, s.custom_instance_and_mask >> 24);
+-         put32(dst, NVK_HWL_INST_INDEX, gid);
+-         put32(dst, NVK_HWL_INST_SBT, s.sbt_offset_and_flags & 0xFFFFFFu);
+-         put32(dst, NVK_HWL_INST_CUSTOM, s.custom_instance_and_mask & 0xFFFFFFu);
+-         put32(dst, NVK_HWL_INST_FLAGS, s.sbt_offset_and_flags >> 24);
+-         break;
+       }
 +      uint ncomp = tail; put32(hw, 0x58, ncomp);
 +      uint leaves_off = 0x80u + ncomp * 0x80u;
 +      uint leaf_st[2048];
@@ -309,24 +323,7 @@
 +         } else {
 +            for (uint k = 0u; k < 10u; k++)
 +               stack[++top] = int(first[idx] + (9u - k));
-          }
--         if (missing != 0u)
--            atomicOr(DEREF(REF(nvk_hwrt_appendix)(app_addr)).has_procedural, missing);
--         put64(dst, NVK_HWL_INST_ROOT, root);
--         put32(dst, NVK_HWL_INST_MASK, s.custom_instance_and_mask >> 24);
--         put32(dst, NVK_HWL_INST_INDEX, gid);
--         put32(dst, NVK_HWL_INST_SBT, s.sbt_offset_and_flags & 0xFFFFFFu);
--         put32(dst, NVK_HWL_INST_CUSTOM, s.custom_instance_and_mask & 0xFFFFFFu);
--         put32(dst, NVK_HWL_INST_FLAGS, s.sbt_offset_and_flags >> 24);
--         break;
-       }
-+      if (fast_build) {
-+         put32(hw, 0x10, leaves_off);
-+         put32(hw, 0x68, blk_cur);
-+         put32(hw, 0x6c, blk_cur);
-+         put32(hw, 0x74, leaf_count);
-+         put32(hw, 0x78, 1u);
-+         put32(hw, 0x7c, 1u);
++         }
        }
 -   }
 -
@@ -347,7 +344,14 @@
 -            putf(dst, slot + k * 4, uintBitsToFloat(0x7fc00000u));
 -         put32(dst, slot + 24, NVK_BVH_INVALID_NODE);
 -         continue;
--      }
++      if (fast_build) {
++         put32(hw, 0x10, leaves_off);
++         put32(hw, 0x68, blk_cur);
++         put32(hw, 0x6c, blk_cur);
++         put32(hw, 0x74, leaf_count);
++         put32(hw, 0x78, 1u);
++         put32(hw, 0x7c, 1u);
+       }
 -      uint32_t child_offset = child & ~3u;
 -      vk_aabb aabb = DEREF(REF(vk_ir_node)(OFFSET(args.intermediate_bvh, child_offset))).aabb;
 -      /* the same watertight growth encode.comp applies */
@@ -711,7 +715,7 @@
  }
 --- a/src/nouveau/vulkan/nvk_acceleration_structure.c
 +++ b/src/nouveau/vulkan/nvk_acceleration_structure.c
-@@ -20,6 +20,9 @@
+@@ -20,10 +20,14 @@
  #include <stdlib.h>
  
  #include "nvk_bvh.h"
@@ -721,10 +725,17 @@
  #include "nvk_cmd_buffer.h"
  #include "nvk_device.h"
  #include "nvk_entrypoints.h"
-@@ -80,6 +83,89 @@
-    return on;
- }
+ #include "nvk_physical_device.h"
++#include "nvk_query_pool.h"
+ #include "nvk_shader.h"
  
+ #include "vk_acceleration_structure.h"
+@@ -78,6 +82,89 @@
+       on = e && e[0] != '\0' && e[0] != '0';
+    }
+    return on;
++}
++
 +static VkResult
 +nvk_hwrt_as_low_va(struct nvk_device *dev, struct nvk_device_memory *mem,
 +                   uint64_t *addr_out)
@@ -806,12 +817,10 @@
 +
 +   *pAccelerationStructure = vk_acceleration_structure_to_handle(accel_struct);
 +   return VK_SUCCESS;
-+}
-+
+ }
+ 
  static void
- nvk_get_leaf_node_size(VkGeometryTypeKHR geometry_type, uint32_t *ir_leaf_node_size,
-                        uint32_t *output_leaf_node_size)
-@@ -128,18 +214,50 @@
+@@ -128,18 +215,50 @@
     uint64_t total;                   /* the whole acceleration structure */
  };
  
@@ -868,7 +877,7 @@
     p.geometry_table_offset = NVK_HWRT_STRUCT_OFFSET + p.hw_size;
     p.total = (uint64_t)p.hw_offset + p.geometry_table_offset + (uint64_t)p.geometry_count * sizeof(struct nvk_hwrt_geometry);
     return p;
-@@ -424,6 +542,7 @@
+@@ -424,6 +543,7 @@
              .geometry_count = place.geometry_count,
              .geometry_table_offset = place.geometry_table_offset,
              .mode = pass == 0 ? 2 : 0,
@@ -876,6 +885,33 @@
           };
           dev->vk.dispatch_table.CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args), &args);
           const uint32_t groups_x = pass == 0 ? 1 : DIV_ROUND_UP(MAX2(state->leaf_node_count, 1), 64);
+@@ -866,9 +986,23 @@
+                                                 VkQueryType queryType, VkQueryPool queryPool, uint32_t firstQuery)
+ {
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+-   /* Not built yet: compaction / serialization size queries need the query pool to carry these query types.
+-    * Said loudly rather than answered with a zero. */
+-   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
++   VK_FROM_HANDLE(nvk_query_pool, pool, queryPool);
++
++   if (queryType != VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR &&
++       queryType != VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR) {
++      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return;
++   }
++
++   for (uint32_t i = 0; i < accelerationStructureCount; i++) {
++      VK_FROM_HANDLE(vk_acceleration_structure, src, pAccelerationStructures[i]);
++      uint64_t value = queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR ?
++                             src->size :
++                             sizeof(struct vk_accel_struct_serialization_header) + src->size;
++      uint32_t one = 1;
++      nvk_cmd_write_buffer_cp(commandBuffer, nvk_query_report_addr(pool, firstQuery + i), &value, sizeof(value));
++      nvk_cmd_write_buffer_cp(commandBuffer, nvk_query_available_addr(pool, firstQuery + i), &one, sizeof(one));
++   }
+ }
+ 
+ /* Host commands: accelerationStructureHostCommands is not advertised, so a valid app never calls these. */
 --- a/src/nouveau/vulkan/nvk_buffer.c
 +++ b/src/nouveau/vulkan/nvk_buffer.c
 @@ -269,6 +269,9 @@
@@ -966,3 +1002,62 @@
  };
  
  #endif /* NVK_BVH_BUILD_INTERFACE_H */
+--- a/src/nouveau/vulkan/nvk_query_pool.c
++++ b/src/nouveau/vulkan/nvk_query_pool.c
+@@ -42,6 +42,8 @@
+    case VK_QUERY_TYPE_OCCLUSION:
+    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+    case VK_QUERY_TYPE_TIMESTAMP:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
+       return 1;
+ 
+    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+@@ -63,6 +65,8 @@
+    switch (vk_pool->query_type) {
+    case VK_QUERY_TYPE_OCCLUSION:
+    case VK_QUERY_TYPE_TIMESTAMP:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
+       break;
+ 
+    case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+@@ -218,7 +222,7 @@
+    return query * nvk_query_available_stride_B(pool);
+ }
+ 
+-static uint64_t
++uint64_t
+ nvk_query_available_addr(struct nvk_query_pool *pool, uint32_t query)
+ {
+    return pool->mem->va->addr + nvk_query_available_offset_B(pool, query);
+@@ -237,7 +241,7 @@
+    return pool->reports_start + query * pool->query_stride;
+ }
+ 
+-static uint64_t
++uint64_t
+ nvk_query_report_addr(struct nvk_query_pool *pool, uint32_t query)
+ {
+    return pool->mem->va->addr + nvk_query_report_offset_B(pool, query);
+@@ -285,7 +289,9 @@
+    case VK_QUERY_TYPE_OCCLUSION:
+    case VK_QUERY_TYPE_TIMESTAMP:
+    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+-   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
++   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR: {
+       for (uint32_t i = 0; i < num_queries; i++) {
+          uint64_t addr = nvk_query_available_addr(pool, first_index + i);
+ 
+--- a/src/nouveau/vulkan/nvk_query_pool.h
++++ b/src/nouveau/vulkan/nvk_query_pool.h
+@@ -51,4 +51,7 @@
+ VK_DEFINE_NONDISP_HANDLE_CASTS(nvk_query_pool, vk.base, VkQueryPool,
+                                VK_OBJECT_TYPE_QUERY_POOL)
+ 
++uint64_t nvk_query_available_addr(struct nvk_query_pool *pool, uint32_t query);
++uint64_t nvk_query_report_addr(struct nvk_query_pool *pool, uint32_t query);
++
+ #endif /* NVK_QUERY_POOL_H */

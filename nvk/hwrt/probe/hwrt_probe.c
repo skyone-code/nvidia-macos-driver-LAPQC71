@@ -8,6 +8,7 @@
  *   NVK_HWRT_QUERY=1 ./hwrt_probe <vulkan loader dylib> hwrt_probe.spv <case> [--dump <dir>] [--geom-opaque <mask>]
  *       [--inst-flags <vk flags>] [--confirm <0|1>] [--flags <hex,hex,...>]
  *       [--tmin <f>] [--tmax <f>] [--mirror <0|1>] [--copy-blas <0|1>] [--build-flags <hex>]
+ *       [--compact-query <0|1>] [--update <0|1>]
  *
  * <case>: A (one triangle), nNN (NN triangles in a strip, up to 8192), big (one triangle 100 times the others plus seven
  * small), gbig (two geometries: 4097 triangles in geometry 0, eight wide triangles in geometry 1 above them), layers (two
@@ -183,7 +184,7 @@ int main(int argc, char **argv)
    const char *dumpdir = NULL;
    uint32_t geom_opaque_mask = ~0u, inst_flags = 0, confirm = 1;
    float tmin = 0.f, tmax = 100.f;
-   int mirror = 0, copy_blas = 0;
+   int mirror = 0, copy_blas = 0, compact_query = 0, update = 0;
    uint32_t build_flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
    uint32_t flagsets[16] = { 0x01, 0x01 | 0x10, 0x01 | 0x20, 0x02 };
    int nflag_sets = 4;
@@ -197,6 +198,8 @@ int main(int argc, char **argv)
       else if (!strcmp(argv[i], "--mirror") && i + 1 < argc) mirror = atoi(argv[++i]);
       else if (!strcmp(argv[i], "--copy-blas") && i + 1 < argc) copy_blas = atoi(argv[++i]);
       else if (!strcmp(argv[i], "--build-flags") && i + 1 < argc) build_flags = (uint32_t)strtoul(argv[++i], NULL, 0);
+      else if (!strcmp(argv[i], "--compact-query") && i + 1 < argc) compact_query = atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--update") && i + 1 < argc) update = atoi(argv[++i]);
       else if (!strcmp(argv[i], "--flags") && i + 1 < argc) {
          char *arg = argv[++i]; nflag_sets = 0;
          for (char *tok = strtok(arg, ","); tok && nflag_sets < 16; tok = strtok(NULL, ","))
@@ -233,7 +236,8 @@ int main(int argc, char **argv)
    D(vkQueueWaitIdle); D(vkCreateAccelerationStructureKHR); D(vkGetAccelerationStructureBuildSizesKHR); D(vkCmdBuildAccelerationStructuresKHR);
    D(vkGetAccelerationStructureDeviceAddressKHR); D(vkCreateShaderModule); D(vkCreateDescriptorSetLayout); D(vkCreatePipelineLayout);
    D(vkCreateComputePipelines); D(vkCreateDescriptorPool); D(vkAllocateDescriptorSets); D(vkUpdateDescriptorSets); D(vkCmdBindPipeline);
-   D(vkCmdBindDescriptorSets); D(vkCmdPushConstants); D(vkCmdDispatch);
+   D(vkCmdBindDescriptorSets); D(vkCmdPushConstants); D(vkCmdDispatch); D(vkCreateQueryPool); D(vkGetQueryPoolResults);
+   D(vkCmdWriteAccelerationStructuresPropertiesKHR); D(vkCmdCopyAccelerationStructureKHR);
    vkGetDeviceQueue(dev, qfam, 0, &queue);
    VkCommandPool pool; VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qfam };
    CK(vkCreateCommandPool(dev, &pci, NULL, &pool));
@@ -261,6 +265,10 @@ int main(int argc, char **argv)
       cnt[g] = (uint32_t)ntri[g];
       voff += (uint32_t)(3 * ntri[g]);
    }
+   if (compact_query)
+      build_flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+   if (update)
+      build_flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
    VkAccelerationStructureBuildGeometryInfoKHR bgi = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR, NULL,
       VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, (VkBuildAccelerationStructureFlagsKHR)build_flags,
       VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, VK_NULL_HANDLE, VK_NULL_HANDLE, (uint32_t)ngeom, gs };
@@ -276,6 +284,43 @@ int main(int argc, char **argv)
    const VkAccelerationStructureBuildRangeInfoKHR *pr[MAX_GEOMS];
    for (int g = 0; g < ngeom; g++) { ranges[g] = (VkAccelerationStructureBuildRangeInfoKHR){ cnt[g], 0, 0, 0 }; pr[g] = &ranges[g]; }
    SUBMIT(vkCmdBuildAccelerationStructuresKHR(cb, 1, &bgi, pr));
+   if (update) {
+      /* Move one vertex, update the CPU reference and the device vertex buffer together, then run MODE_UPDATE in place. */
+      tris[0][2] += 0.25f;
+      vmap[2] += 0.25f;
+      bgi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+      bgi.srcAccelerationStructure = blas;
+      bgi.dstAccelerationStructure = blas;
+      SUBMIT(vkCmdBuildAccelerationStructuresKHR(cb, 1, &bgi, pr));
+      printf("updated BLAS in place (vertex z shifted +0.25)\n");
+   }
+   if (compact_query) {
+      VkQueryPoolCreateInfo qci = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0,
+         VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, 1, 0 };
+      VkQueryPool qp; CK(vkCreateQueryPool(dev, &qci, NULL, &qp));
+      VkAccelerationStructureKHR as_one = blas;
+      SUBMIT(vkCmdWriteAccelerationStructuresPropertiesKHR(cb, 1, &as_one,
+             VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, qp, 0));
+      uint64_t compact_size = 0;
+      CK(vkGetQueryPoolResults(dev, qp, 0, 1, sizeof compact_size, &compact_size, sizeof compact_size,
+                               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+      printf("compacted size query: %llu (source %llu)\n", (unsigned long long)compact_size,
+             (unsigned long long)sz.accelerationStructureSize);
+      if (compact_size == 0 || compact_size > sz.accelerationStructureSize) {
+         fprintf(stderr, "FAIL compacted size %llu invalid\n", (unsigned long long)compact_size);
+         return 1;
+      }
+      struct buf cstore = mkbuf(compact_size, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR);
+      VkAccelerationStructureCreateInfoKHR cci = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, NULL, 0,
+         cstore.b, 0, compact_size, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR };
+      VkAccelerationStructureKHR cblas; CK(vkCreateAccelerationStructureKHR(dev, &cci, NULL, &cblas));
+      VkCopyAccelerationStructureInfoKHR copy = { VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR, NULL,
+         blas, cblas, VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR };
+      SUBMIT(vkCmdCopyAccelerationStructureKHR(cb, &copy));
+      blas = cblas;
+      bstore = cstore;
+      sz.accelerationStructureSize = compact_size;
+   }
    VkAccelerationStructureDeviceAddressInfoKHR dai = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, NULL, blas };
    VkDeviceAddress blas_addr = vkGetAccelerationStructureDeviceAddressKHR(dev, &dai);
    if (dumpdir) {
@@ -390,8 +435,8 @@ int main(int argc, char **argv)
       printf("%s flags=0x%03x: %d of %d rays differ\n", badf ? "FAIL" : "ok  ", flagsets[fs], badf, NR);
       bad += badf;
    }
-   printf("%s case %s (%d geometries, %d triangles), geom-opaque=0x%x inst-flags=0x%x confirm=%u tmin=%g tmax=%g mirror=%d copy-blas=%d build-flags=0x%x, NVK_HWRT_QUERY=%s, %d reference hits over %d flag sets\n",
-          bad ? "FAIL" : "PASS", argv[3], ngeom, total, geom_opaque_mask, inst_flags, confirm, tmin, tmax, mirror, copy_blas, build_flags,
+   printf("%s case %s (%d geometries, %d triangles), geom-opaque=0x%x inst-flags=0x%x confirm=%u tmin=%g tmax=%g mirror=%d copy-blas=%d compact-query=%d update=%d build-flags=0x%x, NVK_HWRT_QUERY=%s, %d reference hits over %d flag sets\n",
+          bad ? "FAIL" : "PASS", argv[3], ngeom, total, geom_opaque_mask, inst_flags, confirm, tmin, tmax, mirror, copy_blas, compact_query, update, build_flags,
           getenv("NVK_HWRT_QUERY") ? getenv("NVK_HWRT_QUERY") : "unset", hits, nflag_sets);
    return bad != 0;
 }
