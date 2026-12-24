@@ -1,10 +1,10 @@
 # LAPQC71 NVIDIA Driver for macOS
 
-[nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver) v3.4.1 全量移植的 **LAPQC71 定制版**，当前版本 **3.4.7**（标签 `v3.4.7`）。目标机型 LAPQC71D：RTX 2070 Super Max-Q（Turing，`10de:1e91`，sm_75），macOS 26。
+[nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver) v3.4.1 全量移植的 **LAPQC71 定制版**，当前版本 **3.4.8**（标签 `v3.4.8`）。目标机型 LAPQC71D：RTX 2070 Super Max-Q（Turing，`10de:1e91`，sm_75），macOS 26。
 
 | | |
 |---|---|
-| 驱动 | 五个主 kext（四个 NVIDIA 核心 NVRM/NVAccel/NVRMFB/NVRMAGDC + LAPQC71 混合输出面板驱动 `NMIntelFB.kext`，随安装器安装/回滚/进入 AuxKC）+ 辅助 kext（NVPrimarySelector/NMTrustList）+ Metal 插件 + NVK（完整 `REL=3.1` 补丁链，Mesa 26.3.2），版本统一 3.4.7 |
+| 驱动 | 五个主 kext（四个 NVIDIA 核心 NVRM/NVAccel/NVRMFB/NVRMAGDC + LAPQC71 混合输出面板驱动 `NMIntelFB.kext`，随安装器安装/回滚/进入 AuxKC）+ 辅助 kext（NVPrimarySelector/NMTrustList）+ Metal 插件 + NVK（完整 `REL=3.1` 补丁链，Mesa 26.3.2），版本统一 3.4.8 |
 | CUDA 用户态 | 13 个库（cuda/cudart/cublas/cublasLt/cudnn/cufft/curand/cusolver/cusparse/cupti/nvrtc/nvvm/nvJitLink）+ NVRTC/PTX JIT + sm_75 设备镜像（当前安装 97 个 cubin，`cuda-userland` 分支 94 个 targets），随一键安装装到 `/Library/SkyOneCode/cuda-sm75`（3.4.3 起，旧版装在 `~/nvk-cuda/sm75` 会自动迁移） |
 | AI 加装包 | llama.cpp b12921 + sm_75 CUDA 后端，装到 `/Library/SkyOneCode/hackintosh-cuda-sm75`（自带 uninstall.sh） |
 | 自检 | `tools/run_all_tests.py` 299 passed / 0 failed；GPU 冒烟 4/12/62/6 全过 |
@@ -27,7 +27,7 @@
 
 ```
 install.command
-nullmoth-nvidia-3.4.7.tar.gz
+nullmoth-nvidia-3.4.8.tar.gz
 SHA256.txt
 ```
 

@@ -3,6 +3,9 @@
 ## 3.4.8 (LAPQC71 fork)
 
 ### New
+- Turing（sm_75）硬件光追补齐间接构建与主机侧命令：公开 `accelerationStructureIndirectBuild` 与 `accelerationStructureHostCommands`，新增 `vkCmdBuildAccelerationStructuresIndirectKHR`（按 `ppMaxPrimitiveCounts` 上界构建、叶着色器按实际 range 跳过空槽）以及 BLAS 的 host 侧 build/copy/write-properties 封装；实卡探针 indirect、host 均通过。
+- Turing（sm_75）硬件光追支持三角形与 AABB 混合场景：AABB BLAS 不分配硬件 part，TLAS 扫描发现实例缺少硬件 part 时走软件 BVH 遍历；补齐软件 AABB 叶节点的 slab 求交与候选计数，`mixed` 场景软硬件两条路径实卡通过。
+- Turing（sm_75）硬件光追支持增量更新与叶子压缩：`MODE_UPDATE` 通过新增 `bvh/update.comp` 原地 refit 已有三角形/AABB 叶子与包围盒，不再重建拓扑（更新后 `hw_offset=0` 走软件 BVH，直至下一次完整构建）；三角形叶子移除未使用的 padding，48 B 缩至 44 B（97 三角形 24320 B 分配 / 24208 B 压缩），压缩尺寸查询与更新探针实卡通过。
 - Turing（sm_75）硬件光追实现 `PREFER_FAST_BUILD`（flags `0x8`）厂商布局：叶子按 128 B 三三角形块 + 20 B 尾部编码，10 槽位 completion 树（内部节点 mode `0x60`，子节点相对偏移沿用 completion 树规则），`build_flags` 通过 push constant 传入；确认槽位 meta 计数与 3 三角形块对齐的推进规则，并修复多叶/多层场景子节点偏移。RTX 2070 Super Max-Q 实卡 A/big/layers/n8/n20/n50/n70/n71/n90/n96/n512/n4096/n8192/gbig 在 `--build-flags 8` 下全部通过，默认 flags 回归同样全部通过。
 - Turing（sm_75）硬件光追支持单个 geometry 超过 4096 个三角形：按 `ceil(n / 4096)` 拆分为硬件子 geometry，使用 12 字节 geometry 表项保存逻辑 geometry 与 `primitive_base` 以还原完整 primitive 索引；同时把完成树工作数组从 1024 扩到 2048（8192 三角形需要 1111 个节点，原数组会溢出并触发 TTU fault）。RTX 2070 Super Max-Q 实卡探针 n4095/n4096/n4097/n5000/n7000/n8191/n8192、big 与多 geometry gbig 均通过。
 - Turing（sm_75）硬件光追复核 Windows 全量厂商 dump（AABB、OMM、压缩/更新、fast-build 与 1..512 三角形/TLAS 扫描）：确认头部 0x58 为完成树节点数，AABB 完成节点 mode 0x00/叶槽 meta 0x41 与量化框可还原全部输入包围盒，OMM 0x18 描述符/0x20 根/0x180 primitive 表布局，compact/update 头部标志位（0x00110003/0x00120003）与尺寸变化，fast-build 根/几何段偏移和尺寸；新增 `nvk/hwrt/turing_full_dump_check.py` 校验 44 个二进制全部通过，并更新 `docs/HWRT.md` 布局表 R01/R04/R07/R08/R11/R30..R35；`encode_ttu.comp` 把三角形 BLAS 头部 `0x58` 改为完成树节点数，重建后 A/n96/n512/n4096/n8192/big/gbig/layers 实卡探针全部通过。
@@ -20,6 +23,7 @@
 - 混合显示内屏的每帧提交改为按 head 运行的异步事务：GPU 完成等待、DMA/零拷贝 import 与 present 不再占用 WindowServer 线程，新帧覆盖尚未处理的旧帧，并保留同步回退和 `debug.nmhybrid_async=0` 对照开关。
 
 ### Fixed
+- 缓冲区驻留回收增加定时清扫：驻留缓冲区不再只等后续分配触发老化检查，而是挂起 1 秒定时器持续回收到期缓冲，避免软件全部关闭后显存长时间停留在高位不返还。
 - OBS 等采集/录制应用等待 GPU surface 完成标记时，capture pageoff 与 WindowServer 的 surface escape 可能互相等待并卡住。WindowServer 的 GPU mark 现走无客户端 gate 的快速路径，同时 Managed / sRGB IOSurface 保留线性发布图像并通过 optimal 图像做 GPU 拷贝，避免回退到私有图像和系统内存往返。
 - 256 MiB 小 BAR1 孔径下为 H.264 编码器多预留显存余量（孔径的四分之一，最低 16 MiB），避免桌面 surface 占满后录制报 RM 0x51；VRAM 图像池新建块在清零完成前不再发布到共享链表，消除并发首分配时写入被清零覆盖的竞态。
 - 内屏 PWM 亮度不再强制保留 5% 下限：亮度滑到最低档时 PWM duty 归零并关闭背光，屏幕完全熄灭，调高后恢复。
