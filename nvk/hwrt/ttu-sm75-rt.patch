@@ -730,10 +730,26 @@
  #include "nvk_shader.h"
  
  #include "vk_acceleration_structure.h"
-@@ -80,6 +84,90 @@
-    return on;
- }
+@@ -67,19 +71,99 @@
+   NVK_META_OBJECT_KEY_HWRT_WIDE,
+ };
  
+-/* NVK_HWRT_QUERY switches the hardware ray-traversal part on for the whole process: structures then carry the appendix and
+- * shaders use it (nvk_nir_lower_ray_queries.c reads the same variable). Off, nothing below changes. */
++/* Hardware ray traversal is enabled by device capability (SM75 with RT cores), with NVK_HWRT_QUERY overriding it;
++ * shaders use the same nvk_hwrt_query_enabled() predicate (nvk_nir_lower_ray_queries.c). */
+ static bool
+-nvk_hwrt_build_enabled(void)
++nvk_hwrt_build_enabled(const struct nvk_device *dev)
+ {
+-   static int on = -1;
+-   if (on < 0) {
+-      const char *e = getenv("NVK_HWRT_QUERY");
+-      on = e && e[0] != '\0' && e[0] != '0';
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++   return pdev != NULL && nvk_hwrt_query_enabled(pdev);
++}
++
 +static VkResult
 +nvk_hwrt_as_low_va(struct nvk_device *dev, struct nvk_device_memory *mem,
 +                   uint64_t *addr_out)
@@ -741,7 +757,8 @@
 +   if (mem->hwrt_low_va != NULL) {
 +      *addr_out = mem->hwrt_low_va->addr;
 +      return VK_SUCCESS;
-+   }
+    }
+-   return on;
 +
 +   /* Turing mode 0xa0 TLAS leaf records store the BLAS root as a zero-extended
 +    * 32-bit value, so acceleration-structure memory needs an alias below 4 GiB.
@@ -774,8 +791,8 @@
 +   mem->hwrt_low_va = va;
 +   *addr_out = va->addr;
 +   return VK_SUCCESS;
-+}
-+
+ }
+ 
 +VKAPI_ATTR VkResult VKAPI_CALL
 +nvk_CreateAccelerationStructureKHR(VkDevice _device,
 +                                   const VkAccelerationStructureCreateInfoKHR *pCreateInfo,
@@ -797,7 +814,7 @@
 +   accel_struct->size = pCreateInfo->size;
 +   accel_struct->compacted_size = pCreateInfo->size;
 +
-+   if (nvk_hwrt_build_enabled() && nbuf != NULL && nbuf->va == NULL &&
++   if (nvk_hwrt_build_enabled(dev) && nbuf != NULL && nbuf->va == NULL &&
 +       nbuf->mem != NULL && nbuf->mem->mem != NULL &&
 +       nbuf->mem->mem->va != NULL) {
 +      uint64_t low_base = 0;
@@ -821,7 +838,7 @@
  static void
  nvk_get_leaf_node_size(VkGeometryTypeKHR geometry_type, uint32_t *ir_leaf_node_size,
                         uint32_t *output_leaf_node_size)
-@@ -125,23 +213,57 @@
+@@ -125,23 +209,57 @@
     uint32_t hw_size;                 /* the hardware structure */
     uint32_t geometry_table_offset;   /* from the appendix; after the hardware structure */
     uint32_t geometry_count;
@@ -887,7 +904,7 @@
     return p;
  }
  
-@@ -191,6 +313,7 @@
+@@ -191,13 +309,15 @@
     bool hw, curve;
     struct nvk_hwrt_place place;     /* hw_size is 0 without the hardware part */
     uint32_t curve_table;            /* from the appendix */
@@ -895,7 +912,17 @@
     uint64_t total;
  };
  
-@@ -208,7 +331,9 @@
+ static struct nvk_as_layout
+-nvk_as_layout(const VkAccelerationStructureBuildGeometryInfoKHR *bi, VkGeometryTypeKHR type, uint32_t leaf_node_count)
++nvk_as_layout(const struct nvk_device *dev, const VkAccelerationStructureBuildGeometryInfoKHR *bi,
++              VkGeometryTypeKHR type, uint32_t leaf_node_count)
+ {
+-   struct nvk_as_layout l = { .hw = nvk_hwrt_build_enabled(), .curve = nvk_build_has_curves(bi) };
++   struct nvk_as_layout l = { .hw = nvk_hwrt_build_enabled(dev), .curve = nvk_build_has_curves(bi) };
+    if (!l.hw && !l.curve) {
+       l.total = nvk_get_as_size_internal(type, leaf_node_count);
+       return l;
+@@ -208,17 +328,38 @@
        l.place.geometry_table_offset = NVK_HWRT_STRUCT_OFFSET;
     }
     l.curve_table = (uint32_t)align64(l.place.geometry_table_offset + (uint64_t)l.place.geometry_count * sizeof(struct nvk_hwrt_geometry), 16);
@@ -906,12 +933,15 @@
     return l;
  }
  
-@@ -217,6 +342,24 @@
+ static VkDeviceSize
+ nvk_get_as_size(VkDevice device, const struct vk_acceleration_structure_build_state *state)
  {
++   VK_FROM_HANDLE(nvk_device, dev, device);
     const VkGeometryTypeKHR type = vk_get_as_geometry_type(state->build_info);
-    return nvk_as_layout(state->build_info, type, state->leaf_node_count).total;
-+}
-+
+-   return nvk_as_layout(state->build_info, type, state->leaf_node_count).total;
++   return nvk_as_layout(dev, state->build_info, type, state->leaf_node_count).total;
+ }
+ 
 +static uint32_t
 +nvk_build_leaf_count(const VkAccelerationStructureBuildGeometryInfoKHR *bi,
 +                     const VkAccelerationStructureBuildRangeInfoKHR *ranges)
@@ -923,15 +953,17 @@
 +}
 +
 +static uint64_t
-+nvk_as_compact_size(const VkAccelerationStructureBuildGeometryInfoKHR *bi,
++nvk_as_compact_size(const struct nvk_device *dev, const VkAccelerationStructureBuildGeometryInfoKHR *bi,
 +                    const VkAccelerationStructureBuildRangeInfoKHR *ranges)
 +{
 +   const VkGeometryTypeKHR type = vk_get_as_geometry_type(bi);
-+   return nvk_as_layout(bi, type, nvk_build_leaf_count(bi, ranges)).used;
- }
- 
++   return nvk_as_layout(dev, bi, type, nvk_build_leaf_count(bi, ranges)).used;
++}
++
  /* ---- the device hooks the shared builder calls ------------------------------------------------------------------ */
-@@ -424,6 +567,7 @@
+ 
+ /* A raw copy-engine transfer between two device addresses (the CmdUpdateBuffer/CmdCopyBuffer form, one line per chunk). */
+@@ -424,6 +565,7 @@
              .geometry_count = place.geometry_count,
              .geometry_table_offset = place.geometry_table_offset,
              .mode = pass == 0 ? 2 : 0,
@@ -939,19 +971,37 @@
           };
           dev->vk.dispatch_table.CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args), &args);
           const uint32_t groups_x = pass == 0 ? 1 : DIV_ROUND_UP(MAX2(state->leaf_node_count, 1), 64);
-@@ -763,6 +907,11 @@
+@@ -491,7 +633,7 @@
+       dev->vk.dispatch_table.CmdDispatchBase(commandBuffer, 0, 0, 0, groups_x, 1, 1);
+    }
+ 
+-   if (nvk_hwrt_build_enabled())
++   if (nvk_hwrt_build_enabled(dev))
+       nvk_hwrt_encode(commandBuffer, vk_device, meta, build_args, states, build_count);
+ }
+ 
+@@ -697,7 +839,7 @@
+    uint32_t leaves = 0;
+    for (uint32_t i = 0; i < bi->geometryCount; i++)
+       leaves += ranges[i].primitiveCount;
+-   const struct nvk_as_layout l = nvk_as_layout(bi, VK_GEOMETRY_TYPE_AABBS_KHR, leaves);
++   const struct nvk_as_layout l = nvk_as_layout(dev, bi, VK_GEOMETRY_TYPE_AABBS_KHR, leaves);
+    VK_FROM_HANDLE(vk_acceleration_structure, dst, bi->dstAccelerationStructure);
+    const uint64_t va = vk_acceleration_structure_get_va(dst);
+    const uint64_t app = va + l.place.hw_offset;
+@@ -763,6 +905,11 @@
     if (!any_curves) {
        vk_cmd_build_acceleration_structures(commandBuffer, &dev->vk, &dev->meta, infoCount, pInfos,
                                             ppBuildRangeInfos, &dev->accel.args);
 +      for (uint32_t i = 0; i < infoCount; i++) {
 +         VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfos[i].dstAccelerationStructure);
 +         if (dst)
-+            dst->compacted_size = nvk_as_compact_size(&pInfos[i], ppBuildRangeInfos[i]);
++            dst->compacted_size = nvk_as_compact_size(dev, &pInfos[i], ppBuildRangeInfos[i]);
 +      }
        nvk_accel_restore(cmd, &saved);
        return;
     }
-@@ -786,9 +935,13 @@
+@@ -786,9 +933,13 @@
     if (ok) {
        vk_cmd_build_acceleration_structures(commandBuffer, &dev->vk, &dev->meta, infoCount, infos,
                                             ppBuildRangeInfos, &dev->accel.args);
@@ -959,30 +1009,32 @@
 +      for (uint32_t i = 0; i < infoCount; i++) {
 +         VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfos[i].dstAccelerationStructure);
 +         if (dst)
-+            dst->compacted_size = nvk_as_compact_size(&pInfos[i], ppBuildRangeInfos[i]);
++            dst->compacted_size = nvk_as_compact_size(dev, &pInfos[i], ppBuildRangeInfos[i]);
           if (nvk_build_has_curves(&pInfos[i]))
              nvk_curve_finalize(cmd, dev, &pInfos[i], ppBuildRangeInfos[i]);
 +      }
     }
     for (uint32_t i = 0; i < infoCount; i++)
        free(owned[i]);
-@@ -817,9 +970,12 @@
+@@ -817,10 +968,13 @@
     VK_FROM_HANDLE(vk_acceleration_structure, src, pInfo->src);
     VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfo->dst);
  
 -   /* CLONE and COMPACT are the same here: the encode writes the structure compacted already. */
 -   nvk_cmd_dma_copy_addr(cmd, vk_acceleration_structure_get_va(dst), vk_acceleration_structure_get_va(src),
 -                         MIN2(src->size, dst->size));
+-   if (nvk_hwrt_build_enabled())
 +   const uint64_t compact_size = src->compacted_size ? MIN2(src->compacted_size, src->size) : src->size;
 +   const uint64_t copy_size = pInfo->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR ?
 +                                 MIN2(dst->size, compact_size) : MIN2(dst->size, src->size);
 +   nvk_cmd_dma_copy_addr(cmd, vk_acceleration_structure_get_va(dst), vk_acceleration_structure_get_va(src), copy_size);
 +   dst->compacted_size = pInfo->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR ?
 +                            copy_size : (src->compacted_size ? MIN2(src->compacted_size, copy_size) : copy_size);
-    if (nvk_hwrt_build_enabled())
++   if (nvk_hwrt_build_enabled(nvk_cmd_buffer_device(cmd)))
        nvk_hwrt_relocate(cmd, vk_acceleration_structure_get_va(dst));
  }
-@@ -835,16 +991,17 @@
+ 
+@@ -835,16 +989,17 @@
  
     /* v1: the header names this driver and copies the structure whole; instance pointers stay absolute (a structure
      * serialized here deserializes only on this device, which the compatibility query says). */
@@ -1003,15 +1055,17 @@
  }
  
  VKAPI_ATTR void VKAPI_CALL
-@@ -856,6 +1013,7 @@
+@@ -856,7 +1011,8 @@
  
     nvk_cmd_dma_copy_addr(cmd, vk_acceleration_structure_get_va(dst),
                           pInfo->src.deviceAddress + sizeof(struct vk_accel_struct_serialization_header), dst->size);
+-   if (nvk_hwrt_build_enabled())
 +   dst->compacted_size = dst->size;
-    if (nvk_hwrt_build_enabled())
++   if (nvk_hwrt_build_enabled(nvk_cmd_buffer_device(cmd)))
        nvk_hwrt_relocate(cmd, vk_acceleration_structure_get_va(dst));
  }
-@@ -866,9 +1024,24 @@
+ 
+@@ -866,9 +1022,24 @@
                                                  VkQueryType queryType, VkQueryPool queryPool, uint32_t firstQuery)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
@@ -1039,6 +1093,181 @@
  }
  
  /* Host commands: accelerationStructureHostCommands is not advertised, so a valid app never calls these. */
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -476,7 +476,7 @@
+ 
+    /* rung 3: ray queries become a software BVH traversal on the SMs (the acceleration-structure
+     * descriptor is already its 64-bit address from the pass above). */
+-   NIR_PASS(_, nir, nvk_nir_lower_ray_queries);
++   NIR_PASS(_, nir, nvk_nir_lower_ray_queries, pdev);
+ 
+    if (nvk_use_bindless_cbuf(&pdev->info)) {
+       /* On Turing+ where we have bindless cbufs, we use ACCESS_NON_UNIFORM to
+--- a/src/nouveau/vulkan/nvk_nir_ray_tracing.h
++++ b/src/nouveau/vulkan/nvk_nir_ray_tracing.h
+@@ -15,6 +15,7 @@
+ nir_def *nvk_load_vertex_position(nir_builder *b, nir_def *primitive_addr, uint32_t index);
+ 
+ struct nvk_ray_traversal_args;
++struct nvk_physical_device;
+ 
+ struct nvk_ray_flags {
+    nir_def *force_opaque;
+@@ -95,6 +96,6 @@
+  * only be considered incomplete if one of the specified callbacks breaks out of the traversal loop. */
+ nir_def *nvk_build_ray_traversal(nir_builder *b, const struct nvk_ray_traversal_args *args);
+ 
+-bool nvk_nir_lower_ray_queries(struct nir_shader *shader);
++bool nvk_nir_lower_ray_queries(struct nir_shader *shader, const struct nvk_physical_device *pdev);
+ 
+ #endif /* NVK_NIR_RAY_TRACING_H */
+--- a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
++++ b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "nvk_nir_ray_tracing.h"
++#include "nvk_physical_device.h"
+ #include "nvk_bvh.h"
+ #include "nvk_hwrt.h"
+ #include "nvk_curve.h"
+@@ -146,8 +147,8 @@
+    rq_variable *direction;
+ 
+    rq_variable *incomplete;
+-
+-   /* hardware traversal only (nvk_hwrt_query_enabled) */
++   bool hwrt;
++   /* hardware traversal only */
+    rq_variable *hw_app;       /* address of the structure's hardware appendix, 0 when it has none */
+    rq_variable *hw_tmin;      /* lower bound of the next hardware query */
+    rq_variable *hw_phase;     /* 0 triangles on the hardware, 1 boxes in software */
+@@ -250,9 +251,10 @@
+ #undef VAR_NAME
+ 
+ static void
+-lower_ray_query(nir_shader *shader, nir_variable *ray_query, struct hash_table *ht)
++lower_ray_query(nir_shader *shader, nir_variable *ray_query, struct hash_table *ht, bool hwrt)
+ {
+    struct ray_query_vars *vars = ralloc(ht, struct ray_query_vars);
++   vars->hwrt = hwrt;
+ 
+    unsigned array_length = 1;
+    if (glsl_type_is_array(ray_query->type))
+@@ -341,17 +343,6 @@
+  * custom index, sbt offset, flags) is read from the software instance leaves, which the hit's instance index selects; the
+  * hardware structure's own copy is never read. */
+ #define NVK_TTU_ROOT_OFFSET 0x20u   /* u64 in the hardware structure header: offset of the root node from the structure base */
+-
+-static bool
+-nvk_hwrt_query_enabled(void)
+-{
+-   static int on = -1;
+-   if (on < 0) {
+-      const char *e = getenv("NVK_HWRT_QUERY");
+-      on = e && e[0] != '\0' && e[0] != '0';
+-   }
+-   return on;
+-}
+ 
+ static nir_def *
+ hw_load_u32(nir_builder *b, nir_def *addr, unsigned offset)
+@@ -407,7 +398,7 @@
+ 
+    rq_store_var(b, index, vars->incomplete, nir_ine_imm(b, accel_struct, 0), 0x1);
+ 
+-   if (nvk_hwrt_query_enabled()) {
++   if (vars->hwrt) {
+       /* ray flags the software walk runs with; with a hardware appendix the triangles belong to the hardware, so the walk is
+        * for the boxes only */
+       rq_store_var(b, index, vars->sw_flags, instr->src[2].ssa, 0x1);
+@@ -797,7 +788,7 @@
+ 
+    struct nvk_ray_traversal_args args = {
+       .root_bvh_base = rq_load_var(b, index, vars->root_bvh_base),
+-      .flags = nvk_hwrt_query_enabled() ? rq_load_var(b, index, vars->sw_flags) : rq_load_var(b, index, vars->flags),
++      .flags = vars->hwrt ? rq_load_var(b, index, vars->sw_flags) : rq_load_var(b, index, vars->flags),
+       .cull_mask = rq_load_var(b, index, vars->cull_mask),
+       .origin = rq_load_var(b, index, vars->origin),
+       .tmin = rq_load_var(b, index, vars->tmin),
+@@ -1016,16 +1007,17 @@
+ }
+ 
+ bool
+-nvk_nir_lower_ray_queries(struct nir_shader *shader)
++nvk_nir_lower_ray_queries(struct nir_shader *shader, const struct nvk_physical_device *pdev)
+ {
+    bool progress = false;
++   const bool hwrt = nvk_hwrt_query_enabled(pdev);
+    struct hash_table *query_ht = _mesa_pointer_hash_table_create(NULL);
+ 
+    nir_foreach_variable_in_list (var, &shader->variables) {
+       if (!var->data.ray_query)
+          continue;
+ 
+-      lower_ray_query(shader, var, query_ht);
++      lower_ray_query(shader, var, query_ht, hwrt);
+ 
+       progress = true;
+    }
+@@ -1040,7 +1032,7 @@
+          if (!var->data.ray_query)
+             continue;
+ 
+-         lower_ray_query(shader, var, query_ht);
++         lower_ray_query(shader, var, query_ht, hwrt);
+ 
+          progress = true;
+       }
+@@ -1088,7 +1080,7 @@
+                new_dest = lower_rq_load(&builder, index, intrinsic, vars);
+                break;
+             case nir_intrinsic_rq_proceed:
+-               new_dest = nvk_hwrt_query_enabled() ? lower_rq_proceed_hybrid(&builder, index, vars)
++               new_dest = hwrt ? lower_rq_proceed_hybrid(&builder, index, vars)
+                                                     : lower_rq_proceed(&builder, index, vars);
+                break;
+             case nir_intrinsic_rq_terminate:
+--- a/src/nouveau/vulkan/nvk_physical_device.h
++++ b/src/nouveau/vulkan/nvk_physical_device.h
+@@ -16,6 +16,8 @@
+ 
+ #include "wsi_common.h"
+ 
++#include <stdlib.h>
++#include <string.h>
+ #include <sys/types.h>
+ 
+ struct nak_compiler;
+@@ -59,6 +61,27 @@
+    uint8_t queue_family_count;
+ };
+ 
++/* Turing RT-core devices get hardware ray traversal by default.  TU116/TU117 (GTX 16xx / T-series) are SM75
++ * but have no RT core, so keep them on the software path.  NVK_HWRT_QUERY=0 forces software everywhere;
++ * a non-empty value not starting with '0' forces hardware on, for testing on other chips. */
++static inline bool
++nvk_hwrt_device_supported(const struct nvk_physical_device *pdev)
++{
++   const struct nv_device_info *info = &pdev->info;
++   if (info->sm != 75)
++      return false;
++   return info->chipset != 0x167 && info->chipset != 0x168;
++}
++
++static inline bool
++nvk_hwrt_query_enabled(const struct nvk_physical_device *pdev)
++{
++   const char *env = getenv("NVK_HWRT_QUERY");
++   if (env != NULL && env[0] != '\0')
++      return env[0] != '0';
++   return nvk_hwrt_device_supported(pdev);
++}
++
+ static inline uint32_t
+ nvk_min_cbuf_alignment(const struct nv_device_info *info)
+ {
 --- a/src/nouveau/vulkan/nvk_buffer.c
 +++ b/src/nouveau/vulkan/nvk_buffer.c
 @@ -269,6 +269,9 @@
