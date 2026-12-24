@@ -63,7 +63,7 @@
              // P2R => CoupledAlu,
 --- a/src/nouveau/vulkan/bvh/encode_ttu.comp
 +++ b/src/nouveau/vulkan/bvh/encode_ttu.comp
-@@ -59,183 +59,488 @@
+@@ -59,184 +59,488 @@
     put32(base, off, floatBitsToUint(v));
  }
  
@@ -217,9 +217,10 @@
 -         /* the lowering reads these per geometry; the first primitive of a geometry names it */
 -         if (s.triangle_id == 0u) {
 -            uint32_t geom = s.geometry_id_and_flags & 0xFFFFFFu;
--            uint64_t entry = OFFSET(app_addr, args.geometry_table_offset + geom * 8u);
+-            uint64_t entry = OFFSET(app_addr, args.geometry_table_offset + geom * SIZEOF(nvk_hwrt_geometry));
 -            put32(entry, 0, s.geometry_id_and_flags);
 -            put32(entry, 4, gid);
+-            put32(entry, 8, 0u);
 +   if (triangles) {
 +      if (leaf_count == 0u)
 +         return;

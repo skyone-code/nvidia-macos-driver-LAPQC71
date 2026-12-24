@@ -89,7 +89,11 @@ if ! grep -q NVOS02_FLAGS_NUMA_NODE_VALID "$OUT/ogkm/src/common/sdk/nvidia/inc/n
 else
   echo "ogkm-nvos-620: already in nvos.h, skipped"
 fi
-[ "$REL" = 2.8 ] || patch -t -p1 -s --no-backup-if-mismatch -d "$OUT/ogkm" < "$NVK/ogkm-warnings.patch"   # DRF_MASK, also defined by Mesa's drf.h
+if [ "$REL" != 2.8 ] && ! grep -q 'undef DRF_MASK' "$OUT/ogkm/src/common/sdk/nvidia/inc/nvmisc.h"; then
+  patch -t -p1 -s --no-backup-if-mismatch -d "$OUT/ogkm" < "$NVK/ogkm-warnings.patch"   # DRF_MASK, also defined by Mesa's drf.h
+else
+  echo "ogkm-warnings: already in nvmisc.h, skipped"
+fi
 
 for p in $CHAIN; do
   f=$NVK/$p.patch; [ "$p" = "@FIXES" ] && f=$FIXES
