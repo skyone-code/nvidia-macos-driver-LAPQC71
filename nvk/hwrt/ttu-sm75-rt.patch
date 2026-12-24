@@ -63,7 +63,7 @@
              // P2R => CoupledAlu,
 --- a/src/nouveau/vulkan/bvh/encode_ttu.comp
 +++ b/src/nouveau/vulkan/bvh/encode_ttu.comp
-@@ -59,184 +59,423 @@
+@@ -59,184 +59,424 @@
     put32(base, off, floatBitsToUint(v));
  }
  
@@ -570,7 +570,8 @@
 +            if (boff != 0u) {
 +               uint64_t bapp = OFFSET(s.base_ptr, boff);
 +               uint64_t bhw = OFFSET(bapp, NVK_HWRT_STRUCT_OFFSET);
-+               broot = bhw + 0x80ul;
++               uint32_t broff = DEREF(REF(nvk_hwrt_word32)(OFFSET(bhw, 0x20u))).v;
++               broot = bhw + uint64_t(broff);
 +            }
 +         }
 +         put32(dst, 0, 0u);
