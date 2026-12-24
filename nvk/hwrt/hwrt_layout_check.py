@@ -60,12 +60,12 @@ def rows(dumps):
 
     out = [
         each("R01", "word 0 of a bottom-level structure is 0x00100003", lambda k, b: u32(b, 0) == 0x00100003),
-        each("R02", "word 1 is 7 for a prefer-fast-trace build", lambda k, b: u32(b, 4) == 7),
+        each("R02", "word 1 is 7 in the earlier build set (Turing build_flags 0x4 captures have 5)", lambda k, b: u32(b, 4) == 7),
         each("R03", "word 2 is the total size in bytes and equals the dump length", lambda k, b: u32(b, 8) == len(b)),
         each("R04", "the u64 at 0x20 is 0x380: the root node sits at a fixed offset", lambda k, b: u64(b, 0x20) == 0x380),
         each("R05", "the u64 at 0x40 is all ones", lambda k, b: u64(b, 0x40) == 0xFFFFFFFFFFFFFFFF),
         each("R06", "the u32 at 0x48 is 0x180", lambda k, b: u32(b, 0x48) == 0x180),
-        each("R07", "the u32 at 0x58 is the geometry count (1: one geometry was passed)", lambda k, b: u32(b, 0x58) == 1),
+        each("R07", "the u32 at 0x58 is 1 in these single-geometry dumps (its general meaning is open)", lambda k, b: u32(b, 0x58) == 1),
         each("R08", "the u32 at 0x60 is the primitive count", lambda k, b: u32(b, 0x60) == PRIMS[k]),
         each("R09", "the u64 at 0xd0 is the structure's own 256-aligned device address (nonzero, low 8 bits clear)",
              lambda k, b: u64(b, 0xD0) != 0 and u64(b, 0xD0) & 0xFF == 0),

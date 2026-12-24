@@ -86,16 +86,16 @@ generation it does not know, so replacing a provisional row never leaves two lay
 | id | field | status | evidence or procedure |
 |---|---|---|---|
 | R01 | word 0 of a bottom level is `0x00100003` | MEASURED | 8 recorded builds |
-| R02 | word 1 is 7 for prefer-fast-trace | MEASURED | 8 recorded builds |
+| R02 | word 1 records the build flags: 5 in the 2026-12-23 Turing captures (`build_flags=0x4`), 7 in the earlier 8-build set; the SM75 encoder writes 5 | MEASURED | 8 earlier builds plus the 2026-12-23 Windows Turing dump |
 | R03 | word 2 is the total size | MEASURED | 8 recorded builds |
 | R04 | u64 at 0x20 is the root offset, 0x380 in every build | MEASURED | 8 recorded builds |
 | R05 | u64 at 0x40 is all ones | MEASURED | 8 recorded builds |
 | R06 | u32 at 0x48 is 0x180 | MEASURED | 8 recorded builds |
-| R07 | u32 at 0x58 is the geometry count | MEASURED | 8 recorded builds (always 1: one geometry passed); needs a two-geometry capture to confirm positively (P3) |
-| R08 | u32 at 0x60 is the primitive count | MEASURED | 8 recorded builds (1, 2, 4, 8, 16, 32, 64) |
+| R07 | u32 at 0x58 was 1 in every single-geometry build, but is not the geometry count | CORRECTED | 2026-12-23 `blas_multigeom` has 2 geometries and 0x58 = 10; `blas_96tri` has 1 geometry and 0x58 = 11. Exact meaning is still open; the SM75 encoder writes its geometry-table entry count there and traversal passes |
+| R08 | u32 at 0x60 is the primitive count | MEASURED | 8 recorded builds (1, 2, 4, 8, 16, 32, 64) plus 96 and 100 in the 2026-12-23 Turing dump |
 | R09 | u64 at 0xd0 is the structure's own address | MEASURED | 8 recorded builds |
 | R10 | size law: 1..8 prims 2560 B, 16 prims 3584, 32 prims 3712, 64 prims 5632 | MEASURED | 8 recorded builds |
-| R11 | u32 at 0x10: geometry section offset 0x400, then 0x800, 0x880, 0xa00 | MEASURED | 8 recorded builds |
+| R11 | u32 at 0x10: geometry section offset 0x400, then 0x800, 0x880, 0xa00; 0xc00 for 96 triangles in the 2026-12-23 dump | MEASURED | 8 recorded builds plus the 96-triangle Turing capture |
 | R12 | vertex 0 verbatim at the section start | MEASURED | the three v0 pokes |
 | R13 | box maximum at section +0x90 | MEASURED | the v0x and v1x pokes |
 | R20 | leaf packing of vertices 1 and 2, exponent at 0x47c | UNMEASURED | P2 |
@@ -105,9 +105,9 @@ generation it does not know, so replacing a provisional row never leaves two lay
 | R24 | ray flags in the request other than the mask | UNMEASURED | P4 (not needed: the lowering classifies in the shader) |
 | R25 | candidate reporting for non-opaque triangles and boxes | UNMEASURED | P4 (not needed: see above) |
 | R26 | a query that starts at a bottom-level root | UNMEASURED | P4 (not needed) |
-| R27 | tmin and tmax inclusive or exclusive | UNMEASURED | P5. The lowering never asks with tmin == a returned distance; the model assumes inclusive, the first ask uses the ray's own tmin |
-| R28 | facing bit under a mirrored instance transform | UNMEASURED | P6 |
-| R29 | whether the hardware reads the self address at 0xd0 | UNMEASURED | P7 |
+| R27 | tmin and tmax inclusive or exclusive | MEASURED (probe) | SM75 rejects an exact tmin/tmax equality; one ulp inside hits, one ulp outside misses (2026-12-24, case A). The model still uses inclusive for software traversal; the lowering's +1-bit advance is unaffected |
+| R28 | facing bit under a mirrored instance transform | MEASURED (probe) | SM75 facing is determined in object space: mirroring the instance transform does not flip front/back; the instance flip-facing flag does. Both paths and the CPU object-space reference agree (2026-12-24) |
+| R29 | whether the hardware reads the self address at 0xd0 | MEASURED (probe) | A raw BLAS copy to a new address with the source bytes zeroed still traverses and hits (A, n512, 2026-12-24); traversal does not read 0xd0 |
 
 Generation 1 writes, for the rows it has no measurement for: 2-child nodes of 128 bytes in the layout of
 `nvk_hwrt_layout.h`, triangle leaves of 64 bytes holding the nine floats verbatim, and a top level of 128-byte instance
@@ -398,9 +398,10 @@ The real missing pieces and their exact code causes:
    triangle asks (`has_procedural`). Do not guess a box leaf into the encoder: the next step is a vendor-driver dump
    from Windows (the open item in the P3 list) or a targeted `poke_box` probe.
 3. **Compressed/fast-build variants.** The SM75 encoder always writes the measured uncompressed one-triangle-per-128-B
-   block with a fixed header (`0x7` fast-trace flags); compressed leaf encoding and non-fast-build layouts remain
-   unmeasured. Compaction/update are not advertised by NVK for software structures either; copy relocation remains
-   the only supported transform.
+   block with a fixed header (word 1 = 5); compressed leaf encoding and non-fast-build vendor layouts remain
+   unmeasured. The 2026-12-23 vendor `blas_96tri`/`blas_multigeom` dumps show compact vendor triangle blocks, but the
+   encoding is not decoded. Compaction/update are not advertised by NVK for software structures either; copy
+   relocation remains the only supported transform.
 4. **Candidate/any-hit parity probe (implemented and card-verified 2026-12-24; see next section).** The lowering's
    classification is CPU-tested, and the hardware-facing boundary combinations (geometry opaque vs instance force
    flags, cull front/back, flip facing, skip triangles, terminate, CullOpaque/CullNoOpaque, confirm/reject candidates)
@@ -450,6 +451,33 @@ No clock or driver-setting change is required for item 1; it is a pure encoder/l
   already classifies instance flags from the software instance leaf, so the raw flag bits are unnecessary. Fixed by
   writing only `lmask << 17`; rebuilt NVK (`sha256 64831dd42839...`) passes the full matrix and the existing probe
   cases: software `A`/`n64`/`n512`/`n4095`/`n4096`, hardware additionally `big`/`n4097`/`n5000`/`n7000`/`n8191`/`n8192`/`gbig`.
+
+### SM75 bounds, mirrored instances, raw copies and build flags (2026-12-24, card run)
+
+- `hwrt_probe` gained `--tmin <f>`, `--tmax <f>`, `--mirror <0|1>`, `--copy-blas <0|1>` and `--build-flags <hex>`.
+  The CPU reference transforms the ray into object space for a mirrored instance, matching Vulkan's object-space
+  facing rule, and uses the requested bounds.
+- **Bounds (R27):** on case A every hit is at t = 1. `--tmin 1 --tmax 100` and `--tmin 0 --tmax 1` miss on both paths;
+  one ulp inside (`tmin=0.99999994` or `tmax=1.0000001`) hits, one ulp outside (`tmin=1.0000001` or
+  `tmax=0.99999994`) misses. The exact boundary is excluded on SM75, while the inner side of each bound is included.
+  The lowering's `+1` bit advance after a committed hit never relies on equality, so this changes no traversal rule.
+- **Mirrored instance (R28):** `--mirror 1` negates transform row 0. Both `NVK_HWRT_QUERY=1` and the unset software
+  path pass all four flag sets, with and without `--inst-flags 0x2` (flip facing): the front bit follows object-space
+  winding, a negative-determinant instance transform does not flip it, and `TRIANGLE_FLIP_FACING` flips it once. The
+  lowering's `not back XOR instance_flip` is correct without a determinant term.
+- **Raw copy (R29):** `--copy-blas 1` copies the finished BLAS to a new device buffer, zeroes the source, creates an
+  acceleration structure over the copy and points the TLAS instance at it. Case A and n512 pass on both paths
+  without a fault, so the Turing TTU does not read header word 0xd0 during traversal. The driver's mode-1 copy still
+  updates 0xd0 for bookkeeping, but traversal correctness no longer depends on it.
+- **Build flags:** `--build-flags 0, 4 (prefer fast trace), 8 (prefer fast build), 7` all pass case A on the hardware
+  path. The SM75 encoder ignores the requested mode and always emits the measured uncompressed layout with header
+  word 1 = 5; these runs confirm the emitted structure is usable under every request, not a vendor fast-build layout.
+- **Vendor dump check:** the 2026-12-23 Turing dump has 96- and 100-primitive builds confirming header 0x60/0x70/0x74
+  and geometry section offsets 0xc00/0xc80 (R08/R11). Its `blas_multigeom` has 2 geometries but header 0x58 = 10 and
+  `blas_96tri` has 1 geometry but 0x58 = 11, which disproves the earlier "0x58 is geometry count" reading (R07 is
+  now marked corrected; the field's exact meaning is still open). Both captures use `build_flags=0x4` and header
+  word 1 = 5. The dump contains only triangle BLAS and TLAS scenes: no AABB/OMM scene and no non-fast-build capture,
+  so audit items 2 and 3 remain open.
 
 ## Checks that run without a card
 
