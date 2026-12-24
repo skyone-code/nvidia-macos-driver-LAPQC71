@@ -8,11 +8,12 @@
  *   NVK_HWRT_QUERY=1 ./hwrt_probe <vulkan loader dylib> hwrt_probe.spv <case> [--dump <dir>] [--geom-opaque <mask>]
  *       [--inst-flags <vk flags>] [--confirm <0|1>] [--flags <hex,hex,...>]
  *       [--tmin <f>] [--tmax <f>] [--mirror <0|1>] [--copy-blas <0|1>] [--build-flags <hex>]
- *       [--compact-query <0|1>] [--update <0|1>] [--serialize <0|1>]
+ *       [--compact-query <0|1>] [--update <0|1>] [--serialize <0|1>] [--indirect <0|1>] [--host <0|1>]
  *
  * <case>: A (one triangle), nNN (NN triangles in a strip, up to 8192), big (one triangle 100 times the others plus seven
  * small), gbig (two geometries: 4097 triangles in geometry 0, eight wide triangles in geometry 1 above them), layers (two
- * overlapping layers at z=1 and z=0 for candidate/any-hit and opaque/instance flag parity).
+ * overlapping layers at z=1 and z=0 for candidate/any-hit and opaque/instance flag parity), mixed (triangles in geometry 0
+ * and AABBs in geometry 1 for the mixed AABB/triangle probe).
  * Exit 0 only when every ray matches. Written to compile against the Vulkan headers. */
 #include <dlfcn.h>
 #include <math.h>
@@ -61,6 +62,9 @@ static struct buf mkbuf(VkDeviceSize size, VkBufferUsageFlags usage)
 #define MAX_GEOMS 4
 static float *tris[MAX_GEOMS];
 static int ntri[MAX_GEOMS];
+static float *aabbs[MAX_GEOMS];
+static int naabb[MAX_GEOMS];
+static int geom_is_aabb[MAX_GEOMS];
 static int ngeom;
 
 static float *alloc_geom(int g, int n)
@@ -68,7 +72,17 @@ static float *alloc_geom(int g, int n)
    tris[g] = calloc((size_t)n * 9, sizeof(float));
    if (!tris[g]) { fprintf(stderr, "out of memory\n"); exit(2); }
    ntri[g] = n;
+   geom_is_aabb[g] = 0;
    return tris[g];
+}
+
+static float *alloc_aabb(int g, int n)
+{
+   aabbs[g] = calloc((size_t)n * 6, sizeof(float));
+   if (!aabbs[g]) { fprintf(stderr, "out of memory\n"); exit(2); }
+   naabb[g] = n;
+   geom_is_aabb[g] = 1;
+   return aabbs[g];
 }
 
 static void scene(const char *c)
@@ -91,6 +105,18 @@ static void scene(const char *c)
       ngeom = 2;
       float *a = alloc_geom(0, 1); float v0[9] = { 0, 0, 1, 1, 0, 1, 0, 1, 1 }; memcpy(a, v0, sizeof v0);
       float *b = alloc_geom(1, 1); float v1[9] = { 0, 0, 0, 1, 0, 0, 0, 1, 0 }; memcpy(b, v1, sizeof v1);
+   } else if (!strcmp(c, "mixed")) {
+      ngeom = 2;
+      float *t = alloc_geom(0, 2);
+      float v[18] = { 0, 0, 0, 1, 0, 0, 0, 1, 0,
+                      2, 0, 0, 3, 0, 0, 2, 1, 0 };
+      memcpy(t, v, sizeof v);
+      float *b = alloc_aabb(1, 4);
+      float boxes[24] = { 0.2f, 0.2f, -1.0f, 0.8f, 0.8f, 1.0f,
+                          2.2f, 0.2f, 0.1f, 2.8f, 0.8f, 0.5f,
+                          5.0f, 0.0f, -1.0f, 5.5f, 1.0f, 2.0f,
+                          0.3f, 0.3f, 1.0f, 0.7f, 0.7f, 2.0f };
+      memcpy(b, boxes, sizeof boxes);
    } else if (c[0] == 'n') {
       int n = atoi(c + 1); if (n < 1 || n > 8192) { fprintf(stderr, "case n1..n8192\n"); exit(2); }
       float *t = alloc_geom(0, n); ngeom = 1;
@@ -104,8 +130,8 @@ static void scene(const char *c)
  * opaque hit is committed immediately and ends traversal. Flags: opaque 0x01, no-opaque 0x02, terminate 0x04, cull back
  * 0x10, cull front 0x20, cull opaque 0x40, cull no-opaque 0x80, skip triangles 0x100; instance flags match Vulkan. */
 #define MAX_REF_HITS 16384
-struct ref_isect { float t; uint32_t prim, geom; int front; };
-struct ref_result { int hit; float t; uint32_t prim, geom, candidates; int front; };
+struct ref_isect { float t; uint32_t prim, geom; int front; uint32_t type; };
+struct ref_result { int hit; float t; uint32_t prim, geom, candidates, type; int front; };
 static struct ref_isect ref_hits[MAX_REF_HITS];
 
 static int ref_isect_cmp(const void *a, const void *b)
@@ -125,12 +151,33 @@ static struct ref_result ref_hit(const float *o, const float *d, float tmin, flo
    if (flags & 0x100u) return r;
    int nh = 0;
    for (int g = 0; g < ngeom; g++) {
+      float oo[3] = { o[0], o[1], o[2] }, dd[3] = { d[0], d[1], d[2] };
+      if (mirror) { oo[0] = -oo[0]; dd[0] = -dd[0]; }
+      if (geom_is_aabb[g]) {
+         for (int i = 0; i < naabb[g]; i++) {
+            const float *b = aabbs[g] + 6 * i;
+            float t0 = -INFINITY, t1 = INFINITY;
+            int ok = 1;
+            for (int k = 0; k < 3; k++) {
+               if (dd[k] == 0.f) { if (oo[k] < b[k] || oo[k] > b[3 + k]) { ok = 0; break; } }
+               else {
+                  float ta = (b[k] - oo[k]) / dd[k], tb = (b[3 + k] - oo[k]) / dd[k];
+                  if (ta > tb) { float tmp = ta; ta = tb; tb = tmp; }
+                  if (ta > t0) t0 = ta;
+                  if (tb < t1) t1 = tb;
+                  if (t0 > t1) { ok = 0; break; }
+               }
+            }
+            if (!ok || t1 < tmin || t0 > tmax) continue;
+            float t = fmaxf(t0, tmin);
+            if (nh < MAX_REF_HITS) ref_hits[nh++] = (struct ref_isect){ t, (uint32_t)i, (uint32_t)g, 0, 2 };
+         }
+         continue;
+      }
       for (int i = 0; i < ntri[g]; i++) {
          const float *v = tris[g] + 9 * i;
          /* Vulkan determines facing in object space: transform the ray into object space (the mirror transform is its
           * own inverse), leaving the triangle winding untouched. */
-         float oo[3] = { o[0], o[1], o[2] }, dd[3] = { d[0], d[1], d[2] };
-         if (mirror) { oo[0] = -oo[0]; dd[0] = -dd[0]; }
          float e1[3], e2[3], p[3], s[3], q[3];
          for (int k = 0; k < 3; k++) { e1[k] = v[3 + k] - v[k]; e2[k] = v[6 + k] - v[k]; s[k] = oo[k] - v[k]; }
          p[0] = dd[1] * e2[2] - dd[2] * e2[1]; p[1] = dd[2] * e2[0] - dd[0] * e2[2]; p[2] = dd[0] * e2[1] - dd[1] * e2[0];
@@ -143,15 +190,15 @@ static struct ref_result ref_hit(const float *o, const float *d, float tmin, flo
          if (w < 0 || u + w > 1) continue;
          float t = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv;
          if (t < tmin || t > tmax) continue;
-         if (nh < MAX_REF_HITS) ref_hits[nh++] = (struct ref_isect){ t, (uint32_t)i, (uint32_t)g, det > 0.f };
+         if (nh < MAX_REF_HITS) ref_hits[nh++] = (struct ref_isect){ t, (uint32_t)i, (uint32_t)g, det > 0.f, 1 };
       }
    }
    if (nh > 1) qsort(ref_hits, (size_t)nh, sizeof ref_hits[0], ref_isect_cmp);
    for (int k = 0; k < nh; k++) {
       struct ref_isect h = ref_hits[k];
-      int front = h.front;
-      if (inst_flags & 0x2u) front = !front; /* VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR */
-      if (!(inst_flags & 0x1u)) { /* VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR */
+      int front = h.type == 1 ? h.front : 0;
+      if (h.type == 1 && (inst_flags & 0x2u)) front = !front; /* VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR */
+      if (h.type == 1 && !(inst_flags & 0x1u)) { /* VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR */
          if (front && (flags & 0x20u)) continue;
          if (!front && (flags & 0x10u)) continue;
       }
@@ -163,12 +210,12 @@ static struct ref_result ref_hit(const float *o, const float *d, float tmin, flo
       if (opaque && (flags & 0x40u)) continue;
       if (!opaque && (flags & 0x80u)) continue;
       if (opaque) {
-         r.hit = 1; r.t = h.t; r.prim = h.prim; r.geom = h.geom; r.front = front;
+         r.hit = 1; r.t = h.t; r.prim = h.prim; r.geom = h.geom; r.type = h.type; r.front = front;
          return r;
       }
       r.candidates++;
       if (confirm) {
-         r.hit = 1; r.t = h.t; r.prim = h.prim; r.geom = h.geom; r.front = front;
+         r.hit = 1; r.t = h.t; r.prim = h.prim; r.geom = h.geom; r.type = h.type; r.front = front;
          return r;
       }
    }
@@ -184,7 +231,7 @@ int main(int argc, char **argv)
    const char *dumpdir = NULL;
    uint32_t geom_opaque_mask = ~0u, inst_flags = 0, confirm = 1;
    float tmin = 0.f, tmax = 100.f;
-   int mirror = 0, copy_blas = 0, compact_query = 0, update = 0, serialize = 0;
+   int mirror = 0, copy_blas = 0, compact_query = 0, update = 0, serialize = 0, indirect = 0, host = 0;
    uint32_t build_flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
    uint32_t flagsets[16] = { 0x01, 0x01 | 0x10, 0x01 | 0x20, 0x02 };
    int nflag_sets = 4;
@@ -201,6 +248,8 @@ int main(int argc, char **argv)
       else if (!strcmp(argv[i], "--compact-query") && i + 1 < argc) compact_query = atoi(argv[++i]);
       else if (!strcmp(argv[i], "--update") && i + 1 < argc) update = atoi(argv[++i]);
       else if (!strcmp(argv[i], "--serialize") && i + 1 < argc) serialize = atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--indirect") && i + 1 < argc) indirect = atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = atoi(argv[++i]);
       else if (!strcmp(argv[i], "--flags") && i + 1 < argc) {
          char *arg = argv[++i]; nflag_sets = 0;
          for (char *tok = strtok(arg, ","); tok && nflag_sets < 16; tok = strtok(NULL, ","))
@@ -209,8 +258,8 @@ int main(int argc, char **argv)
       } else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
    }
    scene(argv[3]);
-   int total = 0; for (int g = 0; g < ngeom; g++) total += ntri[g];
-   if (total > MAX_REF_HITS) { fprintf(stderr, "scene too large for reference\n"); return 2; }
+   int total = 0, total_aabb = 0; for (int g = 0; g < ngeom; g++) { total += ntri[g]; total_aabb += naabb[g]; }
+   if (total + total_aabb > MAX_REF_HITS) { fprintf(stderr, "scene too large for reference\n"); return 2; }
    void *h = dlopen(argv[1], RTLD_NOW); if (!h) { fprintf(stderr, "FAIL dlopen %s: %s\n", argv[1], dlerror()); return 2; }
    gipa = (PFN_vkGetInstanceProcAddr)dlsym(h, "vkGetInstanceProcAddr");
    PFN_vkCreateInstance cre = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
@@ -226,6 +275,8 @@ int main(int argc, char **argv)
    float prio = 1.f;
    VkDeviceQueueCreateInfo qi = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, qfam, 1, &prio };
    VkPhysicalDeviceAccelerationStructureFeaturesKHR asf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, NULL, VK_TRUE };
+   asf.accelerationStructureIndirectBuild = VK_TRUE;
+   asf.accelerationStructureHostCommands = VK_TRUE;
    VkPhysicalDeviceRayQueryFeaturesKHR rqf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, &asf, VK_TRUE };
    VkPhysicalDeviceVulkan12Features f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &rqf };
    f12.bufferDeviceAddress = VK_TRUE;
@@ -240,6 +291,9 @@ int main(int argc, char **argv)
    D(vkCmdBindDescriptorSets); D(vkCmdPushConstants); D(vkCmdDispatch); D(vkCreateQueryPool); D(vkGetQueryPoolResults);
    D(vkCmdWriteAccelerationStructuresPropertiesKHR); D(vkCmdCopyAccelerationStructureKHR);
    D(vkCmdCopyAccelerationStructureToMemoryKHR); D(vkCmdCopyMemoryToAccelerationStructureKHR);
+   D(vkCmdBuildAccelerationStructuresIndirectKHR); D(vkBuildAccelerationStructuresKHR);
+   D(vkWriteAccelerationStructuresPropertiesKHR); D(vkCopyAccelerationStructureKHR);
+   D(vkCopyAccelerationStructureToMemoryKHR); D(vkCopyMemoryToAccelerationStructureKHR);
    vkGetDeviceQueue(dev, qfam, 0, &queue);
    VkCommandPool pool; VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qfam };
    CK(vkCreateCommandPool(dev, &pci, NULL, &pool));
@@ -250,30 +304,51 @@ int main(int argc, char **argv)
    CK(vkBeginCommandBuffer(cb, &bi_)); body; CK(vkEndCommandBuffer(cb)); \
    VkSubmitInfo si_ = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &cb }; CK(vkQueueSubmit(queue, 1, &si_, VK_NULL_HANDLE)); CK(vkQueueWaitIdle(queue)); } while (0)
 
-   /* bottom level: one vertex buffer holds all geometries, concatenated */
-   struct buf vb = mkbuf(sizeof(float) * 9 * total, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR);
+   /* bottom level: one vertex buffer holds all triangle geometries concatenated, plus one AABB buffer. */
+   struct buf vb = mkbuf(sizeof(float) * 9 * (total > 0 ? total : 1), VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR);
    float *vmap = vb.map; uint32_t voff = 0;
+   struct buf ab = { .size = 0 };
+   float *amap = NULL; uint32_t aoff = 0;
+   if (total_aabb > 0) {
+      ab = mkbuf(24 * (VkDeviceSize)total_aabb, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR);
+      amap = ab.map;
+   }
    VkAccelerationStructureGeometryKHR gs[MAX_GEOMS];
    uint32_t cnt[MAX_GEOMS];
    for (int g = 0; g < ngeom; g++) {
-      memcpy(vmap + (size_t)voff * 3, tris[g], sizeof(float) * 9 * ntri[g]);
       memset(&gs[g], 0, sizeof gs[g]);
       gs[g].sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
-      gs[g].geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR; gs[g].flags = ((geom_opaque_mask >> g) & 1u) ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
-      gs[g].geometry.triangles = (VkAccelerationStructureGeometryTrianglesDataKHR){
-         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR, NULL,
-         VK_FORMAT_R32G32B32_SFLOAT, { vb.addr + (VkDeviceAddress)voff * 12 }, 12,
-         (uint32_t)(3 * ntri[g] - 1), VK_INDEX_TYPE_NONE_KHR };
-      cnt[g] = (uint32_t)ntri[g];
-      voff += (uint32_t)(3 * ntri[g]);
+      gs[g].flags = ((geom_opaque_mask >> g) & 1u) ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
+      if (geom_is_aabb[g]) {
+         memcpy(amap + (size_t)aoff * 6, aabbs[g], sizeof(float) * 6 * naabb[g]);
+         gs[g].geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
+         gs[g].geometry.aabbs = (VkAccelerationStructureGeometryAabbsDataKHR){
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR, NULL,
+            { ab.addr + (VkDeviceAddress)aoff * 24 }, 24 };
+         cnt[g] = (uint32_t)naabb[g];
+         aoff += (uint32_t)naabb[g];
+      } else {
+         memcpy(vmap + (size_t)voff * 3, tris[g], sizeof(float) * 9 * ntri[g]);
+         gs[g].geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+         gs[g].geometry.triangles = (VkAccelerationStructureGeometryTrianglesDataKHR){
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR, NULL,
+            VK_FORMAT_R32G32B32_SFLOAT, { vb.addr + (VkDeviceAddress)voff * 12 }, 12,
+            (uint32_t)(3 * ntri[g] - 1), VK_INDEX_TYPE_NONE_KHR };
+         cnt[g] = (uint32_t)ntri[g];
+         voff += (uint32_t)(3 * ntri[g]);
+      }
    }
    if (compact_query)
       build_flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
    if (update)
       build_flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+   int mixed_scene = !strcmp(argv[3], "mixed");
+   /* The runtime generates one leaf node size per BLAS, so a single BLAS cannot mix triangles and AABBs: the mixed
+    * scene instances a triangle BLAS (geometry 0) and an AABB BLAS (geometry 1) in one top level. */
+   uint32_t bgi_geoms = mixed_scene ? 1 : (uint32_t)ngeom;
    VkAccelerationStructureBuildGeometryInfoKHR bgi = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR, NULL,
       VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, (VkBuildAccelerationStructureFlagsKHR)build_flags,
-      VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, VK_NULL_HANDLE, VK_NULL_HANDLE, (uint32_t)ngeom, gs };
+      VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, VK_NULL_HANDLE, VK_NULL_HANDLE, bgi_geoms, gs };
    VkAccelerationStructureBuildSizesInfoKHR sz = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
    vkGetAccelerationStructureBuildSizesKHR(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bgi, cnt, &sz);
    struct buf bstore = mkbuf(sz.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR);
@@ -285,7 +360,34 @@ int main(int argc, char **argv)
    VkAccelerationStructureBuildRangeInfoKHR ranges[MAX_GEOMS];
    const VkAccelerationStructureBuildRangeInfoKHR *pr[MAX_GEOMS];
    for (int g = 0; g < ngeom; g++) { ranges[g] = (VkAccelerationStructureBuildRangeInfoKHR){ cnt[g], 0, 0, 0 }; pr[g] = &ranges[g]; }
-   SUBMIT(vkCmdBuildAccelerationStructuresKHR(cb, 1, &bgi, pr));
+   if (indirect) {
+      struct buf ir = mkbuf((VkDeviceSize)ngeom * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+      memset(ir.map, 0, (size_t)ngeom * 32);
+      for (int g = 0; g < ngeom; g++) memcpy((char *)ir.map + (size_t)g * 32, &ranges[g], sizeof(ranges[g]));
+      VkDeviceAddress iaddr = ir.addr;
+      uint32_t istride = 32;
+      const uint32_t *maxp[1] = { cnt };
+      SUBMIT(vkCmdBuildAccelerationStructuresIndirectKHR(cb, 1, &bgi, &iaddr, &istride, maxp));
+      printf("indirect BLAS build (stride %u)\n", istride);
+   } else if (host) {
+      CK(vkBuildAccelerationStructuresKHR(dev, VK_NULL_HANDLE, 1, &bgi, pr));
+      struct buf hstore = mkbuf(sz.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR);
+      VkAccelerationStructureCreateInfoKHR hci = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, NULL, 0,
+         hstore.b, 0, sz.accelerationStructureSize, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR };
+      VkAccelerationStructureKHR hblas; CK(vkCreateAccelerationStructureKHR(dev, &hci, NULL, &hblas));
+      VkCopyAccelerationStructureInfoKHR hcopy = { VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR, NULL,
+         blas, hblas, VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR };
+      CK(vkCopyAccelerationStructureKHR(dev, VK_NULL_HANDLE, &hcopy));
+      uint64_t hprop = 0;
+      CK(vkWriteAccelerationStructuresPropertiesKHR(dev, 1, &hblas,
+             VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, sizeof hprop, &hprop, sizeof hprop));
+      printf("host build/copy/write-properties: clone %llu, compacted %llu\n",
+             (unsigned long long)sz.accelerationStructureSize, (unsigned long long)hprop);
+      blas = hblas;
+      bstore = hstore;
+   } else {
+      SUBMIT(vkCmdBuildAccelerationStructuresKHR(cb, 1, &bgi, pr));
+   }
    if (update) {
       /* Move one vertex, update the CPU reference and the device vertex buffer together, then run MODE_UPDATE in place. */
       tris[0][2] += 0.25f;
@@ -293,7 +395,10 @@ int main(int argc, char **argv)
       bgi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
       bgi.srcAccelerationStructure = blas;
       bgi.dstAccelerationStructure = blas;
-      SUBMIT(vkCmdBuildAccelerationStructuresKHR(cb, 1, &bgi, pr));
+      if (host)
+         CK(vkBuildAccelerationStructuresKHR(dev, VK_NULL_HANDLE, 1, &bgi, pr));
+      else
+         SUBMIT(vkCmdBuildAccelerationStructuresKHR(cb, 1, &bgi, pr));
       printf("updated BLAS in place (vertex z shifted +0.25)\n");
    }
    if (compact_query) {
@@ -364,6 +469,25 @@ int main(int argc, char **argv)
       printf("serialized BLAS round-trip: %llu -> %llu bytes\n", (unsigned long long)ser_size,
              (unsigned long long)sz.accelerationStructureSize);
    }
+   VkAccelerationStructureKHR blas2 = VK_NULL_HANDLE;
+   VkDeviceAddress blas2_addr = 0;
+   if (mixed_scene) {
+      VkAccelerationStructureBuildGeometryInfoKHR b2 = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR, NULL,
+         VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, (VkBuildAccelerationStructureFlagsKHR)build_flags,
+         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &gs[1] };
+      uint32_t c2[1] = { cnt[1] };
+      VkAccelerationStructureBuildSizesInfoKHR s2 = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
+      vkGetAccelerationStructureBuildSizesKHR(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &b2, c2, &s2);
+      struct buf st2 = mkbuf(s2.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR);
+      struct buf sc2 = mkbuf(s2.buildScratchSize + 4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+      VkAccelerationStructureCreateInfoKHR c2ci = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, NULL, 0, st2.b, 0, s2.accelerationStructureSize, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR };
+      CK(vkCreateAccelerationStructureKHR(dev, &c2ci, NULL, &blas2));
+      VkAccelerationStructureBuildRangeInfoKHR r2 = { cnt[1], 0, 0, 0 }; const VkAccelerationStructureBuildRangeInfoKHR *pr2 = &r2;
+      b2.dstAccelerationStructure = blas2; b2.scratchData.deviceAddress = (sc2.addr + 255) & ~255ull;
+      SUBMIT(vkCmdBuildAccelerationStructuresKHR(cb, 1, &b2, &pr2));
+      VkAccelerationStructureDeviceAddressInfoKHR d2 = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, NULL, blas2 };
+      blas2_addr = vkGetAccelerationStructureDeviceAddressKHR(dev, &d2);
+   }
    VkAccelerationStructureDeviceAddressInfoKHR dai = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, NULL, blas };
    VkDeviceAddress blas_addr = vkGetAccelerationStructureDeviceAddressKHR(dev, &dai);
    if (dumpdir) {
@@ -381,26 +505,32 @@ int main(int argc, char **argv)
       printf("copied BLAS to new address %llx (old bytes cleared)\n", (unsigned long long)blas_addr);
    }
 
-   /* top level: one identity instance */
-   struct buf ib = mkbuf(sizeof(VkAccelerationStructureInstanceKHR), VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR);
+   /* top level: one identity instance, plus a second one over the AABB BLAS for the mixed scene */
+   struct buf ib = mkbuf(sizeof(VkAccelerationStructureInstanceKHR) * 2, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR);
    VkAccelerationStructureInstanceKHR in = { .transform = { { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } } }, .instanceCustomIndex = 0, .mask = 0xff,
                                              .instanceShaderBindingTableRecordOffset = 0, .flags = (VkGeometryInstanceFlagsKHR)inst_flags, .accelerationStructureReference = blas_addr };
    if (mirror) in.transform.matrix[0][0] = -1.f;
    memcpy(ib.map, &in, sizeof in);
+   const uint32_t ninst = mixed_scene ? 2 : 1;
+   if (mixed_scene) {
+      VkAccelerationStructureInstanceKHR in2 = in;
+      in2.accelerationStructureReference = blas2_addr;
+      memcpy((char *)ib.map + sizeof in, &in2, sizeof in2);
+   }
    VkAccelerationStructureGeometryKHR tg = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR };
    tg.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
    tg.geometry.instances = (VkAccelerationStructureGeometryInstancesDataKHR){ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR, NULL, VK_FALSE, { ib.addr } };
    VkAccelerationStructureBuildGeometryInfoKHR tbi = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR, NULL,
       VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, (VkBuildAccelerationStructureFlagsKHR)build_flags, VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
       VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &tg };
-   uint32_t one = 1; VkAccelerationStructureBuildSizesInfoKHR tsz = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
+   uint32_t one = ninst; VkAccelerationStructureBuildSizesInfoKHR tsz = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
    vkGetAccelerationStructureBuildSizesKHR(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &tbi, &one, &tsz);
    struct buf tstore = mkbuf(tsz.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR);
    struct buf tscratch = mkbuf(tsz.buildScratchSize + 4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
    VkAccelerationStructureCreateInfoKHR tci = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, NULL, 0, tstore.b, 0, tsz.accelerationStructureSize, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR };
    CK(vkCreateAccelerationStructureKHR(dev, &tci, NULL, &tlas));
    tbi.dstAccelerationStructure = tlas; tbi.scratchData.deviceAddress = (tscratch.addr + 255) & ~255ull;
-   VkAccelerationStructureBuildRangeInfoKHR trange = { 1, 0, 0, 0 }; const VkAccelerationStructureBuildRangeInfoKHR *tpr = &trange;
+   VkAccelerationStructureBuildRangeInfoKHR trange = { ninst, 0, 0, 0 }; const VkAccelerationStructureBuildRangeInfoKHR *tpr = &trange;
    SUBMIT(vkCmdBuildAccelerationStructuresKHR(cb, 1, &tbi, &tpr));
 
    /* rays: a grid straight down onto the strip, plus oblique rays; each ray set is run under four flag settings */
@@ -411,13 +541,16 @@ int main(int argc, char **argv)
       seed = seed * 1664525u + 1013904223u; float fx = (seed >> 8 & 0xffff) / 65535.f;
       seed = seed * 1664525u + 1013904223u; float fy = (seed >> 8 & 0xffff) / 65535.f;
       int layers = !strcmp(argv[3], "layers");
-      float xspan = layers ? 1.5f : 2.f * ntri[0] + 1.f;
-      float yspan = layers ? 1.5f : ngeom > 1 ? 2.8f : 1.4f;
+      int mixed = !strcmp(argv[3], "mixed");
+      float xspan = layers ? 1.5f : mixed ? 6.0f : 2.f * ntri[0] + 1.f;
+      float yspan = layers ? 1.5f : mixed ? 2.5f : ngeom > 1 ? 2.8f : 1.4f;
       float x = fx * xspan - 0.5f, y = fy * yspan - 0.2f;
-      /* deterministic rays at the split boundary and the second geometry, independent of the random grid */
+      /* deterministic rays at the split boundary and the second geometry, independent of the random grid.
+       * y=0.25 keeps x=2*idx+0.5 strictly inside the triangle (y=0.5 was exactly on its diagonal edge, where
+       * watertight edge rules may reject one side of a shared edge). */
       if (i < 8 && ntri[0] > 4096) {
          int idx = i == 0 ? 0 : i == 1 ? 4095 : i == 2 ? 4096 : i == 3 ? 4097 : ntri[0] - 1;
-         x = 2.f * idx + 0.5f; y = 0.5f;
+         x = 2.f * idx + 0.5f; y = 0.25f;
       } else if (i >= 8 && i < 12 && !strcmp(argv[3], "gbig")) {
          x = (float)(i - 8) * 1025.f + 400.f; y = 1.7f;
       }
@@ -467,19 +600,24 @@ int main(int argc, char **argv)
          struct ref_result rr = ref_hit(rays[i], rays[i] + 4, tmin, tmax, flagsets[fs], geom_opaque_mask, inst_flags, confirm, mirror);
          int gh = o[i][0] != 0xffffffffu; float gt; memcpy(&gt, &o[i][0], 4);
          uint32_t gprim = o[i][1] & 0xffffu, gcand = o[i][1] >> 16;
+         uint32_t gtype = o[i][3] & 0xffu;
+         /* Each instance references its own BLAS, so geometry indices are BLAS-local (0 for both mixed BLASes). */
+         uint32_t exp_geom = mixed_scene ? 0 : rr.geom;
+         uint32_t exp_inst = mixed_scene && rr.geom == 1 ? 1 : 0;
          int ok = rr.hit == gh && rr.candidates == gcand && (!rr.hit ||
                   (fabsf(gt - rr.t) <= 4e-6f * fmaxf(1.f, fabsf(rr.t)) && gprim == rr.prim &&
-                   (o[i][3] >> 16) == rr.geom && (int)((o[i][3] >> 8) & 1) == rr.front));
+                   (o[i][3] >> 16) == exp_geom && o[i][2] == exp_inst && gtype == rr.type &&
+                   (rr.type != 1 || (int)((o[i][3] >> 8) & 1) == rr.front)));
          hits += rr.hit; badf += !ok;
-         if (!ok && badf <= 3) printf("  ray %d: reference %s t=%g prim=%u geom=%u front=%d cand=%u, device %s t=%g prim=%u geom=%u front=%u cand=%u\n",
-                                      i, rr.hit ? "hit" : "miss", rr.t, rr.prim, rr.geom, rr.front, rr.candidates,
-                                      gh ? "hit" : "miss", gt, gprim, o[i][3] >> 16, (o[i][3] >> 8) & 1, gcand);
+         if (!ok && badf <= 3) printf("  ray %d: reference %s t=%g prim=%u geom=%u type=%u front=%d cand=%u, device %s t=%g prim=%u geom=%u type=%u front=%u cand=%u\n",
+                                      i, rr.hit ? "hit" : "miss", rr.t, rr.prim, rr.geom, rr.type, rr.front, rr.candidates,
+                                      gh ? "hit" : "miss", gt, gprim, o[i][3] >> 16, gtype, (o[i][3] >> 8) & 1, gcand);
       }
       printf("%s flags=0x%03x: %d of %d rays differ\n", badf ? "FAIL" : "ok  ", flagsets[fs], badf, NR);
       bad += badf;
    }
-   printf("%s case %s (%d geometries, %d triangles), geom-opaque=0x%x inst-flags=0x%x confirm=%u tmin=%g tmax=%g mirror=%d copy-blas=%d compact-query=%d update=%d serialize=%d build-flags=0x%x, NVK_HWRT_QUERY=%s, %d reference hits over %d flag sets\n",
-          bad ? "FAIL" : "PASS", argv[3], ngeom, total, geom_opaque_mask, inst_flags, confirm, tmin, tmax, mirror, copy_blas, compact_query, update, serialize, build_flags,
+   printf("%s case %s (%d geometries, %d triangles, %d AABBs), geom-opaque=0x%x inst-flags=0x%x confirm=%u tmin=%g tmax=%g mirror=%d copy-blas=%d compact-query=%d update=%d serialize=%d indirect=%d host=%d build-flags=0x%x, NVK_HWRT_QUERY=%s, %d reference hits over %d flag sets\n",
+          bad ? "FAIL" : "PASS", argv[3], ngeom, total, total_aabb, geom_opaque_mask, inst_flags, confirm, tmin, tmax, mirror, copy_blas, compact_query, update, serialize, indirect, host, build_flags,
           getenv("NVK_HWRT_QUERY") ? getenv("NVK_HWRT_QUERY") : "unset", hits, nflag_sets);
    return bad != 0;
 }

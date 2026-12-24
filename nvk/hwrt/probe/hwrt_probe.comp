@@ -19,7 +19,9 @@ void main()
    rayQueryInitializeEXT(rq, tlas, pc.flags, pc.mask, a.xyz, a.w, b.xyz, b.w);
    uint cand = 0;
    while (rayQueryProceedEXT(rq)) {
-      if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+      uint ct = rayQueryGetIntersectionTypeEXT(rq, false);
+      if (ct == gl_RayQueryCandidateIntersectionTriangleEXT ||
+          ct == gl_RayQueryCandidateIntersectionAABBEXT) {
          cand++;
          if (pc.confirm != 0)
             rayQueryConfirmIntersectionEXT(rq);
@@ -30,9 +32,12 @@ void main()
       outb.o[i] = uvec4(0xffffffffu, cand << 16, 0, 0);
       return;
    }
+   uint is_tri = ty == gl_RayQueryCommittedIntersectionTriangleEXT ? 1u : 2u;
+   uint front = (ty == gl_RayQueryCommittedIntersectionTriangleEXT &&
+                 rayQueryGetIntersectionFrontFaceEXT(rq, true)) ? 256u : 0u;
    outb.o[i] = uvec4(floatBitsToUint(rayQueryGetIntersectionTEXT(rq, true)),
                      uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true)) | (cand << 16),
                      uint(rayQueryGetIntersectionInstanceIdEXT(rq, true)),
-                     1u | (rayQueryGetIntersectionFrontFaceEXT(rq, true) ? 256u : 0u) |
+                     is_tri | front |
                      (uint(rayQueryGetIntersectionGeometryIndexEXT(rq, true)) << 16));
 }
