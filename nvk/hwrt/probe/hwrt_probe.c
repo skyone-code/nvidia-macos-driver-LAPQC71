@@ -133,6 +133,9 @@ static void scene(const char *c)
 struct ref_isect { float t; uint32_t prim, geom; int front; uint32_t type; };
 struct ref_result { int hit; float t; uint32_t prim, geom, candidates, type; int front; };
 static struct ref_isect ref_hits[MAX_REF_HITS];
+/* Hits at the nearest distance; a BVH may return any of them when several primitives tie on t. */
+static struct ref_isect ref_alt[64];
+static int ref_nalt;
 
 static int ref_isect_cmp(const void *a, const void *b)
 {
@@ -194,6 +197,7 @@ static struct ref_result ref_hit(const float *o, const float *d, float tmin, flo
       }
    }
    if (nh > 1) qsort(ref_hits, (size_t)nh, sizeof ref_hits[0], ref_isect_cmp);
+   ref_nalt = 0;
    for (int k = 0; k < nh; k++) {
       struct ref_isect h = ref_hits[k];
       int front = h.type == 1 ? h.front : 0;
@@ -209,13 +213,14 @@ static struct ref_result ref_hit(const float *o, const float *d, float tmin, flo
       if (flags & 0x02u) opaque = 0;     /* NoOpaque overrides Opaque, as in nvk_build_hit_is_opaque */
       if (opaque && (flags & 0x40u)) continue;
       if (!opaque && (flags & 0x80u)) continue;
-      if (opaque) {
+      if (!opaque) r.candidates++;
+      if (opaque || confirm) {
          r.hit = 1; r.t = h.t; r.prim = h.prim; r.geom = h.geom; r.type = h.type; r.front = front;
-         return r;
-      }
-      r.candidates++;
-      if (confirm) {
-         r.hit = 1; r.t = h.t; r.prim = h.prim; r.geom = h.geom; r.type = h.type; r.front = front;
+         ref_nalt = 0;
+         for (int k2 = k; k2 < nh && ref_nalt < 64; k2++) {
+            if (ref_hits[k2].t != h.t) break;
+            ref_alt[ref_nalt++] = ref_hits[k2];
+         }
          return r;
       }
    }
@@ -604,8 +609,15 @@ int main(int argc, char **argv)
          /* Each instance references its own BLAS, so geometry indices are BLAS-local (0 for both mixed BLASes). */
          uint32_t exp_geom = mixed_scene ? 0 : rr.geom;
          uint32_t exp_inst = mixed_scene && rr.geom == 1 ? 1 : 0;
-         int ok = rr.hit == gh && rr.candidates == gcand && (!rr.hit ||
-                  (fabsf(gt - rr.t) <= 4e-6f * fmaxf(1.f, fabsf(rr.t)) && gprim == rr.prim &&
+         int prim_ok = gprim == rr.prim;
+         for (int k2 = 0; !prim_ok && k2 < ref_nalt; k2++)
+            if (ref_alt[k2].prim == gprim && ref_alt[k2].geom == rr.geom && ref_alt[k2].type == rr.type) prim_ok = 1;
+         /* A confirmed hit at a distance shared by several primitives may confirm any of them, so the candidate count
+          * is allowed to include the other tied primitives walked before it. */
+         int cand_ok = rr.candidates == gcand || (rr.hit && confirm && ref_nalt > 1 &&
+              gcand >= rr.candidates && gcand <= rr.candidates + ref_nalt - 1);
+         int ok = rr.hit == gh && cand_ok && (!rr.hit ||
+                  (fabsf(gt - rr.t) <= 4e-6f * fmaxf(1.f, fabsf(rr.t)) && prim_ok &&
                    (o[i][3] >> 16) == exp_geom && o[i][2] == exp_inst && gtype == rr.type &&
                    (rr.type != 1 || (int)((o[i][3] >> 8) & 1) == rr.front)));
          hits += rr.hit; badf += !ok;
