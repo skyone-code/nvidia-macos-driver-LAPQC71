@@ -197,7 +197,7 @@
 +   put32(hw, 8, args.hw_size);
 +   put32(hw, 0x20, root_off);
 +   put32(hw, 0x24, 0u);
-+   put32(hw, 0x58, triangles ? geometry_entries : 1u);
++   put32(hw, 0x58, tlas ? 1u : 0u);
 +   put32(hw, 0x60, leaf_count);
 +   put32(hw, 0xd0, uint32_t(hw));
 +   put32(hw, 0xd4, uint32_t(hw >> 32u));
@@ -286,7 +286,7 @@
 -                        DEREF(REF(nvk_hwrt_appendix)(blas_app)).has_procedural & 1u);
 -            } else {
 -               missing = 2u;
-+      uint ncomp = tail;
++      uint ncomp = tail; put32(hw, 0x58, ncomp);
 +      uint leaves_off = 0x80u + ncomp * 0x80u;
 +      uint leaf_st[2048];
 +      uint leaf_cur = 0u;

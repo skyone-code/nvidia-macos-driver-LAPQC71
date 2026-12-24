@@ -85,17 +85,17 @@ generation it does not know, so replacing a provisional row never leaves two lay
 
 | id | field | status | evidence or procedure |
 |---|---|---|---|
-| R01 | word 0 of a bottom level is `0x00100003` | MEASURED | 8 recorded builds |
+| R01 | word 0 is a type/variant word: `0x00100003` triangle BLAS (fast trace), `0x00080003` top level, `0x00000003` AABB BLAS, `0x00110003` compaction, `0x00120003` update, `0x12100003` OMM | MEASURED | 8 earlier builds plus all 137 files of the 2026-12-23 full Turing capture (`turing_full_dump_check.py`) |
 | R02 | word 1 records the build flags: 5 in the 2026-12-23 Turing captures (`build_flags=0x4`), 7 in the earlier 8-build set; the SM75 encoder writes 5 | MEASURED | 8 earlier builds plus the 2026-12-23 Windows Turing dump |
 | R03 | word 2 is the total size | MEASURED | 8 recorded builds |
-| R04 | u64 at 0x20 is the root offset, 0x380 in every build | MEASURED | 8 recorded builds |
+| R04 | u64 at 0x20 is the completion-tree root: `0x380` in triangle fast-trace BLASs, `0x200` in fast-build BLASs, `0x400` in AABB BLASs, `0x480`/`0x500` in 1/16-triangle OMM, and variable in top levels | MEASURED | 8 recorded builds plus the full Turing capture |
 | R05 | u64 at 0x40 is all ones | MEASURED | 8 recorded builds |
 | R06 | u32 at 0x48 is 0x180 | MEASURED | 8 recorded builds |
-| R07 | u32 at 0x58 was 1 in every single-geometry build, but is not the geometry count | CORRECTED | 2026-12-23 `blas_multigeom` has 2 geometries and 0x58 = 10; `blas_96tri` has 1 geometry and 0x58 = 11. Exact meaning is still open; the SM75 encoder writes its geometry-table entry count there and traversal passes |
-| R08 | u32 at 0x60 is the primitive count | MEASURED | 8 recorded builds (1, 2, 4, 8, 16, 32, 64) plus 96 and 100 in the 2026-12-23 Turing dump |
+| R07 | u32 at 0x58 is the number of 128 B completion nodes reachable from the root | MEASURED | full Turing capture: 1/2/8/16/32/64/70/71/96/128/256/512 triangles give 1/1/1/1/2/8/9/9/11/11/21/44 nodes; 1/16 AABB give 1/3; 1/8/16/64/256-instance TLAS give 1/1/4/14/43; `turing_full_dump_check.py` walks the tree and matches every value. `blas_multigeom` 2 geometries = 10 nodes, `blas_96tri` 1 geometry = 11 nodes |
+| R08 | u32 at 0x60 is the triangle count; u32 at 0x5c is the AABB count; u32 at 0x74 repeats the primitive/instance count | MEASURED | 8 recorded builds, 1..512 triangle builds, 1/16 AABB, and 1..256-instance TLAS in the full Turing capture |
 | R09 | u64 at 0xd0 is the structure's own address | MEASURED | 8 recorded builds |
 | R10 | size law: 1..8 prims 2560 B, 16 prims 3584, 32 prims 3712, 64 prims 5632 | MEASURED | 8 recorded builds |
-| R11 | u32 at 0x10: geometry section offset 0x400, then 0x800, 0x880, 0xa00; 0xc00 for 96 triangles in the 2026-12-23 dump | MEASURED | 8 recorded builds plus the 96-triangle Turing capture |
+| R11 | u32 at 0x10 is the geometry-section offset: `0x400`..`0xa00` in small triangle fast-trace BLASs, `0xc00` for 96 triangles, `0x280`/`0x580` in fast-build 1/96, `0x500`/`0x980` in OMM, `0` in AABB | MEASURED | 8 recorded builds plus the full Turing capture |
 | R12 | vertex 0 verbatim at the section start | MEASURED | the three v0 pokes |
 | R13 | box maximum at section +0x90 | MEASURED | the v0x and v1x pokes |
 | R20 | leaf packing of vertices 1 and 2, exponent at 0x47c | UNMEASURED | P2 |
@@ -108,6 +108,12 @@ generation it does not know, so replacing a provisional row never leaves two lay
 | R27 | tmin and tmax inclusive or exclusive | MEASURED (probe) | SM75 rejects an exact tmin/tmax equality; one ulp inside hits, one ulp outside misses (2026-12-24, case A). The model still uses inclusive for software traversal; the lowering's +1-bit advance is unaffected |
 | R28 | facing bit under a mirrored instance transform | MEASURED (probe) | SM75 facing is determined in object space: mirroring the instance transform does not flip front/back; the instance flip-facing flag does. Both paths and the CPU object-space reference agree (2026-12-24) |
 | R29 | whether the hardware reads the self address at 0xd0 | MEASURED (probe) | A raw BLAS copy to a new address with the source bytes zeroed still traverses and hits (A, n512, 2026-12-24); traversal does not read 0xd0 |
+| R30 | AABB completions use mode byte `0x00`; AABB leaf slots carry meta high byte `0x41`, child slots `0x00`; the six quantised bytes decode to the input AABBs in the node's `origin`/`scale` frame | MEASURED (dump) | 1 and 16 AABB dumps: all 16 boxes decode to the input grid; root and child frames use CEIL(log2(max extent)) exponents (1 and 4/8) and max = origin + (q1+1)*scale/256 |
+| R31 | OMM structures: `0x18` points to a 128 B descriptor holding the micromap buffer address, `0x20 = 0x18 + 0x80` is the root, each primitive has a 16 B entry at `0x180` (`prim_id`, `0x83000000`, `micromap_buffer + 0x180 + i` low word, `0x1a000000`) | MEASURED (dump) | 1 and 16 triangle OMM dumps (`turing_full_dump_check.py`) |
+| R32 | compaction: build with `ALLOW_COMPACTION` (0x2) yields word 0 `0x00110003`, `0x68` shrinks (1 tri 12->1, 96 tri 36->20), `0x6c` stays (12/36), and the compacted copy changes `0x2`/`0x10` | MEASURED (dump) | 1/96-triangle `blas_*_compact` + `_compacted` dumps |
+| R33 | fast-build (`PREFER_FAST_BUILD`, 0x8): word 0 stays `0x00100003`, root moves to `0x200`, geometry section to `0x280` (1 tri) / `0x580` (96), total falls to 768 / 5504 B; `0x58` is still the completion-node count (1 / 5) | MEASURED (dump) | `blas_1tri_fastbuild`, `blas_96tri_fastbuild` |
+| R34 | update (`ALLOW_UPDATE`, 0x1): word 0 is `0x00120003`; initial and updated buffers share the word, root moves (1 tri `0x480`, 96 tri `0x580`) and sizes grow over the fast-trace build (2944/8832 B) | MEASURED (dump) | `dump_state/blas_*_update*` |
+| R35 | geometry flags: non-opaque triangle leaves set bit 31 of the slot meta word (`word1 = 0x81ffff00` for one triangle vs `0x01ffff00` for opaque) | MEASURED (dump) | `blas_1tri_nonopaque`, `blas_96tri_nonopaque` |
 
 Generation 1 writes, for the rows it has no measurement for: 2-child nodes of 128 bytes in the layout of
 `nvk_hwrt_layout.h`, triangle leaves of 64 bytes holding the nine floats verbatim, and a top level of 128-byte instance
@@ -393,15 +399,17 @@ The real missing pieces and their exact code causes:
    the table from the first primitive of each sub-geometry; the lowering adds `primitive_base` to `prim` and returns
    `logical_geometry`. This is host-testable in `hwrt_ref.c` before any card run; the 16-bit hardware geometry field
    still caps the number of sub-geometries at 65536.
-2. **Hardware AABB/OMM.** No verified raw box leaf format exists on SM75. The black-box extent sweeps above never
-   produced a nonzero child box; the current lowering therefore runs the software box walk after the hardware
-   triangle asks (`has_procedural`). Do not guess a box leaf into the encoder: the next step is a vendor-driver dump
-   from Windows (the open item in the P3 list) or a targeted `poke_box` probe.
-3. **Compressed/fast-build variants.** The SM75 encoder always writes the measured uncompressed one-triangle-per-128-B
-   block with a fixed header (word 1 = 5); compressed leaf encoding and non-fast-build vendor layouts remain
-   unmeasured. The 2026-12-23 vendor `blas_96tri`/`blas_multigeom` dumps show compact vendor triangle blocks, but the
-   encoding is not decoded. Compaction/update are not advertised by NVK for software structures either; copy
-   relocation remains the only supported transform.
+2. **Hardware AABB/OMM.** The full Turing capture now contains 1/16-AABB and 1/16-OMM structures (see below);
+   the AABB completion mode (`0x00`), leaf meta (`0x41`), child links and quantised-box encoding are decoded from
+   those dumps (`turing_full_dump_check.py` validates all 16 boxes). Still open is the query side: the current
+   lowering only receives triangle results from the TTU and runs the software box walk (`has_procedural`), so a
+   probe must establish whether the TTU returns a box candidate and in which result field before the encoder and
+   lowering can switch to hardware boxes/OMM.
+3. **Compressed/fast-build variants.** The full Turing capture measures the header/tree differences for fast-build
+   (root 0x200, geometry 0x280/0x580, 768/5504 B), compaction (word0 `0x00110003`, shrink) and update (`0x00120003`);
+   the vendor raw triangle-block packing is still not decoded, and our SM75 encoder still emits its own uncompressed
+   128 B blocks while ignoring the requested mode. All requested mode flags (0/4/7/8) already pass on the card with
+   that layout. Compaction/update are not advertised by NVK for software structures either.
 4. **Candidate/any-hit parity probe (implemented and card-verified 2026-12-24; see next section).** The lowering's
    classification is CPU-tested, and the hardware-facing boundary combinations (geometry opaque vs instance force
    flags, cull front/back, flip facing, skip triangles, terminate, CullOpaque/CullNoOpaque, confirm/reject candidates)
@@ -414,9 +422,9 @@ No clock or driver-setting change is required for item 1; it is a pure encoder/l
 - `nvk_hwrt_geometry` is 12 bytes: `geometry_id_and_flags`, `first_leaf`, `primitive_base`. `encode_ttu.comp` pre-scans
   the leaves, maps each logical geometry to `ceil(n / 4096)` hardware sub-geometries, emits the sub-geometry index in
   `0x78`, fills a table entry from the first leaf of each sub-geometry and writes the actual sub-geometry count into
-  the header `0x58` and appendix. `nvk_nir_lower_ray_queries.c` adds `primitive_base` to the hardware primitive and
-  returns the logical geometry; SM120 behavior is unchanged. `nvk_hwrt_place` budgets
-  `geometry_count + leaf_node_count / 4096` entries.
+  the appendix (header `0x58` was later corrected to the completion-node count, R07). `nvk_nir_lower_ray_queries.c`
+  adds `primitive_base` to the hardware primitive and returns the logical geometry; SM120 behavior is unchanged.
+  `nvk_hwrt_place` budgets `geometry_count + leaf_node_count / 4096` entries.
 - The completion tree arrays in `encode_ttu.comp` (`st`, `cn`, `first`, `par`, `pslot`, `leaf_st`, `stack`) were
   1024 entries. For 7680-8192 leaves the tree has root + 10 + 100 + 1000 = 1111 nodes (e.g. 8192 leaves), overflowing
   them and faulting the TTU; they are now 2048 entries (covers up to 70000 leaves).
@@ -472,12 +480,48 @@ No clock or driver-setting change is required for item 1; it is a pure encoder/l
 - **Build flags:** `--build-flags 0, 4 (prefer fast trace), 8 (prefer fast build), 7` all pass case A on the hardware
   path. The SM75 encoder ignores the requested mode and always emits the measured uncompressed layout with header
   word 1 = 5; these runs confirm the emitted structure is usable under every request, not a vendor fast-build layout.
-- **Vendor dump check:** the 2026-12-23 Turing dump has 96- and 100-primitive builds confirming header 0x60/0x70/0x74
-  and geometry section offsets 0xc00/0xc80 (R08/R11). Its `blas_multigeom` has 2 geometries but header 0x58 = 10 and
-  `blas_96tri` has 1 geometry but 0x58 = 11, which disproves the earlier "0x58 is geometry count" reading (R07 is
-  now marked corrected; the field's exact meaning is still open). Both captures use `build_flags=0x4` and header
-  word 1 = 5. The dump contains only triangle BLAS and TLAS scenes: no AABB/OMM scene and no non-fast-build capture,
-  so audit items 2 and 3 remain open.
+- **Vendor dump check:** the first 2026-12-23 archive (7 scenarios) has 96- and 100-primitive builds confirming
+  header 0x60/0x70/0x74 and geometry section offsets 0xc00/0xc80 (R08/R11). Its `blas_multigeom` has 2 geometries
+  but header 0x58 = 10 and `blas_96tri` has 1 geometry but 0x58 = 11, which disproves the earlier "0x58 is geometry
+  count" reading; the full archive later pinned 0x58 to the completion-node count (R07). The full capture also
+  contains AABB/OMM/fast-build/compact/update scenes, see the next section.
+
+### SM75 full Windows capture: AABB, OMM, compaction, update and fast-build (2026-12-24, dump review)
+
+The complete `turing_rt_dump_all.zip` (137 files: `dump/`, `dump_extra/`, `dump_omm/`, `dump_state/`, Windows
+sources and `vk_caps.txt`) is reproducible with `python3 nvk/hwrt/turing_full_dump_check.py <extracted dir>` (44
+binaries checked, 0 failures). The rows R01/R04/R07/R08/R11/R30..R35 record what it settles:
+
+- **Header word 0 flags:** triangle BLAS `0x00100003`, top level `0x00080003`, AABB BLAS `0x00000003`, compaction
+  `0x00110003`, update `0x00120003`, OMM `0x12100003`. Word 2 is always the copied size.
+- **0x58 is the completion-node count:** walking valid slots from the root (`meta` high byte 0 = child link, children
+  contiguous at `index + word 0x1c`) equals 0x58 for every one of the 44 binaries: 1..512 triangles give
+  1/1/1/1/2/8/9/9/11/11/21/44, TLAS 1..256 instances give 1/1/4/14/43, AABB 1/16 give 1/3, OMM 1/16 give 1.
+- **AABB BLAS:** mode byte `0x00` on completion nodes, leaf slots use meta high byte `0x41`, child slots `0x00`.
+  Root/child quantisation frames use `exp = 127 + ceil(log2(max_extent))` (1 AABB: 1/1/1, 16 AABB: 8/8/1 at root,
+  4/4/1 in children) and store the inclusive max cell `q1`, so `max = origin + (q1 + 1) * scale / 256`; all 16 input
+  boxes decode back within one cell. Header has no geometry section (`0x10 = 0`), `0x5c/0x64/0x74` carry 1/16.
+- **OMM:** `0x18` points to a 128 B descriptor whose first qword is the micromap buffer address; `0x20 = 0x18 + 0x80`
+  is the completion root; `0x180` holds one 16 B entry per primitive: `prim_id`, `0x83000000`, low word of
+  `micro_buffer + 0x180 + i`, `0x1a000000`. `0x10` is the geometry-section offset (0x500 / 0x980).
+- **Compaction:** `ALLOW_COMPACTION | PREFER_FAST_TRACE` (0x6) produces word0 `0x00110003`; `0x68` shrinks (1 tri
+  12->1, 96 tri 36->20), `0x6c` stays (12/36), the compacted copy shrinks the header size/root/section fields
+  (1 tri 2816->1152 B, 96 tri 7936->4864 B) while keeping the same reachable completion tree.
+- **Fast build:** `PREFER_FAST_BUILD` (0x8) keeps word0 `0x00100003` but moves root to `0x200` and the geometry
+  section to `0x280`/`0x580`, shrinking 1 tri 2560->768 B and 96 tri 7680->5504 B; 0x58 is still 1/5 completion
+  nodes. The vendor fast-build triangle block packing itself remains undecoded.
+- **Update:** `ALLOW_UPDATE | PREFER_FAST_TRACE` (0x5) gives word0 `0x00120003` on both initial and updated
+  buffers; the updated root moves (`0x480`/`0x580`) and the buffers are 2944/8832 B.
+- **Non-opaque geometry:** bit 31 of the leaf slot meta word is set (`0x81` vs `0x01`), matching the earlier
+  probe rule; the rest of the slot word is unchanged.
+
+The SM75 encoder now writes the header `0x58` as its own completion-node count (1 for a single node, 11 for 8192
+leaves) and keeps TLAS at 1; rebuilt `libvulkan_nouveau.dylib` and re-ran card cases A/n96/n512/n4096/n8192/big/
+gbig/layers with `NVK_HWRT_QUERY=1` (all PASS, WindowServer stayed up).
+
+Remaining for audit items 2 and 3: a card probe for the TTU's AABB/OMM result delivery (the completion-tree encoding
+is no longer a blocker), and decoding the vendor fast-build/compressed triangle blocks if we want to match their
+build mode instead of emitting our own layout under every flag.
 
 ## Checks that run without a card
 
