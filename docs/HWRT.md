@@ -151,8 +151,9 @@ fault, as for every other GPU run. Only the process that sets `NVK_HWRT_QUERY` i
 **The probe.** `nvk/hwrt/probe/hwrt_probe.c` with `hwrt_probe.comp` builds a bottom and top level structure through the
 driver under test, queries 256 rays under four flag sets (opaque, cull back, cull front, non-opaque with every candidate
 confirmed) and compares each ray with a CPU reference; `--dump <dir>` writes `blas_<case>.bin` for `hwrt_layout_check.py`.
-Cases `A`, `nNN` (NN triangles in a strip) and `big`. It compiles clean against the Vulkan headers and its shader compiles
-with glslang; it has not been run on a card.
+Cases `A`, `nNN` (NN triangles in a strip, up to 8192), `big` and `gbig` (two geometries: 4097 triangles in geometry 0 and
+8 wide triangles above them in geometry 1). It compiles clean against the Vulkan headers and its shader compiles with
+glslang; the Turing cases below were run on the card.
 `glslangValidator -V --target-env vulkan1.2 hwrt_probe.comp -o hwrt_probe.spv`, then
 `NVK_HWRT_QUERY=1 ./hwrt_probe <loader dylib> hwrt_probe.spv A`.
 
@@ -354,16 +355,22 @@ are removed.
 - TLAS completion trees (`mode 0xa0`) and BLAS completion trees are multi-level. A BLAS leaf completion (`mode 0x60`)
   holds up to 10 slots x 7 raw 128 B triangle blocks (70 triangles); larger BLASs use a `mode 0x40` root and
   `mode 0x60` child completions. Child back-pointers are `w20 = parent_slot << 28` and `w24 = parent_index - index`.
-- Raw triangle blocks encode `0x78 = 0x80000000 | (geometry_index << 12) | triangle_index_in_geometry`; geometry
-  tables are emitted per geometry. Returned fields (`t`, primitive, instance, geometry, custom index, SBT offset,
-  front face, barycentrics, object-space ray and object/world matrices) are read through the normal lowering path.
+- Raw triangle blocks encode `0x78 = 0x80000000 | (hw_geometry << 12) | (triangle_index & 0xfff)`. A logical geometry
+  with more than 4096 triangles is split into `ceil(n / 4096)` hardware sub-geometries; the geometry table has one
+  12-byte entry per hardware sub-geometry (`geometry_id_and_flags`, `first_leaf`, `primitive_base`), and the lowering
+  adds `primitive_base` to the returned primitive and returns the logical geometry from the table entry. Returned
+  fields (`t`, primitive, instance, geometry, custom index, SBT offset, front face, barycentrics, object-space ray
+  and object/world matrices) are read through the normal lowering path.
 
 Verified on RTX 2070 Super Max-Q (TU106, SM75): single-instance n64/n70/n71/n128/n512/n1024 BLASs pass;
 multi-instance (12 instances, non-trivial transforms, custom/SBT fields) with multi-level BLAS returns full fields;
-dual-geometry BLAS returns the correct geometry index for both geometry 0 and geometry 1.
+dual-geometry BLAS returns the correct geometry index for both geometry 0 and geometry 1. On 2026-12-24 the >4096
+split was verified with `NVK_HWRT_QUERY=1`: n4095, n4096, n4097, n5000, n7000, n8191, n8192, `big` and `gbig` all pass
+all four flag sets (A/n64/n512/n4095/n4096 also still agree with the unset software path).
 
-Known limits: the raw triangle block carries a 12-bit triangle index per geometry (4096 primitives per geometry);
-compressed leaves, indexed/stride/non-opaque/firstVertex geometry, AABB/OMM, compaction and update remain unimplemented.
+Known limits: the 16-bit hardware geometry field caps the number of hardware sub-geometries at 65536; compressed
+leaves, hardware AABB/OMM, compaction and update remain unimplemented. The unset software walk still misses the
+deterministic boundary rays for >4096 triangles (pre-existing, reproduced with the installed 3.4.7 NVK).
 
 ### SM75 remaining gaps: code audit (2026-12-24, no card run)
 
@@ -376,7 +383,7 @@ items do not need a new hardware format; they need a probe matrix to confirm the
 
 The real missing pieces and their exact code causes:
 
-1. **More than 4096 triangles in one geometry.** `ttu-sm75-rt.patch` writes the raw block as
+1. **More than 4096 triangles in one geometry (implemented and card-verified 2026-12-24; see next section).** `ttu-sm75-rt.patch` writes the raw block as
    `0x80000000 | ((geom & 0xFFFF) << 12) | (triangle_id & 0xFFF)`; both ids are truncated. The geometry table has one
    8-byte entry per logical geometry and is filled only when `triangle_id == 0`, while the lowering reads `prim`
    straight from the hardware word and uses `geom` as the returned geometry index. Proposed split: turn every logical
@@ -400,6 +407,27 @@ The real missing pieces and their exact code causes:
    ray by ray.
 
 No clock or driver-setting change is required for item 1; it is a pure encoder/lowering/table-size change.
+
+### SM75 >4096 triangles and completion tree fix (2026-12-24, card run)
+
+- `nvk_hwrt_geometry` is 12 bytes: `geometry_id_and_flags`, `first_leaf`, `primitive_base`. `encode_ttu.comp` pre-scans
+  the leaves, maps each logical geometry to `ceil(n / 4096)` hardware sub-geometries, emits the sub-geometry index in
+  `0x78`, fills a table entry from the first leaf of each sub-geometry and writes the actual sub-geometry count into
+  the header `0x58` and appendix. `nvk_nir_lower_ray_queries.c` adds `primitive_base` to the hardware primitive and
+  returns the logical geometry; SM120 behavior is unchanged. `nvk_hwrt_place` budgets
+  `geometry_count + leaf_node_count / 4096` entries.
+- The completion tree arrays in `encode_ttu.comp` (`st`, `cn`, `first`, `par`, `pslot`, `leaf_st`, `stack`) were
+  1024 entries. For 7680-8192 leaves the tree has root + 10 + 100 + 1000 = 1111 nodes (e.g. 8192 leaves), overflowing
+  them and faulting the TTU; they are now 2048 entries (covers up to 70000 leaves).
+- `nvk/hwrt/turing_geometry_test.c` models the encoder/lowering split and the completion tree count (7000 -> 111,
+  8192 -> 1111 <= 2048); `hwrt_probe` gained `n4097`/nNN up to `n8192`, geometry-index comparison and `gbig`.
+- Card results, RTX 2070 Super Max-Q (TU106, SM75), `NVK_HWRT_QUERY=1`, WindowServer stayed up, no fault:
+  n4095/n4096/n4097/n5000/n7000/n8191/n8192, `big` and `gbig` (geometry 0 = 4097 triangles, geometry 1 = 8 wide
+  triangles) pass all 256 rays x four flag sets. n7680 previously faulted on the 1024-entry arrays; after the fix
+  n8191/n8192 cover that leaf-count range and pass.
+- With `NVK_HWRT_QUERY` unset, n4095/n4096 and the smaller cases match the CPU reference, while n4097+ still misses
+  the deterministic boundary rays; the installed 3.4.7 NVK behaves identically, so this is a pre-existing software
+  walk limitation, not a regression from the split.
 
 ## Checks that run without a card
 

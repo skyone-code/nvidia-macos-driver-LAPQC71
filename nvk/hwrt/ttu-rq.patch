@@ -1,6 +1,6 @@
 diff -ruN a/src/nouveau/vulkan/bvh/encode.comp b/src/nouveau/vulkan/bvh/encode.comp
---- a/src/nouveau/vulkan/bvh/encode.comp	2026-11-08 23:56:44
-+++ b/src/nouveau/vulkan/bvh/encode.comp	2026-11-08 23:56:44
+--- a/src/nouveau/vulkan/bvh/encode.comp	2026-12-24 10:45:34
++++ b/src/nouveau/vulkan/bvh/encode.comp	2026-12-24 10:45:42
 @@ -194,6 +194,6 @@
        DEREF(header).compacted_size = args.bvh_size;
        /* vk_accel_struct_serialization_header: two UUIDs, three uint64 = 56 bytes, then one uint64 per instance */
@@ -10,9 +10,9 @@ diff -ruN a/src/nouveau/vulkan/bvh/encode.comp b/src/nouveau/vulkan/bvh/encode.c
     }
  }
 diff -ruN a/src/nouveau/vulkan/bvh/encode_ttu.comp b/src/nouveau/vulkan/bvh/encode_ttu.comp
---- a/src/nouveau/vulkan/bvh/encode_ttu.comp	1969-12-31 16:00:00
-+++ b/src/nouveau/vulkan/bvh/encode_ttu.comp	2026-11-08 23:56:44
-@@ -0,0 +1,241 @@
+--- a/src/nouveau/vulkan/bvh/encode_ttu.comp	1970-01-01 08:00:00
++++ b/src/nouveau/vulkan/bvh/encode_ttu.comp	2026-12-24 10:46:05
+@@ -0,0 +1,242 @@
 +/*
 + * encode_ttu.comp - the hardware half of an acceleration structure build (docs/HWRT.md).
 + *
@@ -144,9 +144,10 @@ diff -ruN a/src/nouveau/vulkan/bvh/encode_ttu.comp b/src/nouveau/vulkan/bvh/enco
 +         /* the lowering reads these per geometry; the first primitive of a geometry names it */
 +         if (s.triangle_id == 0u) {
 +            uint32_t geom = s.geometry_id_and_flags & 0xFFFFFFu;
-+            uint64_t entry = OFFSET(app_addr, args.geometry_table_offset + geom * 8u);
++            uint64_t entry = OFFSET(app_addr, args.geometry_table_offset + geom * SIZEOF(nvk_hwrt_geometry));
 +            put32(entry, 0, s.geometry_id_and_flags);
 +            put32(entry, 4, gid);
++            put32(entry, 8, 0u);
 +         }
 +         break;
 +      }
@@ -255,8 +256,8 @@ diff -ruN a/src/nouveau/vulkan/bvh/encode_ttu.comp b/src/nouveau/vulkan/bvh/enco
 +   }
 +}
 diff -ruN a/src/nouveau/vulkan/bvh/meson.build b/src/nouveau/vulkan/bvh/meson.build
---- a/src/nouveau/vulkan/bvh/meson.build	2026-11-08 23:56:44
-+++ b/src/nouveau/vulkan/bvh/meson.build	2026-11-08 23:56:44
+--- a/src/nouveau/vulkan/bvh/meson.build	2026-12-24 10:45:34
++++ b/src/nouveau/vulkan/bvh/meson.build	2026-12-24 10:45:42
 @@ -4,6 +4,10 @@
      'encode.comp',
      'nvk_encode',
@@ -278,8 +279,8 @@ diff -ruN a/src/nouveau/vulkan/bvh/meson.build b/src/nouveau/vulkan/bvh/meson.bu
    nvk_vk_bvh_include_dir + '/vk_bvh_defines.h',
  )
 diff -ruN a/src/nouveau/vulkan/bvh/nvk_build_interface.h b/src/nouveau/vulkan/bvh/nvk_build_interface.h
---- a/src/nouveau/vulkan/bvh/nvk_build_interface.h	2026-11-08 23:56:44
-+++ b/src/nouveau/vulkan/bvh/nvk_build_interface.h	2026-11-08 23:56:44
+--- a/src/nouveau/vulkan/bvh/nvk_build_interface.h	2026-12-24 10:45:34
++++ b/src/nouveau/vulkan/bvh/nvk_build_interface.h	2026-12-24 10:45:42
 @@ -24,4 +24,20 @@
     uint32_t padding;
  };
@@ -302,8 +303,8 @@ diff -ruN a/src/nouveau/vulkan/bvh/nvk_build_interface.h b/src/nouveau/vulkan/bv
 +
  #endif /* NVK_BVH_BUILD_INTERFACE_H */
 diff -ruN a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
---- a/src/nouveau/vulkan/meson.build	2026-11-08 23:56:44
-+++ b/src/nouveau/vulkan/meson.build	2026-11-08 23:56:44
+--- a/src/nouveau/vulkan/meson.build	2026-12-24 10:45:34
++++ b/src/nouveau/vulkan/meson.build	2026-12-24 10:45:42
 @@ -32,6 +32,8 @@
  nvk_files = files(
    'nvk_acceleration_structure.c',
@@ -314,8 +315,8 @@ diff -ruN a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
    'nvk_nir_ray_tracing.c',
    'nvk_nir_ray_tracing.h',
 diff -ruN a/src/nouveau/vulkan/nvk_acceleration_structure.c b/src/nouveau/vulkan/nvk_acceleration_structure.c
---- a/src/nouveau/vulkan/nvk_acceleration_structure.c	2026-11-08 23:56:44
-+++ b/src/nouveau/vulkan/nvk_acceleration_structure.c	2026-11-08 23:56:44
+--- a/src/nouveau/vulkan/nvk_acceleration_structure.c	2026-12-24 10:45:34
++++ b/src/nouveau/vulkan/nvk_acceleration_structure.c	2026-12-24 10:45:42
 @@ -17,6 +17,8 @@
   *
   * Copyright © 2023 Valve Corporation (the lavapipe implementation this follows) — SPDX-License-Identifier: MIT
@@ -549,8 +550,8 @@ diff -ruN a/src/nouveau/vulkan/nvk_acceleration_structure.c b/src/nouveau/vulkan
  
  VKAPI_ATTR void VKAPI_CALL
 diff -ruN a/src/nouveau/vulkan/nvk_bvh.h b/src/nouveau/vulkan/nvk_bvh.h
---- a/src/nouveau/vulkan/nvk_bvh.h	2026-11-08 23:56:44
-+++ b/src/nouveau/vulkan/nvk_bvh.h	2026-11-08 23:56:44
+--- a/src/nouveau/vulkan/nvk_bvh.h	2026-12-24 10:45:34
++++ b/src/nouveau/vulkan/nvk_bvh.h	2026-12-24 10:45:42
 @@ -81,7 +81,8 @@
     uint32_t serialization_size;
     uint32_t instance_count;
@@ -562,8 +563,8 @@ diff -ruN a/src/nouveau/vulkan/nvk_bvh.h b/src/nouveau/vulkan/nvk_bvh.h
  
  #define NVK_BVH_HEADER_SIZE      48
 diff -ruN a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
---- a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c	2026-11-08 23:56:44
-+++ b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c	2026-11-08 23:56:44
+--- a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c	2026-12-24 10:45:34
++++ b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c	2026-12-24 10:45:53
 @@ -5,11 +5,14 @@
  
  #include "nvk_nir_ray_tracing.h"
@@ -819,9 +820,10 @@ diff -ruN a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c b/src/nouveau/vulkan/
 +                                   nir_u2u64(b, nir_iadd(b, hw_load_u32(b, blas_app,
 +                                                                         offsetof(struct nvk_hwrt_appendix, geometry_table_offset)),
 +                                                         nir_imul_imm(b, geom, sizeof(struct nvk_hwrt_geometry)))));
-+         /* two 4-byte loads: an entry is 4-byte aligned, and NAK refuses a load wider than its alignment */
++         /* 4-byte loads: an entry is 4-byte aligned, and NAK refuses a load wider than its alignment */
 +         nir_def *geometry_id_and_flags = hw_load_u32(b, table, 0);
 +         nir_def *first_leaf = hw_load_u32(b, table, 4);
++         nir_def *primitive_base = hw_load_u32(b, table, 8);
 +         nir_def *tri_leaves = hw_load_u32(b, blas, offsetof(struct nvk_bvh_header, leaf_nodes_offset));
 +         nir_def *prim_off = nir_iadd(b, tri_leaves, nir_imul_imm(b, nir_iadd(b, first_leaf, prim), sizeof(struct nvk_bvh_triangle_node)));
 +         nir_def *prim_addr = nir_iadd(b, blas, nir_u2u64(b, prim_off));
@@ -841,9 +843,8 @@ diff -ruN a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c b/src/nouveau/vulkan/
 +            rq_store_var(b, index, vars->candidate.barycentrics,
 +                         nir_vec2(b, nir_iand_imm(b, w14, 0x7fffffff), nir_iand_imm(b, w15, 0x7fffffff)), 0x3);
 +            rq_store_var(b, index, vars->candidate.primitive_addr, prim_addr, 0x1);
-+            rq_store_var(b, index, vars->candidate.primitive_id, prim, 0x1);
-+            rq_store_var(b, index, vars->candidate.geometry_id_and_flags,
-+                         nir_ior(b, nir_iand_imm(b, geometry_id_and_flags, 0xff000000u), geom), 0x1);
++            rq_store_var(b, index, vars->candidate.primitive_id, nir_iadd(b, prim, primitive_base), 0x1);
++            rq_store_var(b, index, vars->candidate.geometry_id_and_flags, geometry_id_and_flags, 0x1);
 +            rq_store_var(b, index, vars->candidate.instance_addr, leaf, 0x1);
 +            rq_store_var(b, index, vars->candidate.sbt_offset_and_flags, sbt, 0x1);
 +            rq_store_var(b, index, vars->candidate.t, t_bits, 0x1);

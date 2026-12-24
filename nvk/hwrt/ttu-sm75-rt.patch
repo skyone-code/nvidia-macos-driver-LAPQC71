@@ -63,7 +63,7 @@
              // P2R => CoupledAlu,
 --- a/src/nouveau/vulkan/bvh/encode_ttu.comp
 +++ b/src/nouveau/vulkan/bvh/encode_ttu.comp
-@@ -59,183 +59,389 @@
+@@ -59,184 +59,421 @@
     put32(base, off, floatBitsToUint(v));
  }
  
@@ -133,9 +133,27 @@
 -         DEREF(a).has_procedural = 0u;
 -         DEREF(a).curve_table_offset = 0u;
 -         DEREF(a).curve_geometry_count = 0u;
--      }
++
++   /* One hardware geometry holds at most 4096 triangles: the 12-bit primitive field is low 12 bits of triangle_id
++    * and the hardware geometry id is a dense index over the sub-geometries of all logical geometries. */
++   uint32_t geometry_entries = 0u;
++   if (triangles && leaf_count > 0u) {
++      uint32_t cur_geom = 0xffffffffu, cur_count = 0u, cur_sub_base = 0u;
++      for (uint32_t i = 0u; i < leaf_count; i++) {
++         vk_ir_triangle_node s = DEREF(REF(vk_ir_triangle_node)(OFFSET(args.intermediate_bvh, i * SIZEOF(vk_ir_triangle_node))));
++         uint32_t geom = s.geometry_id_and_flags & 0xffffffu;
++         if (geom != cur_geom) {
++            if (cur_geom != 0xffffffffu)
++               cur_sub_base += (cur_count + 4095u) / 4096u;
++            cur_geom = geom;
++            cur_count = 0u;
++         }
++         cur_count = max(cur_count, s.triangle_id + 1u);
+       }
 -      return;
--   }
++      if (cur_geom != 0xffffffffu)
++         geometry_entries = cur_sub_base + (cur_count + 4095u) / 4096u;
+    }
  
 -   uint32_t leaf_count = args.leaf_node_count;
 -   uint32_t ir_leaf_size;
@@ -163,7 +181,7 @@
 +   put32(app_addr, 4, NVK_HWRT_LAYOUT_PROVISIONAL);
 +   put32(app_addr, 8, args.hw_size);
 +   put32(app_addr, 12, tlas ? 0u : args.geometry_table_offset);
-+   put32(app_addr, 16, tlas ? 0u : args.geometry_count);
++   put32(app_addr, 16, tlas ? 0u : (triangles ? geometry_entries : args.geometry_count));
 +   put32(app_addr, 20, 0u);
 +   put32(app_addr, 24, 0u);
 +   put32(app_addr, 28, 0u);
@@ -179,7 +197,7 @@
 +   put32(hw, 8, args.hw_size);
 +   put32(hw, 0x20, root_off);
 +   put32(hw, 0x24, 0u);
-+   put32(hw, 0x58, 1u);
++   put32(hw, 0x58, triangles ? geometry_entries : 1u);
 +   put32(hw, 0x60, leaf_count);
 +   put32(hw, 0xd0, uint32_t(hw));
 +   put32(hw, 0xd4, uint32_t(hw >> 32u));
@@ -198,9 +216,10 @@
 -         /* the lowering reads these per geometry; the first primitive of a geometry names it */
 -         if (s.triangle_id == 0u) {
 -            uint32_t geom = s.geometry_id_and_flags & 0xFFFFFFu;
--            uint64_t entry = OFFSET(app_addr, args.geometry_table_offset + geom * 8u);
+-            uint64_t entry = OFFSET(app_addr, args.geometry_table_offset + geom * SIZEOF(nvk_hwrt_geometry));
 -            put32(entry, 0, s.geometry_id_and_flags);
 -            put32(entry, 4, gid);
+-            put32(entry, 8, 0u);
 +   if (triangles) {
 +      if (leaf_count == 0u)
 +         return;
@@ -224,11 +243,11 @@
 +      /* Completion tree: a leaf completion (mode 0x60) holds at most 10 slots x 7
 +       * raw triangle blocks = 70 triangles. Larger BLASs get a mode 0x40 internal
 +       * root whose 10 child completions follow it contiguously. */
-+      uint st[1024];
-+      uint cn[1024];
-+      uint first[1024];
-+      uint par[1024];
-+      uint pslot[1024];
++      uint st[2048];
++      uint cn[2048];
++      uint first[2048];
++      uint par[2048];
++      uint pslot[2048];
 +      uint head = 0u, tail = 1u;
 +      st[0] = 0u; cn[0] = leaf_count; par[0] = 0u; pslot[0] = 0u;
 +      while (head < tail) {
@@ -269,9 +288,9 @@
 -               missing = 2u;
 +      uint ncomp = tail;
 +      uint leaves_off = 0x80u + ncomp * 0x80u;
-+      uint leaf_st[1024];
++      uint leaf_st[2048];
 +      uint leaf_cur = 0u;
-+      int stack[1024];
++      int stack[2048];
 +      int top = -1;
 +      stack[++top] = 0;
 +      while (top >= 0) {
@@ -373,6 +392,7 @@
 +         }
        }
 +      /* raw triangle blocks, one triangle per 128 B block (offset 0) */
++      uint32_t cur_geom = 0xffffffffu, cur_count = 0u, cur_sub_base = 0u;
 +      for (uint32_t i = 0; i < leaf_count; i++) {
 +         vk_ir_triangle_node s = DEREF(REF(vk_ir_triangle_node)(OFFSET(args.intermediate_bvh, i * SIZEOF(vk_ir_triangle_node))));
 +         uint64_t dst = OFFSET(hw, leaves_off + i * 128u);
@@ -381,12 +401,23 @@
 +         for (uint32_t v = 0; v < 3; v++)
 +            for (uint32_t c = 0; c < 3; c++)
 +               putf(dst, (v * 3u + c) * 4u, s.coords[v][c]);
-+         uint32_t geom = s.geometry_id_and_flags & 0xFFFFFFu;
-+         put32(dst, 0x78u, 0x80000000u | ((geom & 0xFFFFu) << 12u) | (s.triangle_id & 0xFFFu));
-+         if (s.triangle_id == 0u) {
-+            uint64_t entry = OFFSET(app_addr, args.geometry_table_offset + geom * 8u);
++         uint32_t geom = s.geometry_id_and_flags & 0xffffffu;
++         uint32_t tid = s.triangle_id;
++         if (geom != cur_geom) {
++            if (cur_geom != 0xffffffffu)
++               cur_sub_base += (cur_count + 4095u) / 4096u;
++            cur_geom = geom;
++            cur_count = 0u;
++         }
++         cur_count = max(cur_count, tid + 1u);
++         uint32_t sub = tid >> 12u;
++         uint32_t hw_geom = cur_sub_base + sub;
++         put32(dst, 0x78u, 0x80000000u | ((hw_geom & 0xFFFFu) << 12u) | (tid & 0xFFFu));
++         if ((tid & 0xFFFu) == 0u) {
++            uint64_t entry = OFFSET(app_addr, args.geometry_table_offset + hw_geom * SIZEOF(nvk_hwrt_geometry));
 +            put32(entry, 0, s.geometry_id_and_flags);
 +            put32(entry, 4, i);
++            put32(entry, 8, sub * 4096u);
 +         }
        }
 -   }
@@ -621,10 +652,12 @@
  #include "nvk_cmd_buffer.h"
  #include "nvk_device.h"
  #include "nvk_entrypoints.h"
-@@ -80,6 +83,89 @@
+@@ -78,6 +81,89 @@
+       on = e && e[0] != '\0' && e[0] != '0';
+    }
     return on;
- }
- 
++}
++
 +static VkResult
 +nvk_hwrt_as_low_va(struct nvk_device *dev, struct nvk_device_memory *mem,
 +                   uint64_t *addr_out)
@@ -706,12 +739,10 @@
 +
 +   *pAccelerationStructure = vk_acceleration_structure_to_handle(accel_struct);
 +   return VK_SUCCESS;
-+}
-+
+ }
+ 
  static void
- nvk_get_leaf_node_size(VkGeometryTypeKHR geometry_type, uint32_t *ir_leaf_node_size,
-                        uint32_t *output_leaf_node_size)
-@@ -127,18 +213,47 @@
+@@ -127,19 +213,51 @@
     uint32_t geometry_count;
     uint64_t total;                   /* the whole acceleration structure */
  };
@@ -726,7 +757,7 @@
 +      n += nvk_turing_tlas_complet_count(base + (k < rem ? 1u : 0u));
 +   return n;
 +}
- 
++
 +static uint32_t
 +nvk_turing_blas_complet_count(uint32_t leaves)
 +{
@@ -737,7 +768,7 @@
 +      n += nvk_turing_blas_complet_count(base + (k < rem ? 1u : 0u));
 +   return n;
 +}
-+
+ 
  static struct nvk_hwrt_place
  nvk_hwrt_place(VkGeometryTypeKHR geometry_type, uint32_t leaf_node_count, uint32_t geometry_count)
  {
@@ -755,15 +786,20 @@
     p.hw_offset = (uint32_t)align64(sw, NVK_HWRT_ALIGN);
 -   p.hw_size = (uint32_t)align64(NVK_HWL_HEADER_SIZE + (uint64_t)NVK_HWL_NODES_FOR(leaf_node_count) * NVK_HWL_NODE_SIZE +
 -                                 (uint64_t)leaf_node_count * leaf_size, NVK_HWRT_ALIGN);
+-   p.geometry_count = geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? 0 : geometry_count;
 +   if (tlas) {
 +      const uint64_t comp_base = align64(0x80u + (uint64_t)leaf_node_count * leaf_size, 128u);
 +      p.hw_size = (uint32_t)align64(comp_base + (uint64_t)ncomp * 0x80u, NVK_HWRT_ALIGN);
 +   } else {
 +      p.hw_size = (uint32_t)align64(0x80u + (uint64_t)ncomp * 0x80u + (uint64_t)leaf_node_count * leaf_size, NVK_HWRT_ALIGN);
 +   }
-    p.geometry_count = geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? 0 : geometry_count;
++   /* Turing splits a triangle geometry into hardware sub-geometries of at most 4096 primitives; the exact
++    * count is only known when the leaves exist, so reserve the distribution-independent upper bound. */
++   p.geometry_count = geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? 0 :
++                      geometry_count + leaf_node_count / 4096u;
     p.geometry_table_offset = NVK_HWRT_STRUCT_OFFSET + p.hw_size;
     p.total = (uint64_t)p.hw_offset + p.geometry_table_offset + (uint64_t)p.geometry_count * sizeof(struct nvk_hwrt_geometry);
+    return p;
 --- a/src/nouveau/vulkan/nvk_buffer.c
 +++ b/src/nouveau/vulkan/nvk_buffer.c
 @@ -269,6 +269,9 @@

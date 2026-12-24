@@ -10,9 +10,11 @@ cc -O2 -Wno-misleading-indentation -Wno-unused-function -I"$H" -c -o "$O/wm.o" "
 cc -O2 -Wno-misleading-indentation -Wno-unused-function -I"$H" -c -o "$O/ww.o" "$H/hwrt_wide.c"
 c++ -O2 -std=c++17 -I"$H" -c -o "$O/ws.o" "$H/hwrt_wide_shader.cpp"
 cc -o "$O/wide" "$O/wm.o" "$O/ww.o" "$O/ws.o" -lc++ -lm
+cc -O2 -Wall -Wextra -I"$H" -o "$O/turing_geometry" "$H/turing_geometry_test.c"
 step "ray-query model against the brute-force reference" "$O/model"
 step "encode mapping and walk against the model" "$O/ref"
 step "8-wide node option against the model" "$O/wide"
+step "Turing >4096 triangle geometry split and lowering mapping" "$O/turing_geometry"
 step "query request and result words against recorded device output" python3 "$H/check_ttu_abi.py"
 step "query region judge and its controls" python3 "$H/check_ttu_region.py" --selftest
 step "layout rows judge and its controls" python3 "$H/hwrt_layout_check.py" --selftest

@@ -7,8 +7,9 @@
  *   cc -O1 -o hwrt_probe hwrt_probe.c -lm            (x86_64 on the target)
  *   NVK_HWRT_QUERY=1 ./hwrt_probe <vulkan loader dylib> hwrt_probe.spv <case> [--dump <dir>]
  *
- * <case>: A (one triangle), nNN (NN triangles in a strip), big (one triangle 100 times the others plus seven small).
- * Exit 0 only when every ray matches. Written to compile against the Vulkan headers; it has not been run on a card. */
+ * <case>: A (one triangle), nNN (NN triangles in a strip, up to 8192), big (one triangle 100 times the others plus seven
+ * small), gbig (two geometries: 4097 triangles in geometry 0, eight wide triangles in geometry 1 above them).
+ * Exit 0 only when every ray matches. Written to compile against the Vulkan headers. */
 #include <dlfcn.h>
 #include <math.h>
 #include <stdio.h>
@@ -53,42 +54,67 @@ static struct buf mkbuf(VkDeviceSize size, VkBufferUsageFlags usage)
 }
 
 /* ---- the scene and the CPU reference ------------------------------------------------------------------------------- */
-static float tris[64 * 9]; static int ntri;
+#define MAX_GEOMS 4
+static float *tris[MAX_GEOMS];
+static int ntri[MAX_GEOMS];
+static int ngeom;
+
+static float *alloc_geom(int g, int n)
+{
+   tris[g] = calloc((size_t)n * 9, sizeof(float));
+   if (!tris[g]) { fprintf(stderr, "out of memory\n"); exit(2); }
+   ntri[g] = n;
+   return tris[g];
+}
 
 static void scene(const char *c)
 {
-   if (!strcmp(c, "A")) { float t[9] = { 0, 0, 0, 1, 0, 0, 0, 1, 0 }; memcpy(tris, t, sizeof t); ntri = 1; }
+   if (!strcmp(c, "A")) { float *t = alloc_geom(0, 1); float v[9] = { 0, 0, 0, 1, 0, 0, 0, 1, 0 }; memcpy(t, v, sizeof v); ngeom = 1; }
    else if (!strcmp(c, "big")) {
-      ntri = 8;
-      for (int i = 0; i < 8; i++) { float s = i == 0 ? 100.f : 1.f, x = i * 3.f; float t[9] = { x, 0, 0, x + s, 0, 0, x, s, 0 }; memcpy(tris + 9 * i, t, sizeof t); }
+      float *t = alloc_geom(0, 8); ngeom = 1;
+      for (int i = 0; i < 8; i++) { float s = i == 0 ? 100.f : 1.f, x = i * 3.f; float v[9] = { x, 0, 0, x + s, 0, 0, x, s, 0 }; memcpy(t + 9 * i, v, sizeof v); }
+   } else if (!strcmp(c, "gbig")) {
+      ngeom = 2;
+      float *a = alloc_geom(0, 4097);
+      for (int i = 0; i < ntri[0]; i++) { float x = 2.f * i; float v[9] = { x, 0, 0, x + 1, 0, 0, x, 1, 0 }; memcpy(a + 9 * i, v, sizeof v); }
+      float *b = alloc_geom(1, 8);
+      for (int i = 0; i < ntri[1]; i++) {
+         float x0 = 1025.f * i, x1 = x0 + 1025.f;
+         float v[9] = { x0, 1.2f, 0, x1, 1.2f, 0, x0, 2.2f, 0 };
+         memcpy(b + 9 * i, v, sizeof v);
+      }
    } else if (c[0] == 'n') {
-      ntri = atoi(c + 1); if (ntri < 1 || ntri > 64) { fprintf(stderr, "case n1..n64\n"); exit(2); }
-      for (int i = 0; i < ntri; i++) { float x = 2.f * i; float t[9] = { x, 0, 0, x + 1, 0, 0, x, 1, 0 }; memcpy(tris + 9 * i, t, sizeof t); }
+      int n = atoi(c + 1); if (n < 1 || n > 8192) { fprintf(stderr, "case n1..n8192\n"); exit(2); }
+      float *t = alloc_geom(0, n); ngeom = 1;
+      for (int i = 0; i < n; i++) { float x = 2.f * i; float v[9] = { x, 0, 0, x + 1, 0, 0, x, 1, 0 }; memcpy(t + 9 * i, v, sizeof v); }
    } else { fprintf(stderr, "unknown case %s\n", c); exit(2); }
 }
 
 /* nearest hit by Moller-Trumbore; flags handled: cull back (0x10) and cull front (0x20), front = the ray arrives against the normal */
-static int ref_hit(const float *o, const float *d, float tmin, float tmax, uint32_t flags, float *tout, uint32_t *prim, int *front)
+static int ref_hit(const float *o, const float *d, float tmin, float tmax, uint32_t flags,
+                   float *tout, uint32_t *prim, uint32_t *geom, int *front)
 {
    int hit = 0;
-   for (int i = 0; i < ntri; i++) {
-      const float *v = tris + 9 * i;
-      float e1[3], e2[3], p[3], s[3], q[3];
-      for (int k = 0; k < 3; k++) { e1[k] = v[3 + k] - v[k]; e2[k] = v[6 + k] - v[k]; s[k] = o[k] - v[k]; }
-      p[0] = d[1] * e2[2] - d[2] * e2[1]; p[1] = d[2] * e2[0] - d[0] * e2[2]; p[2] = d[0] * e2[1] - d[1] * e2[0];
-      float det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
-      if (det == 0.f) continue;
-      float inv = 1.f / det, u = (s[0] * p[0] + s[1] * p[1] + s[2] * p[2]) * inv;
-      if (u < 0 || u > 1) continue;
-      q[0] = s[1] * e1[2] - s[2] * e1[1]; q[1] = s[2] * e1[0] - s[0] * e1[2]; q[2] = s[0] * e1[1] - s[1] * e1[0];
-      float w = (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]) * inv;
-      if (w < 0 || u + w > 1) continue;
-      float t = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv;
-      if (t < tmin || t > tmax) continue;
-      int f = det > 0.f;
-      if (f && (flags & 0x20)) continue;
-      if (!f && (flags & 0x10)) continue;
-      if (!hit || t < *tout) { hit = 1; *tout = t; *prim = (uint32_t)i; *front = f; }
+   for (int g = 0; g < ngeom; g++) {
+      for (int i = 0; i < ntri[g]; i++) {
+         const float *v = tris[g] + 9 * i;
+         float e1[3], e2[3], p[3], s[3], q[3];
+         for (int k = 0; k < 3; k++) { e1[k] = v[3 + k] - v[k]; e2[k] = v[6 + k] - v[k]; s[k] = o[k] - v[k]; }
+         p[0] = d[1] * e2[2] - d[2] * e2[1]; p[1] = d[2] * e2[0] - d[0] * e2[2]; p[2] = d[0] * e2[1] - d[1] * e2[0];
+         float det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
+         if (det == 0.f) continue;
+         float inv = 1.f / det, u = (s[0] * p[0] + s[1] * p[1] + s[2] * p[2]) * inv;
+         if (u < 0 || u > 1) continue;
+         q[0] = s[1] * e1[2] - s[2] * e1[1]; q[1] = s[2] * e1[0] - s[0] * e1[2]; q[2] = s[0] * e1[1] - s[1] * e1[0];
+         float w = (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]) * inv;
+         if (w < 0 || u + w > 1) continue;
+         float t = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv;
+         if (t < tmin || t > tmax) continue;
+         int f = det > 0.f;
+         if (f && (flags & 0x20)) continue;
+         if (!f && (flags & 0x10)) continue;
+         if (!hit || t < *tout) { hit = 1; *tout = t; *prim = (uint32_t)i; *geom = (uint32_t)g; *front = f; }
+      }
    }
    return hit;
 }
@@ -98,6 +124,7 @@ int main(int argc, char **argv)
    if (argc < 4) { fprintf(stderr, "usage: hwrt_probe <vulkan loader> <spv> <case> [--dump <dir>]\n"); return 2; }
    const char *dumpdir = argc >= 6 && !strcmp(argv[4], "--dump") ? argv[5] : NULL;
    scene(argv[3]);
+   int total = 0; for (int g = 0; g < ngeom; g++) total += ntri[g];
    void *h = dlopen(argv[1], RTLD_NOW); if (!h) { fprintf(stderr, "FAIL dlopen %s: %s\n", argv[1], dlerror()); return 2; }
    gipa = (PFN_vkGetInstanceProcAddr)dlsym(h, "vkGetInstanceProcAddr");
    PFN_vkCreateInstance cre = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
@@ -135,27 +162,38 @@ int main(int argc, char **argv)
    CK(vkBeginCommandBuffer(cb, &bi_)); body; CK(vkEndCommandBuffer(cb)); \
    VkSubmitInfo si_ = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &cb }; CK(vkQueueSubmit(queue, 1, &si_, VK_NULL_HANDLE)); CK(vkQueueWaitIdle(queue)); } while (0)
 
-   /* bottom level */
-   struct buf vb = mkbuf(sizeof(float) * 9 * ntri, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR);
-   memcpy(vb.map, tris, sizeof(float) * 9 * ntri);
-   VkAccelerationStructureGeometryKHR g = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR };
-   g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR; g.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
-   g.geometry.triangles = (VkAccelerationStructureGeometryTrianglesDataKHR){ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR, NULL,
-      VK_FORMAT_R32G32B32_SFLOAT, { vb.addr }, 12, (uint32_t)(3 * ntri - 1), VK_INDEX_TYPE_NONE_KHR };
+   /* bottom level: one vertex buffer holds all geometries, concatenated */
+   struct buf vb = mkbuf(sizeof(float) * 9 * total, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR);
+   float *vmap = vb.map; uint32_t voff = 0;
+   VkAccelerationStructureGeometryKHR gs[MAX_GEOMS];
+   uint32_t cnt[MAX_GEOMS];
+   for (int g = 0; g < ngeom; g++) {
+      memcpy(vmap + (size_t)voff * 3, tris[g], sizeof(float) * 9 * ntri[g]);
+      memset(&gs[g], 0, sizeof gs[g]);
+      gs[g].sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+      gs[g].geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR; gs[g].flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+      gs[g].geometry.triangles = (VkAccelerationStructureGeometryTrianglesDataKHR){
+         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR, NULL,
+         VK_FORMAT_R32G32B32_SFLOAT, { vb.addr + (VkDeviceAddress)voff * 12 }, 12,
+         (uint32_t)(3 * ntri[g] - 1), VK_INDEX_TYPE_NONE_KHR };
+      cnt[g] = (uint32_t)ntri[g];
+      voff += (uint32_t)(3 * ntri[g]);
+   }
    VkAccelerationStructureBuildGeometryInfoKHR bgi = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR, NULL,
       VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
-      VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &g };
-   uint32_t cnt = (uint32_t)ntri;
+      VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR, VK_NULL_HANDLE, VK_NULL_HANDLE, (uint32_t)ngeom, gs };
    VkAccelerationStructureBuildSizesInfoKHR sz = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
-   vkGetAccelerationStructureBuildSizesKHR(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bgi, &cnt, &sz);
+   vkGetAccelerationStructureBuildSizesKHR(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bgi, cnt, &sz);
    struct buf bstore = mkbuf(sz.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR);
    struct buf bscratch = mkbuf(sz.buildScratchSize + 4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
    VkAccelerationStructureKHR blas, tlas;
    VkAccelerationStructureCreateInfoKHR ci = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, NULL, 0, bstore.b, 0, sz.accelerationStructureSize, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR };
    CK(vkCreateAccelerationStructureKHR(dev, &ci, NULL, &blas));
    bgi.dstAccelerationStructure = blas; bgi.scratchData.deviceAddress = (bscratch.addr + 255) & ~255ull;
-   VkAccelerationStructureBuildRangeInfoKHR range = { cnt, 0, 0, 0 }; const VkAccelerationStructureBuildRangeInfoKHR *pr = &range;
-   SUBMIT(vkCmdBuildAccelerationStructuresKHR(cb, 1, &bgi, &pr));
+   VkAccelerationStructureBuildRangeInfoKHR ranges[MAX_GEOMS];
+   const VkAccelerationStructureBuildRangeInfoKHR *pr[MAX_GEOMS];
+   for (int g = 0; g < ngeom; g++) { ranges[g] = (VkAccelerationStructureBuildRangeInfoKHR){ cnt[g], 0, 0, 0 }; pr[g] = &ranges[g]; }
+   SUBMIT(vkCmdBuildAccelerationStructuresKHR(cb, 1, &bgi, pr));
    VkAccelerationStructureDeviceAddressInfoKHR dai = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, NULL, blas };
    VkDeviceAddress blas_addr = vkGetAccelerationStructureDeviceAddressKHR(dev, &dai);
    if (dumpdir) {
@@ -191,7 +229,16 @@ int main(int argc, char **argv)
    for (int i = 0; i < NR; i++) {
       seed = seed * 1664525u + 1013904223u; float fx = (seed >> 8 & 0xffff) / 65535.f;
       seed = seed * 1664525u + 1013904223u; float fy = (seed >> 8 & 0xffff) / 65535.f;
-      float x = fx * (2.f * ntri + 1.f) - 0.5f, y = fy * 1.4f - 0.2f;
+      float xspan = 2.f * ntri[0] + 1.f;
+      float yspan = ngeom > 1 ? 2.8f : 1.4f;
+      float x = fx * xspan - 0.5f, y = fy * yspan - 0.2f;
+      /* deterministic rays at the split boundary and the second geometry, independent of the random grid */
+      if (i < 8 && ntri[0] > 4096) {
+         int idx = i == 0 ? 0 : i == 1 ? 4095 : i == 2 ? 4096 : i == 3 ? 4097 : ntri[0] - 1;
+         x = 2.f * idx + 0.5f; y = 0.5f;
+      } else if (i >= 8 && i < 12 && ngeom > 1) {
+         x = (float)(i - 8) * 1025.f + 400.f; y = 1.7f;
+      }
       float side = (i & 1) ? -1.f : 1.f;                         /* from above and from below: both faces */
       float ox = x + (i % 4 == 3 ? 0.3f : 0.f);
       float org[3] = { ox, y, 5.f * side }, dir[3] = { x - ox, 0.f, -5.f * side };
@@ -236,17 +283,19 @@ int main(int argc, char **argv)
              vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc); vkCmdDispatch(cb, NR / 64, 1, 1));
       uint32_t (*o)[4] = ob.map; int badf = 0;
       for (int i = 0; i < NR; i++) {
-         float t = 0; uint32_t prim = 0; int front = 0;
-         int rh = ref_hit(rays[i], rays[i] + 4, 0.f, 100.f, flagsets[fs] & 0x30, &t, &prim, &front);
+         float t = 0; uint32_t prim = 0, geom = 0; int front = 0;
+         int rh = ref_hit(rays[i], rays[i] + 4, 0.f, 100.f, flagsets[fs] & 0x30, &t, &prim, &geom, &front);
          int gh = o[i][0] != 0xffffffffu; float gt; memcpy(&gt, &o[i][0], 4);
-         int ok = rh == gh && (!rh || (fabsf(gt - t) <= 4e-6f * fmaxf(1.f, fabsf(t)) && o[i][1] == prim && (int)((o[i][3] >> 8) & 1) == front));
+         int ok = rh == gh && (!rh || (fabsf(gt - t) <= 4e-6f * fmaxf(1.f, fabsf(t)) && o[i][1] == prim &&
+                  (o[i][3] >> 16) == geom && (int)((o[i][3] >> 8) & 1) == front));
          hits += rh; badf += !ok;
-         if (!ok && badf <= 3) printf("  ray %d: reference %s t=%g prim=%u front=%d, device %s t=%g prim=%u front=%u\n", i, rh ? "hit" : "miss", t, prim, front, gh ? "hit" : "miss", gt, o[i][1], (o[i][3] >> 8) & 1);
+         if (!ok && badf <= 3) printf("  ray %d: reference %s t=%g prim=%u geom=%u front=%d, device %s t=%g prim=%u geom=%u front=%u\n",
+                                      i, rh ? "hit" : "miss", t, prim, geom, front, gh ? "hit" : "miss", gt, o[i][1], o[i][3] >> 16, (o[i][3] >> 8) & 1);
       }
       printf("%s flags=0x%02x: %d of %d rays differ\n", badf ? "FAIL" : "ok  ", flagsets[fs], badf, NR);
       bad += badf;
    }
-   printf("%s case %s (%d triangles), NVK_HWRT_QUERY=%s, %d reference hits over 4 flag sets\n", bad ? "FAIL" : "PASS", argv[3], ntri,
-          getenv("NVK_HWRT_QUERY") ? getenv("NVK_HWRT_QUERY") : "unset", hits);
+   printf("%s case %s (%d geometries, %d triangles), NVK_HWRT_QUERY=%s, %d reference hits over 4 flag sets\n", bad ? "FAIL" : "PASS",
+          argv[3], ngeom, total, getenv("NVK_HWRT_QUERY") ? getenv("NVK_HWRT_QUERY") : "unset", hits);
    return bad != 0;
 }

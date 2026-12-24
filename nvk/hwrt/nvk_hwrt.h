@@ -47,10 +47,13 @@ struct nvk_hwrt_appendix {
    uint32_t curve_geometry_count;
 };
 
-/* One entry per geometry of a bottom-level structure, read by the lowering for every hit the hardware reports. */
+/* One entry per hardware geometry of a bottom-level structure, read by the lowering for every hit the hardware reports.
+ * A logical geometry is one entry; Turing splits geometries with more than 4096 triangles into several hardware
+ * sub-geometries, each with its own entry. */
 struct nvk_hwrt_geometry {
-   uint32_t geometry_id_and_flags;   /* exactly the word the software triangle leaves of this geometry carry */
-   uint32_t first_leaf;              /* index of the geometry's first primitive among the software leaves */
+   uint32_t geometry_id_and_flags;   /* the logical geometry and flags carried by the software triangle leaves */
+   uint32_t first_leaf;              /* index of the hardware geometry's first primitive among the software leaves */
+   uint32_t primitive_base;          /* logical primitive index of this hardware geometry's first primitive */
 };
 
 struct nvk_hwrt_word32 { uint32_t v; };

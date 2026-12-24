@@ -6,7 +6,7 @@
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
 layout(set = 0, binding = 1) buffer Rays { vec4 r[]; } rays;      // two vec4 per ray: origin and tmin, direction and tmax
-layout(set = 0, binding = 2) buffer Out { uvec4 o[]; } outb;       // per ray: distance bits, primitive, instance, type | front << 8
+layout(set = 0, binding = 2) buffer Out { uvec4 o[]; } outb;       // per ray: distance bits, primitive, instance, type | front << 8 | geometry << 16
 layout(push_constant) uniform P { uint flags; uint mask; uint count; } pc;
 
 void main()
@@ -28,5 +28,6 @@ void main()
    outb.o[i] = uvec4(floatBitsToUint(rayQueryGetIntersectionTEXT(rq, true)),
                      uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true)),
                      uint(rayQueryGetIntersectionInstanceIdEXT(rq, true)),
-                     1u | (rayQueryGetIntersectionFrontFaceEXT(rq, true) ? 256u : 0u));
+                     1u | (rayQueryGetIntersectionFrontFaceEXT(rq, true) ? 256u : 0u) |
+                     (uint(rayQueryGetIntersectionGeometryIndexEXT(rq, true)) << 16));
 }
