@@ -1838,11 +1838,13 @@ static void image_pool_release(nvk_image *out);
 #define NVMTL_BUFPARK_N     32
 #define NVMTL_BUFPARK_BYTES (1024ull << 20)
 #define NVMTL_BUFPARK_MAX1  (512ull << 20)
-#define NVMTL_BUFPARK_AGE_NS (5000000000ull)   /* parked memory (system RAM is wired) is let go after 5 s unused */
+#define NVMTL_BUFPARK_AGE_NS (5000000000ull)   /* parked memory (device-local VRAM is held) is let go after 5 s unused */
+#define NVMTL_BUFPARK_SWEEP_NS (1000000000ull) /* the age check also runs on its own: a persistent process must not keep a dead buffer forever */
 static pthread_mutex_t g_bpark_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvk_buffer g_bpark[NVMTL_BUFPARK_N];
 static unsigned g_bpark_n;
 static uint64_t g_bpark_bytes;
+static int g_bpark_sweep_armed;
 static _Atomic uint64_t g_bpark_parked, g_bpark_reused, g_bpark_evicted, g_bpark_drained;
 static int bpark_on(void)
 {
@@ -1857,10 +1859,13 @@ static void bpark_census(const char *what)
 {
     const uint64_t n = atomic_load(&g_bpark_parked) + atomic_load(&g_bpark_reused);
     if (n & (n - 1)) return;
+    pthread_mutex_lock(&g_bpark_lock);
+    const unsigned held = g_bpark_n; const uint64_t bytes = g_bpark_bytes;
+    pthread_mutex_unlock(&g_bpark_lock);
     nvlog("buffer park (%s): %llu parked, %llu reused, %llu evicted, %llu drained; %u held, %llu bytes", what,
           (unsigned long long)atomic_load(&g_bpark_parked), (unsigned long long)atomic_load(&g_bpark_reused),
           (unsigned long long)atomic_load(&g_bpark_evicted), (unsigned long long)atomic_load(&g_bpark_drained),
-          g_bpark_n, (unsigned long long)g_bpark_bytes);
+          held, (unsigned long long)bytes);
 }
 static void bpark_free(nvk_buffer *b)
 {
@@ -1907,6 +1912,37 @@ static void bpark_drain_private(void)
     for (unsigned k = 0; k < nout; k++) bpark_free(&out[k]);
     if (nout) { atomic_fetch_add(&g_bpark_drained, nout);
         nvlog("buffer park: VRAM wall refused - drained %u parked Private buffers", nout); }
+}
+static void bpark_sweep_due(void);
+static void bpark_arm_sweep(void)
+{
+    if (g_bpark_sweep_armed) return;
+    g_bpark_sweep_armed = 1;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NVMTL_BUFPARK_SWEEP_NS),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ bpark_sweep_due(); });
+}
+static void bpark_sweep_due(void)
+{
+    nvk_buffer ev[NVMTL_BUFPARK_N]; unsigned nev = 0;
+    pthread_mutex_lock(&g_bpark_lock);
+    g_bpark_sweep_armed = 0;
+    if (g_state != 1) { pthread_mutex_unlock(&g_bpark_lock); return; }
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    unsigned w = 0;
+    for (unsigned k = 0; k < g_bpark_n; k++) {
+        if (now >= g_bpark[k].parked_ns && now - g_bpark[k].parked_ns >= NVMTL_BUFPARK_AGE_NS) {
+            g_bpark_bytes -= g_bpark[k].alloc;
+            ev[nev++] = g_bpark[k];
+        } else {
+            if (w != k) g_bpark[w] = g_bpark[k];
+            w++;
+        }
+    }
+    g_bpark_n = w;
+    if (g_bpark_n) bpark_arm_sweep();
+    pthread_mutex_unlock(&g_bpark_lock);
+    for (unsigned k = 0; k < nev; k++) bpark_free(&ev[k]);
+    if (nev) { atomic_fetch_add(&g_bpark_evicted, nev); bpark_census("age"); }
 }
 static int nvmtl_vk_buffer_create_body(size_t size, int host_visible, nvk_buffer *out);
 static pthread_mutex_t nvmtl_submit_mutex;
@@ -9065,6 +9101,7 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b)
         memmove(&g_bpark[0], &g_bpark[1], (g_bpark_n - 1) * sizeof g_bpark[0]); g_bpark_n--; }
     nvmtl_live_relabel(b, NVMTL_LV_PARKED);
     b->parked_ns = pnow; g_bpark[g_bpark_n++] = *b; g_bpark_bytes += b->alloc;
+    if (g_bpark_n == 1) bpark_arm_sweep();
     pthread_mutex_unlock(&g_bpark_lock);
     g_buf_gone++;
     memset(b, 0, sizeof *b);
