@@ -730,12 +730,10 @@
  #include "nvk_shader.h"
  
  #include "vk_acceleration_structure.h"
-@@ -78,6 +82,89 @@
-       on = e && e[0] != '\0' && e[0] != '0';
-    }
+@@ -80,6 +84,90 @@
     return on;
-+}
-+
+ }
+ 
 +static VkResult
 +nvk_hwrt_as_low_va(struct nvk_device *dev, struct nvk_device_memory *mem,
 +                   uint64_t *addr_out)
@@ -797,6 +795,7 @@
 +   accel_struct->buffer = buffer;
 +   accel_struct->offset = pCreateInfo->offset;
 +   accel_struct->size = pCreateInfo->size;
++   accel_struct->compacted_size = pCreateInfo->size;
 +
 +   if (nvk_hwrt_build_enabled() && nbuf != NULL && nbuf->va == NULL &&
 +       nbuf->mem != NULL && nbuf->mem->mem != NULL &&
@@ -817,11 +816,18 @@
 +
 +   *pAccelerationStructure = vk_acceleration_structure_to_handle(accel_struct);
 +   return VK_SUCCESS;
- }
- 
++}
++
  static void
-@@ -128,18 +215,50 @@
-    uint64_t total;                   /* the whole acceleration structure */
+ nvk_get_leaf_node_size(VkGeometryTypeKHR geometry_type, uint32_t *ir_leaf_node_size,
+                        uint32_t *output_leaf_node_size)
+@@ -125,23 +213,57 @@
+    uint32_t hw_size;                 /* the hardware structure */
+    uint32_t geometry_table_offset;   /* from the appendix; after the hardware structure */
+    uint32_t geometry_count;
+-   uint64_t total;                   /* the whole acceleration structure */
++   uint64_t used;                    /* appendix + hardware structure + geometry table */
++   uint64_t total;                   /* allocation size, padded to NVK_HWRT_ALIGN */
  };
  
 +static uint32_t
@@ -866,18 +872,66 @@
 -   p.geometry_count = geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? 0 : geometry_count;
 +   if (tlas) {
 +      const uint64_t comp_base = align64(0x80u + (uint64_t)leaf_node_count * leaf_size, 128u);
-+      p.hw_size = (uint32_t)align64(comp_base + (uint64_t)ncomp * 0x80u, NVK_HWRT_ALIGN);
++      p.hw_size = (uint32_t)(comp_base + (uint64_t)ncomp * 0x80u);
 +   } else {
-+      p.hw_size = (uint32_t)align64(0x80u + (uint64_t)ncomp * 0x80u + (uint64_t)leaf_node_count * leaf_size, NVK_HWRT_ALIGN);
++      p.hw_size = (uint32_t)(0x80u + (uint64_t)ncomp * 0x80u + (uint64_t)leaf_node_count * leaf_size);
 +   }
 +   /* Turing splits a triangle geometry into hardware sub-geometries of at most 4096 primitives; the exact
 +    * count is only known when the leaves exist, so reserve the distribution-independent upper bound. */
 +   p.geometry_count = geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? 0 :
 +                      geometry_count + leaf_node_count / 4096u;
     p.geometry_table_offset = NVK_HWRT_STRUCT_OFFSET + p.hw_size;
-    p.total = (uint64_t)p.hw_offset + p.geometry_table_offset + (uint64_t)p.geometry_count * sizeof(struct nvk_hwrt_geometry);
+-   p.total = (uint64_t)p.hw_offset + p.geometry_table_offset + (uint64_t)p.geometry_count * sizeof(struct nvk_hwrt_geometry);
++   p.used = (uint64_t)p.hw_offset + p.geometry_table_offset + (uint64_t)p.geometry_count * sizeof(struct nvk_hwrt_geometry);
++   p.total = align64(p.used, NVK_HWRT_ALIGN);
     return p;
-@@ -424,6 +543,7 @@
+ }
+ 
+@@ -191,6 +313,7 @@
+    bool hw, curve;
+    struct nvk_hwrt_place place;     /* hw_size is 0 without the hardware part */
+    uint32_t curve_table;            /* from the appendix */
++   uint64_t used;                   /* compact layout size without trailing allocation padding */
+    uint64_t total;
+ };
+ 
+@@ -208,7 +331,9 @@
+       l.place.geometry_table_offset = NVK_HWRT_STRUCT_OFFSET;
+    }
+    l.curve_table = (uint32_t)align64(l.place.geometry_table_offset + (uint64_t)l.place.geometry_count * sizeof(struct nvk_hwrt_geometry), 16);
+-   l.total = (uint64_t)l.place.hw_offset + l.curve_table + (l.curve ? (uint64_t)bi->geometryCount * sizeof(struct nvk_curve_entry) : 0);
++   l.used = (uint64_t)l.place.hw_offset + l.curve_table + (l.curve ? (uint64_t)bi->geometryCount * sizeof(struct nvk_curve_entry) : 0);
++   l.total = l.hw ? align64(l.used, NVK_HWRT_ALIGN) : l.used;
++   l.place.total = l.total;
+    return l;
+ }
+ 
+@@ -217,6 +342,24 @@
+ {
+    const VkGeometryTypeKHR type = vk_get_as_geometry_type(state->build_info);
+    return nvk_as_layout(state->build_info, type, state->leaf_node_count).total;
++}
++
++static uint32_t
++nvk_build_leaf_count(const VkAccelerationStructureBuildGeometryInfoKHR *bi,
++                     const VkAccelerationStructureBuildRangeInfoKHR *ranges)
++{
++   uint32_t leaves = 0;
++   for (uint32_t i = 0; i < bi->geometryCount; i++)
++      leaves += ranges[i].primitiveCount;
++   return leaves;
++}
++
++static uint64_t
++nvk_as_compact_size(const VkAccelerationStructureBuildGeometryInfoKHR *bi,
++                    const VkAccelerationStructureBuildRangeInfoKHR *ranges)
++{
++   const VkGeometryTypeKHR type = vk_get_as_geometry_type(bi);
++   return nvk_as_layout(bi, type, nvk_build_leaf_count(bi, ranges)).used;
+ }
+ 
+ /* ---- the device hooks the shared builder calls ------------------------------------------------------------------ */
+@@ -424,6 +567,7 @@
              .geometry_count = place.geometry_count,
              .geometry_table_offset = place.geometry_table_offset,
              .mode = pass == 0 ? 2 : 0,
@@ -885,7 +939,79 @@
           };
           dev->vk.dispatch_table.CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args), &args);
           const uint32_t groups_x = pass == 0 ? 1 : DIV_ROUND_UP(MAX2(state->leaf_node_count, 1), 64);
-@@ -866,9 +986,23 @@
+@@ -763,6 +907,11 @@
+    if (!any_curves) {
+       vk_cmd_build_acceleration_structures(commandBuffer, &dev->vk, &dev->meta, infoCount, pInfos,
+                                            ppBuildRangeInfos, &dev->accel.args);
++      for (uint32_t i = 0; i < infoCount; i++) {
++         VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfos[i].dstAccelerationStructure);
++         if (dst)
++            dst->compacted_size = nvk_as_compact_size(&pInfos[i], ppBuildRangeInfos[i]);
++      }
+       nvk_accel_restore(cmd, &saved);
+       return;
+    }
+@@ -786,9 +935,13 @@
+    if (ok) {
+       vk_cmd_build_acceleration_structures(commandBuffer, &dev->vk, &dev->meta, infoCount, infos,
+                                            ppBuildRangeInfos, &dev->accel.args);
+-      for (uint32_t i = 0; i < infoCount; i++)
++      for (uint32_t i = 0; i < infoCount; i++) {
++         VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfos[i].dstAccelerationStructure);
++         if (dst)
++            dst->compacted_size = nvk_as_compact_size(&pInfos[i], ppBuildRangeInfos[i]);
+          if (nvk_build_has_curves(&pInfos[i]))
+             nvk_curve_finalize(cmd, dev, &pInfos[i], ppBuildRangeInfos[i]);
++      }
+    }
+    for (uint32_t i = 0; i < infoCount; i++)
+       free(owned[i]);
+@@ -817,9 +970,12 @@
+    VK_FROM_HANDLE(vk_acceleration_structure, src, pInfo->src);
+    VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfo->dst);
+ 
+-   /* CLONE and COMPACT are the same here: the encode writes the structure compacted already. */
+-   nvk_cmd_dma_copy_addr(cmd, vk_acceleration_structure_get_va(dst), vk_acceleration_structure_get_va(src),
+-                         MIN2(src->size, dst->size));
++   const uint64_t compact_size = src->compacted_size ? MIN2(src->compacted_size, src->size) : src->size;
++   const uint64_t copy_size = pInfo->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR ?
++                                 MIN2(dst->size, compact_size) : MIN2(dst->size, src->size);
++   nvk_cmd_dma_copy_addr(cmd, vk_acceleration_structure_get_va(dst), vk_acceleration_structure_get_va(src), copy_size);
++   dst->compacted_size = pInfo->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR ?
++                            copy_size : (src->compacted_size ? MIN2(src->compacted_size, copy_size) : copy_size);
+    if (nvk_hwrt_build_enabled())
+       nvk_hwrt_relocate(cmd, vk_acceleration_structure_get_va(dst));
+ }
+@@ -835,16 +991,17 @@
+ 
+    /* v1: the header names this driver and copies the structure whole; instance pointers stay absolute (a structure
+     * serialized here deserializes only on this device, which the compatibility query says). */
++   const uint64_t compact_size = src->compacted_size ? MIN2(src->compacted_size, src->size) : src->size;
+    struct vk_accel_struct_serialization_header header = {
+-      .serialization_size = sizeof(header) + src->size,
+-      .deserialization_size = src->size,
++      .serialization_size = sizeof(header) + compact_size,
++      .deserialization_size = compact_size,
+       .instance_count = 0,
+    };
+    memcpy(header.driver_uuid, pdev->vk.properties.driverUUID, VK_UUID_SIZE);
+    memcpy(header.accel_struct_compat, pdev->vk.properties.driverUUID, VK_UUID_SIZE);
+ 
+    nvk_cmd_write_buffer_cp(commandBuffer, pInfo->dst.deviceAddress, &header, sizeof(header));
+-   nvk_cmd_dma_copy_addr(cmd, pInfo->dst.deviceAddress + sizeof(header), vk_acceleration_structure_get_va(src), src->size);
++   nvk_cmd_dma_copy_addr(cmd, pInfo->dst.deviceAddress + sizeof(header), vk_acceleration_structure_get_va(src), compact_size);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -856,6 +1013,7 @@
+ 
+    nvk_cmd_dma_copy_addr(cmd, vk_acceleration_structure_get_va(dst),
+                          pInfo->src.deviceAddress + sizeof(struct vk_accel_struct_serialization_header), dst->size);
++   dst->compacted_size = dst->size;
+    if (nvk_hwrt_build_enabled())
+       nvk_hwrt_relocate(cmd, vk_acceleration_structure_get_va(dst));
+ }
+@@ -866,9 +1024,24 @@
                                                  VkQueryType queryType, VkQueryPool queryPool, uint32_t firstQuery)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
@@ -902,9 +1028,10 @@
 +
 +   for (uint32_t i = 0; i < accelerationStructureCount; i++) {
 +      VK_FROM_HANDLE(vk_acceleration_structure, src, pAccelerationStructures[i]);
++      const uint64_t compact_size = src->compacted_size ? MIN2(src->compacted_size, src->size) : src->size;
 +      uint64_t value = queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR ?
-+                             src->size :
-+                             sizeof(struct vk_accel_struct_serialization_header) + src->size;
++                             compact_size :
++                             sizeof(struct vk_accel_struct_serialization_header) + compact_size;
 +      uint32_t one = 1;
 +      nvk_cmd_write_buffer_cp(commandBuffer, nvk_query_report_addr(pool, firstQuery + i), &value, sizeof(value));
 +      nvk_cmd_write_buffer_cp(commandBuffer, nvk_query_available_addr(pool, firstQuery + i), &one, sizeof(one));
@@ -1061,3 +1188,15 @@
 +uint64_t nvk_query_report_addr(struct nvk_query_pool *pool, uint32_t query);
 +
  #endif /* NVK_QUERY_POOL_H */
+--- a/src/vulkan/runtime/vk_acceleration_structure.h
++++ b/src/vulkan/runtime/vk_acceleration_structure.h
+@@ -71,6 +71,9 @@
+    uint64_t addr;
+    uint64_t offset;
+    uint64_t size;
++   /* Driver-maintained compact layout size; equals size until a built structure
++    * reports the actual tight encoding without allocation padding. */
++   uint64_t compacted_size;
+ };
+ 
+ static inline VkDeviceAddress

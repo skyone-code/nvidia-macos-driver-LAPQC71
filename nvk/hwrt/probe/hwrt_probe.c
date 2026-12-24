@@ -8,7 +8,7 @@
  *   NVK_HWRT_QUERY=1 ./hwrt_probe <vulkan loader dylib> hwrt_probe.spv <case> [--dump <dir>] [--geom-opaque <mask>]
  *       [--inst-flags <vk flags>] [--confirm <0|1>] [--flags <hex,hex,...>]
  *       [--tmin <f>] [--tmax <f>] [--mirror <0|1>] [--copy-blas <0|1>] [--build-flags <hex>]
- *       [--compact-query <0|1>] [--update <0|1>]
+ *       [--compact-query <0|1>] [--update <0|1>] [--serialize <0|1>]
  *
  * <case>: A (one triangle), nNN (NN triangles in a strip, up to 8192), big (one triangle 100 times the others plus seven
  * small), gbig (two geometries: 4097 triangles in geometry 0, eight wide triangles in geometry 1 above them), layers (two
@@ -184,7 +184,7 @@ int main(int argc, char **argv)
    const char *dumpdir = NULL;
    uint32_t geom_opaque_mask = ~0u, inst_flags = 0, confirm = 1;
    float tmin = 0.f, tmax = 100.f;
-   int mirror = 0, copy_blas = 0, compact_query = 0, update = 0;
+   int mirror = 0, copy_blas = 0, compact_query = 0, update = 0, serialize = 0;
    uint32_t build_flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
    uint32_t flagsets[16] = { 0x01, 0x01 | 0x10, 0x01 | 0x20, 0x02 };
    int nflag_sets = 4;
@@ -200,6 +200,7 @@ int main(int argc, char **argv)
       else if (!strcmp(argv[i], "--build-flags") && i + 1 < argc) build_flags = (uint32_t)strtoul(argv[++i], NULL, 0);
       else if (!strcmp(argv[i], "--compact-query") && i + 1 < argc) compact_query = atoi(argv[++i]);
       else if (!strcmp(argv[i], "--update") && i + 1 < argc) update = atoi(argv[++i]);
+      else if (!strcmp(argv[i], "--serialize") && i + 1 < argc) serialize = atoi(argv[++i]);
       else if (!strcmp(argv[i], "--flags") && i + 1 < argc) {
          char *arg = argv[++i]; nflag_sets = 0;
          for (char *tok = strtok(arg, ","); tok && nflag_sets < 16; tok = strtok(NULL, ","))
@@ -238,6 +239,7 @@ int main(int argc, char **argv)
    D(vkCreateComputePipelines); D(vkCreateDescriptorPool); D(vkAllocateDescriptorSets); D(vkUpdateDescriptorSets); D(vkCmdBindPipeline);
    D(vkCmdBindDescriptorSets); D(vkCmdPushConstants); D(vkCmdDispatch); D(vkCreateQueryPool); D(vkGetQueryPoolResults);
    D(vkCmdWriteAccelerationStructuresPropertiesKHR); D(vkCmdCopyAccelerationStructureKHR);
+   D(vkCmdCopyAccelerationStructureToMemoryKHR); D(vkCmdCopyMemoryToAccelerationStructureKHR);
    vkGetDeviceQueue(dev, qfam, 0, &queue);
    VkCommandPool pool; VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qfam };
    CK(vkCreateCommandPool(dev, &pci, NULL, &pool));
@@ -320,6 +322,47 @@ int main(int argc, char **argv)
       blas = cblas;
       bstore = cstore;
       sz.accelerationStructureSize = compact_size;
+   }
+   if (serialize) {
+      struct ser_hdr { uint8_t uuid[16], compat[16]; uint64_t serialization_size, deserialization_size, instance_count; };
+      VkQueryPoolCreateInfo qci = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0,
+         VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR, 1, 0 };
+      VkQueryPool qp; CK(vkCreateQueryPool(dev, &qci, NULL, &qp));
+      VkAccelerationStructureKHR as_one = blas;
+      SUBMIT(vkCmdWriteAccelerationStructuresPropertiesKHR(cb, 1, &as_one,
+             VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR, qp, 0));
+      uint64_t ser_size = 0;
+      CK(vkGetQueryPoolResults(dev, qp, 0, 1, sizeof ser_size, &ser_size, sizeof ser_size,
+                               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+      if (ser_size < sizeof(struct ser_hdr)) {
+         fprintf(stderr, "FAIL serialization size %llu invalid\n", (unsigned long long)ser_size);
+         return 1;
+      }
+      struct buf sbuf = mkbuf(ser_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+      VkCopyAccelerationStructureToMemoryInfoKHR s2m = { VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_TO_MEMORY_INFO_KHR, NULL,
+         blas, { sbuf.addr }, VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR };
+      SUBMIT(vkCmdCopyAccelerationStructureToMemoryKHR(cb, &s2m));
+      struct ser_hdr *hdr = (struct ser_hdr *)sbuf.map;
+      printf("serialization size query: %llu (header says %llu/%llu)\n",
+             (unsigned long long)ser_size, (unsigned long long)hdr->serialization_size,
+             (unsigned long long)hdr->deserialization_size);
+      if (hdr->serialization_size != ser_size || hdr->deserialization_size == 0 ||
+          hdr->deserialization_size + sizeof(struct ser_hdr) != ser_size) {
+         fprintf(stderr, "FAIL serialization header sizes\n");
+         return 1;
+      }
+      struct buf dstore = mkbuf(hdr->deserialization_size, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR);
+      VkAccelerationStructureCreateInfoKHR dci = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, NULL, 0,
+         dstore.b, 0, hdr->deserialization_size, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR };
+      VkAccelerationStructureKHR dblas; CK(vkCreateAccelerationStructureKHR(dev, &dci, NULL, &dblas));
+      VkCopyMemoryToAccelerationStructureInfoKHR m2a = { VK_STRUCTURE_TYPE_COPY_MEMORY_TO_ACCELERATION_STRUCTURE_INFO_KHR, NULL,
+         { sbuf.addr }, dblas, VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR };
+      SUBMIT(vkCmdCopyMemoryToAccelerationStructureKHR(cb, &m2a));
+      blas = dblas;
+      bstore = dstore;
+      sz.accelerationStructureSize = hdr->deserialization_size;
+      printf("serialized BLAS round-trip: %llu -> %llu bytes\n", (unsigned long long)ser_size,
+             (unsigned long long)sz.accelerationStructureSize);
    }
    VkAccelerationStructureDeviceAddressInfoKHR dai = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, NULL, blas };
    VkDeviceAddress blas_addr = vkGetAccelerationStructureDeviceAddressKHR(dev, &dai);
@@ -435,8 +478,8 @@ int main(int argc, char **argv)
       printf("%s flags=0x%03x: %d of %d rays differ\n", badf ? "FAIL" : "ok  ", flagsets[fs], badf, NR);
       bad += badf;
    }
-   printf("%s case %s (%d geometries, %d triangles), geom-opaque=0x%x inst-flags=0x%x confirm=%u tmin=%g tmax=%g mirror=%d copy-blas=%d compact-query=%d update=%d build-flags=0x%x, NVK_HWRT_QUERY=%s, %d reference hits over %d flag sets\n",
-          bad ? "FAIL" : "PASS", argv[3], ngeom, total, geom_opaque_mask, inst_flags, confirm, tmin, tmax, mirror, copy_blas, compact_query, update, build_flags,
+   printf("%s case %s (%d geometries, %d triangles), geom-opaque=0x%x inst-flags=0x%x confirm=%u tmin=%g tmax=%g mirror=%d copy-blas=%d compact-query=%d update=%d serialize=%d build-flags=0x%x, NVK_HWRT_QUERY=%s, %d reference hits over %d flag sets\n",
+          bad ? "FAIL" : "PASS", argv[3], ngeom, total, geom_opaque_mask, inst_flags, confirm, tmin, tmax, mirror, copy_blas, compact_query, update, serialize, build_flags,
           getenv("NVK_HWRT_QUERY") ? getenv("NVK_HWRT_QUERY") : "unset", hits, nflag_sets);
    return bad != 0;
 }
