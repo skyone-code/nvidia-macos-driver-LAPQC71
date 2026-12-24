@@ -387,6 +387,166 @@ static void check_legacy_primary_context(CUdevice device)
     puts("PASS CUDA 7 primary context release and flags ABI and lifecycle");
 }
 
+static void check_12_9_driver_api(CUfunction kernel,
+                                  CUdeviceptr output, const unsigned *left,
+                                  const unsigned *right, unsigned count,
+                                  void *arguments[], unsigned *actual)
+{
+    const unsigned ptsz = CU_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM;
+
+    BIND(get_attributes, cuPointerGetAttributes, "cuPointerGetAttributes", 4000, 0);
+    check((void *)get_attributes == (void *)cuPointerGetAttributes,
+          "cuPointerGetAttributes resolver");
+    check_missing("cuPointerGetAttributes", 3999,
+                  CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT);
+    BIND(get_limit, cuCtxGetLimit, "cuCtxGetLimit", 4000, 0);
+    BIND(set_limit, cuCtxSetLimit, "cuCtxSetLimit", 4000, 0);
+    BIND(set_cache_config, cuFuncSetCacheConfig, "cuFuncSetCacheConfig", 2000, 0);
+    BIND(launch_ex, cuLaunchKernelEx, "cuLaunchKernelEx", 11060, 0);
+    BIND(launch_ex_ptsz, cuLaunchKernelEx_ptsz, "cuLaunchKernelEx", 11060, ptsz);
+    check((void *)launch_ex == (void *)cuLaunchKernelEx &&
+          (void *)launch_ex_ptsz == (void *)cuLaunchKernelEx_ptsz &&
+          (void *)launch_ex != (void *)launch_ex_ptsz,
+          "cuLaunchKernelEx legacy and per-thread resolver");
+
+    size_t stack_limit = 0;
+    OK(get_limit(&stack_limit, CU_LIMIT_STACK_SIZE));
+    OK(set_limit(CU_LIMIT_STACK_SIZE, stack_limit + 1024));
+    size_t updated_limit = 0;
+    OK(get_limit(&updated_limit, CU_LIMIT_STACK_SIZE));
+    check(updated_limit == stack_limit + 1024, "cuCtxGet/SetLimit STACK_SIZE round trip");
+    OK(set_limit(CU_LIMIT_STACK_SIZE, stack_limit));
+    check(get_limit(NULL, CU_LIMIT_STACK_SIZE) == CUDA_ERROR_INVALID_VALUE,
+          "cuCtxGetLimit null output");
+    check(set_limit((CUlimit)CU_LIMIT_MAX, 0) == CUDA_ERROR_INVALID_VALUE,
+          "cuCtxSetLimit invalid limit");
+
+    OK(set_cache_config(kernel, CU_FUNC_CACHE_PREFER_L1));
+    check(set_cache_config(kernel, (CUfunc_cache)99) == CUDA_ERROR_INVALID_VALUE,
+          "cuFuncSetCacheConfig rejects invalid preference");
+    check(set_cache_config(NULL, CU_FUNC_CACHE_PREFER_L1) == CUDA_ERROR_INVALID_HANDLE,
+          "cuFuncSetCacheConfig rejects null function");
+
+    CUdeviceptr device_pointer = 0;
+    int is_managed = -1;
+    unsigned int access_flags = 0;
+    CUpointer_attribute device_attrs[] = {
+        CU_POINTER_ATTRIBUTE_DEVICE_POINTER,
+        CU_POINTER_ATTRIBUTE_IS_MANAGED,
+        CU_POINTER_ATTRIBUTE_ACCESS_FLAGS,
+    };
+    void *device_values[] = { &device_pointer, &is_managed, &access_flags };
+    OK(get_attributes(3, device_attrs, device_values, output));
+    check(device_pointer == output && is_managed == 0 &&
+          access_flags == CU_POINTER_ATTRIBUTE_ACCESS_FLAG_READWRITE,
+          "cuPointerGetAttributes device attributes");
+
+    enum { host_size = 64 };
+    void *host = NULL;
+    CUdeviceptr mapped = 0;
+    OK(cuMemAllocHost(&host, host_size));
+    OK(cuMemHostGetDevicePointer(&mapped, host, 0));
+    CUdeviceptr host_from_device = 0;
+    CUdeviceptr mapped_from_host = 0;
+    OK(cuPointerGetAttribute(&mapped_from_host, CU_POINTER_ATTRIBUTE_DEVICE_POINTER,
+                             (CUdeviceptr)(uintptr_t)host));
+    check(mapped_from_host == mapped, "DEVICE_POINTER on pinned host pointer");
+    OK(cuPointerGetAttribute(&host_from_device, CU_POINTER_ATTRIBUTE_HOST_POINTER,
+                             mapped));
+    check(host_from_device == (CUdeviceptr)(uintptr_t)host,
+          "HOST_POINTER on mapped host device pointer");
+    int mapped_flag = -1;
+    OK(cuPointerGetAttribute(&mapped_flag, CU_POINTER_ATTRIBUTE_MAPPED, mapped));
+    check(mapped_flag == 1, "MAPPED on mapped host allocation");
+    OK(cuMemFreeHost(host));
+
+    check(get_attributes(1, NULL, device_values, output) == CUDA_ERROR_INVALID_VALUE,
+          "cuPointerGetAttributes rejects null attributes");
+    void *null_values[] = { NULL };
+    check(get_attributes(1, device_attrs, null_values, output) ==
+          CUDA_ERROR_INVALID_VALUE, "cuPointerGetAttributes rejects null data");
+
+    CUlaunchConfig config = {
+        .gridDimX = 2,
+        .gridDimY = 1,
+        .gridDimZ = 1,
+        .blockDimX = 64,
+        .blockDimY = 1,
+        .blockDimZ = 1,
+        .sharedMemBytes = 0,
+        .hStream = NULL,
+        .attrs = NULL,
+        .numAttrs = 0,
+    };
+    const size_t bytes = (size_t)(count + 2) * sizeof(unsigned);
+    CUlaunchAttribute attrs[4] = {0};
+    attrs[0].id = CU_LAUNCH_ATTRIBUTE_IGNORE;
+    attrs[1].id = CU_LAUNCH_ATTRIBUTE_COOPERATIVE;
+    attrs[1].value.cooperative = 0;
+    attrs[2].id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
+    attrs[2].value.clusterDim.x = 1;
+    attrs[2].value.clusterDim.y = 1;
+    attrs[2].value.clusterDim.z = 1;
+    attrs[3].id = CU_LAUNCH_ATTRIBUTE_PRIORITY;
+    attrs[3].value.priority = 0;
+    config.attrs = attrs;
+    config.numAttrs = 4;
+    OK(cuMemsetD8(output, 0, (unsigned)bytes));
+    OK(launch_ex(&config, kernel, arguments, NULL));
+    OK(cuCtxSynchronize());
+    OK(cuMemcpyDtoH(actual, output, bytes));
+    for (unsigned i = 0; i < count; ++i)
+        check(actual[i + 1] == left[i] + right[i], "cuLaunchKernelEx result");
+    check(actual[0] == 0 && actual[count + 1] == 0, "cuLaunchKernelEx output guards");
+
+    config.hStream = NULL;
+    OK(cuMemsetD8(output, 0, (unsigned)bytes));
+    OK(launch_ex_ptsz(&config, kernel, arguments, NULL));
+    OK(cuCtxSynchronize());
+    OK(cuMemcpyDtoH(actual, output, bytes));
+    for (unsigned i = 0; i < count; ++i)
+        check(actual[i + 1] == left[i] + right[i], "cuLaunchKernelEx_ptsz result");
+    check(actual[0] == 0 && actual[count + 1] == 0,
+          "cuLaunchKernelEx_ptsz output guards");
+
+    check(launch_ex(NULL, kernel, arguments, NULL) == CUDA_ERROR_INVALID_VALUE,
+          "cuLaunchKernelEx rejects null config");
+    config.attrs = NULL;
+    config.numAttrs = 1;
+    check(launch_ex(&config, kernel, arguments, NULL) == CUDA_ERROR_INVALID_VALUE,
+          "cuLaunchKernelEx rejects null attrs with count");
+    CUlaunchAttribute bad = {0};
+    bad.id = CU_LAUNCH_ATTRIBUTE_COOPERATIVE;
+    bad.value.cooperative = 1;
+    config.attrs = &bad;
+    config.numAttrs = 1;
+    check(launch_ex(&config, kernel, arguments, NULL) == CUDA_ERROR_NOT_SUPPORTED,
+          "cuLaunchKernelEx rejects cooperative launch");
+    bad.id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
+    bad.value.clusterDim.x = 2;
+    bad.value.clusterDim.y = 1;
+    bad.value.clusterDim.z = 1;
+    check(launch_ex(&config, kernel, arguments, NULL) == CUDA_ERROR_NOT_SUPPORTED,
+          "cuLaunchKernelEx rejects multi-block cluster");
+    bad.value.clusterDim.x = 0;
+    check(launch_ex(&config, kernel, arguments, NULL) == CUDA_ERROR_INVALID_VALUE,
+          "cuLaunchKernelEx rejects zero cluster dimension");
+    bad.id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+    bad.value.programmaticStreamSerializationAllowed = 1;
+    check(launch_ex(&config, kernel, arguments, NULL) == CUDA_ERROR_NOT_SUPPORTED,
+          "cuLaunchKernelEx rejects programmatic stream serialization");
+    bad.id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_EVENT;
+    bad.value.programmaticEvent.event = (CUevent)(uintptr_t)1;
+    check(launch_ex(&config, kernel, arguments, NULL) == CUDA_ERROR_NOT_SUPPORTED,
+          "cuLaunchKernelEx rejects programmatic event");
+    bad.id = (CUlaunchAttributeID)99;
+    check(launch_ex(&config, kernel, arguments, NULL) == CUDA_ERROR_INVALID_VALUE,
+          "cuLaunchKernelEx rejects unknown attribute");
+
+    puts("PASS CUDA 12.9 cuPointerGetAttributes, context limits, cache config and "
+         "cuLaunchKernelEx legacy/PTDS");
+}
+
 int main(int argc, char **argv)
 {
     check(argc == 2, "supply the sm_86 vector_add cubin");
@@ -515,6 +675,7 @@ int main(int argc, char **argv)
         check(actual[i + 1] == left[i] + right[i], "resolved launch result");
     check(actual[0] == 0xa5a5a5a5u && actual[N + 1] == 0xa5a5a5a5u, "output guards");
     check_event_timing(event);
+    check_12_9_driver_api(kernel, output, left, right, count, arguments, actual);
     check_ptds_memory_entrypoints();
     check_graph_event_entrypoints(device);
     OK(destroy_event(event));

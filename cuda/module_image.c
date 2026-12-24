@@ -675,16 +675,27 @@ static CUresult materialize_module_image(const void *image,
     *cubin_size_out = 0;
     if (!image)
         return CUDA_ERROR_INVALID_VALUE;
-    result = readable_region_end(image, &region_end);
-    if (result != CUDA_SUCCESS)
-        return result;
     result = copy_from_vm(image_address, magic, sizeof(magic));
     if (result != CUDA_SUCCESS)
         return result;
 
-    if (memcmp(magic, "\x7f" "ELF", sizeof(magic)) == 0)
-        return copy_cubin_from_vm(image_address, region_end, cubin_out, cubin_size_out);
+    if (memcmp(magic, "\x7f" "ELF", sizeof(magic)) == 0) {
+        /* cuModuleLoadData has no length argument. The caller's buffer can
+         * straddle or end near the last readable VM region reported by
+         * mach_vm_region (e.g. a Python bytes object near the end of a malloc
+         * region), so do not clamp the ELF parse to the first region's end.
+         * derive_cubin_size computes the required extent from the ELF headers
+         * and reads it through mach_vm_read_overwrite(), which fails cleanly
+         * on unmapped memory instead of trusting the region boundary. */
+        mach_vm_address_t cubin_limit;
+        if (!add_u64(image_address, NVK_CUBIN_MAX_SIZE, &cubin_limit))
+            return CUDA_ERROR_INVALID_IMAGE;
+        return copy_cubin_from_vm(image_address, cubin_limit, cubin_out, cubin_size_out);
+    }
 
+    result = readable_region_end(image, &region_end);
+    if (result != CUDA_SUCCESS)
+        return result;
     const uint32_t image_magic = read_u32_le(magic);
     if (image_magic == NVK_FATBIN_WRAPPER_MAGIC)
         return materialize_fatbin_at(image_address, true, options,

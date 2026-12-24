@@ -987,6 +987,47 @@ cublasLtMatmulAlgoGetHeuristic(cublasLtHandle_t lightHandle,
   return CUBLAS_STATUS_SUCCESS;
 }
 
+/* NVK exposes one fixed algorithm (magic + id, no per-launch tuning). The
+ * config attributes have canonical values so callers that round-trip a
+ * heuristic algorithm through AlgoInit/SetAttribute/GetAttribute (PyTorch's
+ * cuBLASLt tunable path) see a consistent, immutable configuration. */
+static bool
+algo_config_is_canonical(cublasLtMatmulAlgoConfigAttributes_t attribute,
+                         const void *buf, size_t sizeInBytes)
+{
+  switch (attribute) {
+  case CUBLASLT_ALGO_CONFIG_TILE_ID:
+  case CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME:
+  case CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING:
+  case CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION:
+  case CUBLASLT_ALGO_CONFIG_STAGES_ID:
+  case CUBLASLT_ALGO_CONFIG_CLUSTER_SCHEDULING_POLICY: {
+    uint32_t value = 0;
+    if (sizeInBytes != sizeof(value))
+      return false;
+    memcpy(&value, buf, sizeof(value));
+    return value == 0;
+  }
+  case CUBLASLT_ALGO_CONFIG_SPLITK_NUM: {
+    int32_t value = 0;
+    if (sizeInBytes != sizeof(value))
+      return false;
+    memcpy(&value, buf, sizeof(value));
+    return value == 1;
+  }
+  case CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID:
+  case CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID: {
+    uint16_t value = 0;
+    if (sizeInBytes != sizeof(value))
+      return false;
+    memcpy(&value, buf, sizeof(value));
+    return value == 0;
+  }
+  default:
+    return false;
+  }
+}
+
 cublasStatus_t CUBLASWINAPI
 cublasLtMatmulAlgoConfigSetAttribute(
     cublasLtMatmulAlgo_t *algo,
@@ -994,18 +1035,106 @@ cublasLtMatmulAlgoConfigSetAttribute(
     const void *buf,
     size_t sizeInBytes)
 {
-  /* NVK exposes one fixed algorithm (magic + id, no per-launch tuning), so
-   * there is no tile/stages/split-K configuration to write. The heuristic
-   * result is already the best effort; callers such as tela's try_pin_config
-   * treat a non-success here as "keep the original candidate". */
-  (void)sizeInBytes;
   if (!algo || !buf)
     return CUBLAS_STATUS_INVALID_VALUE;
   if (!algorithm_is_supported(algo))
     return CUBLAS_STATUS_INVALID_VALUE;
   if (attribute == CUBLASLT_ALGO_CONFIG_ID)
     return CUBLAS_STATUS_INVALID_VALUE; /* read-only per cuBLASLt */
-  return CUBLAS_STATUS_NOT_SUPPORTED;
+  /* Accept only the canonical fixed-algorithm configuration; callers such as
+   * tela's try_pin_config treat a non-success here as "keep the original
+   * candidate". */
+  return algo_config_is_canonical(attribute, buf, sizeInBytes)
+             ? CUBLAS_STATUS_SUCCESS
+             : CUBLAS_STATUS_NOT_SUPPORTED;
+}
+
+cublasStatus_t CUBLASWINAPI
+cublasLtMatmulAlgoConfigGetAttribute(
+    const cublasLtMatmulAlgo_t *algo,
+    cublasLtMatmulAlgoConfigAttributes_t attribute,
+    void *buf,
+    size_t sizeInBytes,
+    size_t *sizeWritten)
+{
+  if (!algo || !buf || !sizeWritten)
+    return CUBLAS_STATUS_INVALID_VALUE;
+  if (!algorithm_is_supported(algo))
+    return CUBLAS_STATUS_INVALID_VALUE;
+
+  switch (attribute) {
+  case CUBLASLT_ALGO_CONFIG_ID: {
+    int32_t value = (int32_t)CUBLASLT_ALGORITHM_ID;
+    if (sizeInBytes < sizeof(value))
+      return CUBLAS_STATUS_INVALID_VALUE;
+    memcpy(buf, &value, sizeof(value));
+    *sizeWritten = sizeof(value);
+    return CUBLAS_STATUS_SUCCESS;
+  }
+  case CUBLASLT_ALGO_CONFIG_TILE_ID:
+  case CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME:
+  case CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING:
+  case CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION:
+  case CUBLASLT_ALGO_CONFIG_STAGES_ID:
+  case CUBLASLT_ALGO_CONFIG_CLUSTER_SCHEDULING_POLICY: {
+    uint32_t value = 0;
+    if (sizeInBytes < sizeof(value))
+      return CUBLAS_STATUS_INVALID_VALUE;
+    memcpy(buf, &value, sizeof(value));
+    *sizeWritten = sizeof(value);
+    return CUBLAS_STATUS_SUCCESS;
+  }
+  case CUBLASLT_ALGO_CONFIG_SPLITK_NUM: {
+    int32_t value = 1;
+    if (sizeInBytes < sizeof(value))
+      return CUBLAS_STATUS_INVALID_VALUE;
+    memcpy(buf, &value, sizeof(value));
+    *sizeWritten = sizeof(value);
+    return CUBLAS_STATUS_SUCCESS;
+  }
+  case CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID:
+  case CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID: {
+    uint16_t value = 0;
+    if (sizeInBytes < sizeof(value))
+      return CUBLAS_STATUS_INVALID_VALUE;
+    memcpy(buf, &value, sizeof(value));
+    *sizeWritten = sizeof(value);
+    return CUBLAS_STATUS_SUCCESS;
+  }
+  default:
+    return CUBLAS_STATUS_INVALID_VALUE;
+  }
+}
+
+cublasStatus_t CUBLASWINAPI
+cublasLtMatmulAlgoInit(cublasLtHandle_t lightHandle,
+                       cublasComputeType_t computeType,
+                       cudaDataType_t scaleType,
+                       cudaDataType_t Atype,
+                       cudaDataType_t Btype,
+                       cudaDataType_t Ctype,
+                       cudaDataType_t Dtype,
+                       int algoId,
+                       cublasLtMatmulAlgo_t *algo)
+{
+  (void)computeType;
+  (void)scaleType;
+  (void)Atype;
+  (void)Btype;
+  (void)Ctype;
+  (void)Dtype;
+  if (!lightHandle || !algo)
+    return CUBLAS_STATUS_INVALID_VALUE;
+  if (algoId != (int)CUBLASLT_ALGORITHM_ID)
+    return CUBLAS_STATUS_NOT_SUPPORTED;
+  initialize_algorithm(algo);
+  return CUBLAS_STATUS_SUCCESS;
+}
+
+size_t CUBLASWINAPI
+cublasLtGetVersion(void)
+{
+  return (size_t)CUBLAS_VERSION;
 }
 
 cublasStatus_t CUBLASWINAPI

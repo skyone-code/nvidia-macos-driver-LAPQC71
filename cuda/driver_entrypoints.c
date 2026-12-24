@@ -53,6 +53,16 @@ CUresult cuLaunchKernel_ptsz(CUfunction function, unsigned gx, unsigned gy, unsi
         parameters, extra);
 }
 
+CUresult cuLaunchKernelEx_ptsz(const CUlaunchConfig *config, CUfunction function,
+                               void **kernel_parameters, void **extra)
+{
+    if (!config)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUlaunchConfig local = *config;
+    local.hStream = per_thread(local.hStream);
+    return cuLaunchKernelEx(&local, function, kernel_parameters, extra);
+}
+
 CUresult cuMemcpyHtoDAsync_v2_ptsz(CUdeviceptr dst, const void *src, size_t bytes, CUstream stream)
 {
     return cuMemcpyHtoDAsync_v2(dst, src, bytes, per_thread(stream));
@@ -291,6 +301,8 @@ static const Entry entries[] = {
     API(cuCtxGetFlags, 7000),
     API(cuCtxGetId, 12000),
     API(cuCtxGetStreamPriorityRange, 5050),
+    API(cuCtxGetLimit, 4000),
+    API(cuCtxSetLimit, 4000),
     VERSIONED(cuCtxPopCurrent, cuCtxPopCurrent_v2, 4000),
     VERSIONED(cuCtxPushCurrent, cuCtxPushCurrent_v2, 4000),
     API(cuCtxSetCurrent, 4000),
@@ -334,6 +346,7 @@ static const Entry entries[] = {
     API(cuFuncGetName, 12030),
     API(cuFuncGetParamInfo, 12040),
     API(cuFuncSetAttribute, 9000),
+    API(cuFuncSetCacheConfig, 2000),
     API(cuGetErrorName, 6000),
     API(cuGetErrorString, 6000),
     API(cuGetExportTable, 2000),
@@ -417,6 +430,7 @@ static const Entry entries[] = {
     API(cuKernelGetParamInfo, 12040),
     STREAM(cuLaunchHostFunc, cuLaunchHostFunc, 10000, cuLaunchHostFunc_ptsz),
     STREAM(cuLaunchKernel, cuLaunchKernel, 4000, cuLaunchKernel_ptsz),
+    STREAM(cuLaunchKernelEx, cuLaunchKernelEx, 11060, cuLaunchKernelEx_ptsz),
     VERSIONED(cuLinkAddData, cuLinkAddData_v2, 6050),
     VERSIONED(cuLinkAddFile, cuLinkAddFile_v2, 6050),
     API(cuLinkComplete, 5050),
@@ -501,6 +515,7 @@ static const Entry entries[] = {
     API(cuModuleLoadDataEx, 2010),
     API(cuModuleUnload, 2000),
     API(cuPointerGetAttribute, 4000),
+    API(cuPointerGetAttributes, 4000),
     STREAM(cuStreamBeginCapture, cuStreamBeginCapture, 10000, cuStreamBeginCapture_ptsz),
     STREAM(cuStreamBeginCapture, cuStreamBeginCapture_v2, 10010, cuStreamBeginCapture_v2_ptsz),
     STREAM(cuStreamBeginCaptureToGraph, cuStreamBeginCaptureToGraph, 12030,

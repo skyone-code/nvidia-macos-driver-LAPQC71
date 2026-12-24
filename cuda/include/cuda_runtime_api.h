@@ -1004,6 +1004,7 @@ enum cudaGraphMemAttributeType {
 
 enum cudaGraphInstantiateFlags {
     cudaGraphInstantiateFlagAutoFreeOnLaunch = 1,
+    cudaGraphInstantiateFlagUseNodePriority = 8,
 };
 typedef struct CUgraphDeviceUpdatableNode_st *cudaGraphDeviceNode_t;
 

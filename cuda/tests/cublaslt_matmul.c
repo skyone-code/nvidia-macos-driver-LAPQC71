@@ -1132,6 +1132,107 @@ cleanup:
 }
 
 
+static int run_algo_api_case(cublasLtHandle_t handle)
+{
+    cublasLtMatmulAlgo_t algo;
+    cublasLtMatmulAlgo_t bad_algo;
+    int32_t id = 0, splitk = 0, read_splitk = 0;
+    uint32_t tile = 0, stages = 0, reduction = 0, swizzle = 0, custom = 0;
+    uint32_t read_tile = 99;
+    uint16_t inner = 0, cluster = 0;
+    size_t written = 0;
+
+    if (cublasLtGetVersion() != (size_t)CUBLAS_VERSION) {
+        fprintf(stderr, "algo api: cublasLtGetVersion mismatch\n");
+        return 0;
+    }
+    memset(&algo, 0, sizeof(algo));
+    if (cublasLtMatmulAlgoInit(handle, CUBLAS_COMPUTE_32F, CUDA_R_32F,
+                               CUDA_R_32F, CUDA_R_32F, CUDA_R_32F, CUDA_R_32F,
+                               1, &algo) != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "algo api: AlgoInit(canonical id) failed\n");
+        return 0;
+    }
+    if (cublasLtMatmulAlgoInit(handle, CUBLAS_COMPUTE_32F, CUDA_R_32F,
+                               CUDA_R_32F, CUDA_R_32F, CUDA_R_32F, CUDA_R_32F,
+                               2, &bad_algo) != CUBLAS_STATUS_NOT_SUPPORTED) {
+        fprintf(stderr, "algo api: AlgoInit(unknown id) unexpectedly accepted\n");
+        return 0;
+    }
+    if (cublasLtMatmulAlgoConfigGetAttribute(
+            &algo, CUBLASLT_ALGO_CONFIG_ID, &id, sizeof(id), &written) !=
+            CUBLAS_STATUS_SUCCESS || id != 1 || written != sizeof(id) ||
+        cublasLtMatmulAlgoConfigGetAttribute(
+            &algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &read_tile,
+            sizeof(read_tile), &written) != CUBLAS_STATUS_SUCCESS ||
+        read_tile != 0 || written != sizeof(read_tile) ||
+        cublasLtMatmulAlgoConfigGetAttribute(
+            &algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &read_splitk,
+            sizeof(read_splitk), &written) != CUBLAS_STATUS_SUCCESS ||
+        read_splitk != 1 || written != sizeof(read_splitk) ||
+        cublasLtMatmulAlgoConfigGetAttribute(
+            &algo, CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID, &inner,
+            sizeof(inner), &written) != CUBLAS_STATUS_SUCCESS ||
+        inner != 0 || written != sizeof(inner) ||
+        cublasLtMatmulAlgoConfigGetAttribute(
+            &algo, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, &cluster,
+            sizeof(cluster), &written) != CUBLAS_STATUS_SUCCESS ||
+        cluster != 0 || written != sizeof(cluster)) {
+        fprintf(stderr, "algo api: AlgoConfigGetAttribute mismatch\n");
+        return 0;
+    }
+    if (cublasLtMatmulAlgoConfigSetAttribute(
+            &algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile)) !=
+            CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "algo api: canonical tile rejected\n");
+        return 0;
+    }
+    if (cublasLtMatmulAlgoConfigSetAttribute(
+            &algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk,
+            sizeof(splitk)) != CUBLAS_STATUS_NOT_SUPPORTED) {
+        fprintf(stderr, "algo api: noncanonical split-K accepted\n");
+        return 0;
+    }
+    splitk = 1;
+    if (cublasLtMatmulAlgoConfigSetAttribute(
+            &algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk,
+            sizeof(splitk)) != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "algo api: canonical split-K rejected\n");
+        return 0;
+    }
+    if (cublasLtMatmulAlgoConfigSetAttribute(
+            &algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stages, sizeof(stages)) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulAlgoConfigSetAttribute(
+            &algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &reduction,
+            sizeof(reduction)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulAlgoConfigSetAttribute(
+            &algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, &swizzle,
+            sizeof(swizzle)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulAlgoConfigSetAttribute(
+            &algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &custom,
+            sizeof(custom)) != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "algo api: canonical AlgoConfigSetAttribute rejected\n");
+        return 0;
+    }
+    tile = 128;
+    if (cublasLtMatmulAlgoConfigSetAttribute(
+            &algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile)) !=
+            CUBLAS_STATUS_NOT_SUPPORTED) {
+        fprintf(stderr, "algo api: noncanonical tile accepted\n");
+        return 0;
+    }
+    id = 1;
+    if (cublasLtMatmulAlgoConfigSetAttribute(
+            &algo, CUBLASLT_ALGO_CONFIG_ID, &id, sizeof(id)) !=
+            CUBLAS_STATUS_INVALID_VALUE) {
+        fprintf(stderr, "algo api: read-only ID was not rejected\n");
+        return 0;
+    }
+    printf("PASS cuBLASLt GetVersion/AlgoInit/AlgoConfigGetAttribute/SetAttribute\n");
+    return 1;
+}
+
 int main(void)
 {
     cublasLtHandle_t handle = NULL;
@@ -1249,6 +1350,8 @@ int main(void)
     if (!check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create explicit stream") ||
         !check_blas(cublasLtCreate(&handle), "cublasLtCreate") ||
         !check_cuda(cudaMalloc(&workspace, workspace_bytes), "workspace allocation"))
+        goto cleanup;
+    if (!run_algo_api_case(handle))
         goto cleanup;
     ok = 1;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

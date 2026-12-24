@@ -1686,6 +1686,20 @@ static CUresult read_kernel_resources(const uint8_t *image,
         function->resource_status[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES] = CUDA_SUCCESS;
     } else if (result == CUDA_ERROR_INVALID_IMAGE) {
         return result;
+    } else if (result == CUDA_ERROR_NOT_SUPPORTED) {
+        /* nvJitLink cubins can keep stale callgraph edges to helper symbols
+         * (e.g. __cuda_sm20_div_s64 from libdevice), so the exact call-stack
+         * bound is unprovable. CUDA still reports a LOCAL_SIZE_BYTES value and
+         * clients such as Triton and the torch static launcher fail when the
+         * query returns NOT_SUPPORTED; report the kernel's own known frame or
+         * minimum stack size as a best-effort value instead. */
+        uint32_t fallback = frame_size_known ? frame_size : 0;
+        if (minimum_stack_known && minimum_stack_size > fallback)
+            fallback = minimum_stack_size;
+        if (fallback > INT_MAX)
+            return CUDA_ERROR_INVALID_IMAGE;
+        function->resource_values[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES] = (int)fallback;
+        function->resource_status[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES] = CUDA_SUCCESS;
     }
 
     result = cuDeviceGetAttribute(&device_max_threads,
@@ -2954,6 +2968,110 @@ CUresult cuCtxGetStreamPriorityRange(int *least_priority, int *greatest_priority
         *least_priority = 0;
     if (greatest_priority)
         *greatest_priority = 0;
+    return CUDA_SUCCESS;
+}
+
+/* Per-process context limits. NVK maps one Vulkan queue, so these are
+ * bookkeeping values used by Triton and PyTorch initialization rather than
+ * hardware-scheduled limits. */
+static struct {
+    size_t stack_size;
+    size_t printf_fifo_size;
+    size_t malloc_heap_size;
+    size_t dev_runtime_sync_depth;
+    size_t dev_runtime_pending_launch_count;
+    size_t max_l2_fetch_granularity;
+    size_t persisting_l2_cache_size;
+} g_ctx_limits = {
+    .stack_size = 1024,
+    .printf_fifo_size = 1024 * 1024,
+    .malloc_heap_size = 0,
+    .dev_runtime_sync_depth = 0,
+    .dev_runtime_pending_launch_count = 1024,
+    .max_l2_fetch_granularity = 128,
+    .persisting_l2_cache_size = 0,
+};
+
+CUresult cuCtxGetLimit(size_t *pvalue, CUlimit limit)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult result = require_initialized();
+    if (result == CUDA_SUCCESS)
+        result = current_context(NULL);
+    if (result != CUDA_SUCCESS)
+        return result;
+    if (!pvalue)
+        return CUDA_ERROR_INVALID_VALUE;
+    switch (limit) {
+    case CU_LIMIT_STACK_SIZE:
+        *pvalue = g_ctx_limits.stack_size;
+        break;
+    case CU_LIMIT_PRINTF_FIFO_SIZE:
+        *pvalue = g_ctx_limits.printf_fifo_size;
+        break;
+    case CU_LIMIT_MALLOC_HEAP_SIZE:
+        *pvalue = g_ctx_limits.malloc_heap_size;
+        break;
+    case CU_LIMIT_DEV_RUNTIME_SYNC_DEPTH:
+        *pvalue = g_ctx_limits.dev_runtime_sync_depth;
+        break;
+    case CU_LIMIT_DEV_RUNTIME_PENDING_LAUNCH_COUNT:
+        *pvalue = g_ctx_limits.dev_runtime_pending_launch_count;
+        break;
+    case CU_LIMIT_MAX_L2_FETCH_GRANULARITY:
+        *pvalue = g_ctx_limits.max_l2_fetch_granularity;
+        break;
+    case CU_LIMIT_PERSISTING_L2_CACHE_SIZE:
+        *pvalue = g_ctx_limits.persisting_l2_cache_size;
+        break;
+    case CU_LIMIT_SHMEM_SIZE:
+    case CU_LIMIT_CIG_ENABLED:
+    case CU_LIMIT_CIG_SHMEM_FALLBACK_ENABLED:
+        *pvalue = 0;
+        break;
+    default:
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuCtxSetLimit(CUlimit limit, size_t value)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    CUresult result = require_initialized();
+    if (result == CUDA_SUCCESS)
+        result = current_context(NULL);
+    if (result != CUDA_SUCCESS)
+        return result;
+    switch (limit) {
+    case CU_LIMIT_STACK_SIZE:
+        g_ctx_limits.stack_size = value;
+        break;
+    case CU_LIMIT_PRINTF_FIFO_SIZE:
+        g_ctx_limits.printf_fifo_size = value;
+        break;
+    case CU_LIMIT_MALLOC_HEAP_SIZE:
+        g_ctx_limits.malloc_heap_size = value;
+        break;
+    case CU_LIMIT_DEV_RUNTIME_SYNC_DEPTH:
+        g_ctx_limits.dev_runtime_sync_depth = value;
+        break;
+    case CU_LIMIT_DEV_RUNTIME_PENDING_LAUNCH_COUNT:
+        g_ctx_limits.dev_runtime_pending_launch_count = value;
+        break;
+    case CU_LIMIT_MAX_L2_FETCH_GRANULARITY:
+        g_ctx_limits.max_l2_fetch_granularity = value;
+        break;
+    case CU_LIMIT_PERSISTING_L2_CACHE_SIZE:
+        g_ctx_limits.persisting_l2_cache_size = value;
+        break;
+    case CU_LIMIT_SHMEM_SIZE:
+    case CU_LIMIT_CIG_ENABLED:
+    case CU_LIMIT_CIG_SHMEM_FALLBACK_ENABLED:
+        return CUDA_ERROR_NOT_SUPPORTED;
+    default:
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     return CUDA_SUCCESS;
 }
 
@@ -4989,6 +5107,109 @@ CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
         }
         return CUDA_ERROR_INVALID_VALUE;
     }
+    case CU_POINTER_ATTRIBUTE_DEVICE_POINTER: {
+        if (find_buffer_range_scoped(context, pointer, 1, NULL, NULL, NULL, true) ==
+            CUDA_SUCCESS) {
+            /* Device allocations use one unified address for device access. */
+            *(CUdeviceptr *)data = pointer;
+            return CUDA_SUCCESS;
+        }
+        struct CudaHostAllocation *host_allocation = find_host_range(
+            (const void *)(uintptr_t)pointer, 1, NULL);
+        if (!host_allocation)
+            return CUDA_ERROR_INVALID_VALUE;
+        if (!host_allocation_context_matches(host_allocation, context))
+            return CUDA_ERROR_INVALID_CONTEXT;
+        if (!host_allocation->vk)
+            return CUDA_ERROR_NOT_SUPPORTED;
+        uint64_t address = cuda_vk_buffer_address(host_allocation->vk);
+        uintptr_t offset = (uintptr_t)pointer -
+                           (uintptr_t)host_allocation->pointer;
+        if (!address || offset >= host_allocation->size ||
+            offset > UINT64_MAX - address)
+            return CUDA_ERROR_NOT_SUPPORTED;
+        *(CUdeviceptr *)data = address + offset;
+        return CUDA_SUCCESS;
+    }
+    case CU_POINTER_ATTRIBUTE_HOST_POINTER: {
+        struct CudaHostAllocation *host_allocation = find_host_range(
+            (const void *)(uintptr_t)pointer, 1, NULL);
+        if (host_allocation) {
+            if (!host_allocation_context_matches(host_allocation, context))
+                return CUDA_ERROR_INVALID_CONTEXT;
+            *(CUdeviceptr *)data = pointer;
+            return CUDA_SUCCESS;
+        }
+        for (struct CudaHostAllocation *candidate = g_host_allocations;
+             candidate; candidate = candidate->next) {
+            if (!host_allocation_context_matches(candidate, context) ||
+                !candidate->vk)
+                continue;
+            uint64_t address = cuda_vk_buffer_address(candidate->vk);
+            if (!address || pointer < address)
+                continue;
+            uint64_t offset = pointer - address;
+            if (!add_size_is_in_bounds(offset, 1, candidate->size))
+                continue;
+            *(CUdeviceptr *)data =
+                (uintptr_t)candidate->pointer + (uintptr_t)offset;
+            return CUDA_SUCCESS;
+        }
+        if (find_buffer_range_scoped(context, pointer, 1, NULL, NULL, NULL, true) ==
+            CUDA_SUCCESS) {
+            /* Unified addressing: report the same virtual address host-side. */
+            *(CUdeviceptr *)data = pointer;
+            return CUDA_SUCCESS;
+        }
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    case CU_POINTER_ATTRIBUTE_IS_MANAGED: {
+        if (find_buffer_range_scoped(context, pointer, 1, NULL, NULL, NULL, true) ==
+            CUDA_SUCCESS) {
+            *(int *)data = 0;
+            return CUDA_SUCCESS;
+        }
+        struct CudaHostAllocation *host_allocation = find_host_range(
+            (const void *)(uintptr_t)pointer, 1, NULL);
+        if (!host_allocation)
+            return CUDA_ERROR_INVALID_VALUE;
+        if (!host_allocation_context_matches(host_allocation, context))
+            return CUDA_ERROR_INVALID_CONTEXT;
+        *(int *)data = 0;
+        return CUDA_SUCCESS;
+    }
+    case CU_POINTER_ATTRIBUTE_MAPPED: {
+        if (find_buffer_range_scoped(context, pointer, 1, NULL, NULL, NULL, true) ==
+            CUDA_SUCCESS) {
+            *(int *)data = 1;
+            return CUDA_SUCCESS;
+        }
+        struct CudaHostAllocation *host_allocation = find_host_range(
+            (const void *)(uintptr_t)pointer, 1, NULL);
+        if (!host_allocation)
+            return CUDA_ERROR_INVALID_VALUE;
+        if (!host_allocation_context_matches(host_allocation, context))
+            return CUDA_ERROR_INVALID_CONTEXT;
+        *(int *)data = 1;
+        return CUDA_SUCCESS;
+    }
+    case CU_POINTER_ATTRIBUTE_ACCESS_FLAGS: {
+        if (find_buffer_range_scoped(context, pointer, 1, NULL, NULL, NULL, true) ==
+            CUDA_SUCCESS) {
+            *(unsigned int *)data =
+                CU_POINTER_ATTRIBUTE_ACCESS_FLAG_READWRITE;
+            return CUDA_SUCCESS;
+        }
+        struct CudaHostAllocation *host_allocation = find_host_range(
+            (const void *)(uintptr_t)pointer, 1, NULL);
+        if (!host_allocation)
+            return CUDA_ERROR_INVALID_VALUE;
+        if (!host_allocation_context_matches(host_allocation, context))
+            return CUDA_ERROR_INVALID_CONTEXT;
+        *(unsigned int *)data =
+            CU_POINTER_ATTRIBUTE_ACCESS_FLAG_READWRITE;
+        return CUDA_SUCCESS;
+    }
     case CU_POINTER_ATTRIBUTE_RANGE_START_ADDR:
     case CU_POINTER_ATTRIBUTE_RANGE_SIZE: {
         struct CudaAllocation *device_allocation = NULL;
@@ -5018,6 +5239,26 @@ CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
     default:
         return CUDA_ERROR_NOT_SUPPORTED;
     }
+}
+
+CUresult cuPointerGetAttributes(unsigned int numAttributes,
+                                CUpointer_attribute *attributes, void **data,
+                                CUdeviceptr pointer)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if (numAttributes && (!attributes || !data))
+        return CUDA_ERROR_INVALID_VALUE;
+    CUresult result = require_initialized();
+    if (result != CUDA_SUCCESS)
+        return result;
+    for (unsigned int index = 0; index < numAttributes; ++index) {
+        if (!data[index])
+            return CUDA_ERROR_INVALID_VALUE;
+        result = cuPointerGetAttribute(data[index], attributes[index], pointer);
+        if (result != CUDA_SUCCESS)
+            return result;
+    }
+    return CUDA_SUCCESS;
 }
 
 CUresult cuMemFree_v2(CUdeviceptr device_pointer)
@@ -6645,6 +6886,28 @@ CUresult cuFuncSetAttribute(CUfunction function, CUfunction_attribute attribute,
     return CUDA_SUCCESS;
 }
 
+CUresult cuFuncSetCacheConfig(CUfunction function, CUfunc_cache config)
+{
+    NVK_CUDA_DRIVER_GUARD();
+    if ((int)config < (int)CU_FUNC_CACHE_PREFER_NONE ||
+        (int)config > (int)CU_FUNC_CACHE_PREFER_EQUAL)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUresult result = require_initialized();
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUcontext context;
+    result = current_context(&context);
+    if (result != CUDA_SUCCESS)
+        return result;
+    CUfunction live_function = find_live_function(function);
+    if (!live_function || !live_function->module->live)
+        return CUDA_ERROR_INVALID_HANDLE;
+    if (live_function->module->context != context)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    /* L1/shared carve-out is fixed by NVK; accept the preference as a hint. */
+    return CUDA_SUCCESS;
+}
+
 CUresult nvk_cuda_library_kernel_attribute(const uint8_t *image, size_t size,
                                            const char *name, int *value,
                                            CUfunction_attribute attribute, CUdevice device)
@@ -7213,6 +7476,58 @@ CUresult cuLaunchKernel(CUfunction function,
         NVK_CUPTI_DRIVER_CID_CU_LAUNCH_KERNEL, function,
         grid_x, grid_y, grid_z, block_x, block_y, block_z,
         shared_memory_bytes, stream, kernel_parameters, extra);
+}
+
+CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction function,
+                          void **kernel_parameters, void **extra)
+{
+    if (!config)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (config->numAttrs && !config->attrs)
+        return CUDA_ERROR_INVALID_VALUE;
+    for (unsigned int index = 0; index < config->numAttrs; ++index) {
+        const CUlaunchAttribute *attribute = &config->attrs[index];
+        switch (attribute->id) {
+        case CU_LAUNCH_ATTRIBUTE_IGNORE:
+        case CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW:
+        case CU_LAUNCH_ATTRIBUTE_SYNCHRONIZATION_POLICY:
+        case CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE:
+        case CU_LAUNCH_ATTRIBUTE_PRIORITY:
+        case CU_LAUNCH_ATTRIBUTE_MEM_SYNC_DOMAIN_MAP:
+        case CU_LAUNCH_ATTRIBUTE_MEM_SYNC_DOMAIN:
+            break;
+        case CU_LAUNCH_ATTRIBUTE_COOPERATIVE:
+            if (attribute->value.cooperative)
+                return CUDA_ERROR_NOT_SUPPORTED;
+            break;
+        case CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION:
+            if (attribute->value.clusterDim.x == 0 ||
+                attribute->value.clusterDim.y == 0 ||
+                attribute->value.clusterDim.z == 0)
+                return CUDA_ERROR_INVALID_VALUE;
+            if (attribute->value.clusterDim.x != 1 ||
+                attribute->value.clusterDim.y != 1 ||
+                attribute->value.clusterDim.z != 1)
+                return CUDA_ERROR_NOT_SUPPORTED;
+            break;
+        case CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION:
+            if (attribute->value.programmaticStreamSerializationAllowed)
+                return CUDA_ERROR_NOT_SUPPORTED;
+            break;
+        case CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_EVENT:
+            if (attribute->value.programmaticEvent.event ||
+                attribute->value.programmaticEvent.triggerAtBlockStart)
+                return CUDA_ERROR_NOT_SUPPORTED;
+            break;
+        default:
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+    }
+    return nvk_cuda_launch_kernel_with_cbid(
+        NVK_CUPTI_DRIVER_CID_CU_LAUNCH_KERNEL, function,
+        config->gridDimX, config->gridDimY, config->gridDimZ,
+        config->blockDimX, config->blockDimY, config->blockDimZ,
+        config->sharedMemBytes, config->hStream, kernel_parameters, extra);
 }
 
 static void unload_module(CUmodule module)

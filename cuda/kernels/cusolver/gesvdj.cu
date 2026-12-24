@@ -125,7 +125,13 @@ static __attribute__((device, always_inline)) inline void gesvdj_seed_column(
     const typename gesvdj_traits<S>::real_type *singular) {
     const double threshold = 64.0 * (double)gesvdj_traits<S>::eps();
     bool selected = false;
-    for (uint64_t candidate = 0; candidate < rows && !selected; ++candidate) {
+    // Start from the coordinate matching the target column (rotating on
+    // collision) instead of always scanning from e_0.  For full_matrices the
+    // old scan re-tested all prior standard basis vectors for every seed
+    // column, turning complement completion into O(rows^3 * cols) on tid 0 and
+    // pushing 256x128 full U past the 30 s GPU wait timeout on SM75.
+    for (uint64_t offset = 0; offset < rows && !selected; ++offset) {
+        const uint64_t candidate = (column + offset) % rows;
         for (uint64_t r = 0; r < rows; ++r)
             matrix[r + column * ld] = gesvdj_traits<S>::make(r == candidate ? 1.0 : 0.0, 0.0);
         for (uint64_t basis = 0; basis < factor_columns; ++basis) {
@@ -272,7 +278,12 @@ static __attribute__((device)) void gesvdj_compute_kernel(
     }
     gesvdj_barrier();
 
-    const double tolerance = p.tolerance;
+    // Float inputs cannot drive the pair residual below a few ulps: with the
+    // per-pair threshold pinned at float epsilon, 48x48+ never converges and
+    // spins all max_sweeps (400), timing out on SM75.  Keep an 8-ulp floor on
+    // the stopping tolerance; the final residual check still gates convergence.
+    const double precision_floor = 8.0 * (double)gesvdj_traits<S>::eps();
+    const double tolerance = p.tolerance > precision_floor ? p.tolerance : precision_floor;
     const double pair_tolerance = tolerance / __builtin_sqrt((double)(k > 1 ? k - 1 : 1));
     if (k > 1 && p.max_sweeps == 0)
         converged = 0;

@@ -3416,7 +3416,8 @@ static CUresult build_exec_snapshot(CUgraph graph, unsigned long long flags,
     if (!out || !graph || depth > CUDA_GRAPH_MAX_NESTING)
         return CUDA_ERROR_INVALID_VALUE;
     *out = NULL;
-    if (flags & ~CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)
+    if (flags & ~(CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH |
+                  CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY))
         return CUDA_ERROR_NOT_SUPPORTED;
     if (graph->invalidated)
         return CUDA_ERROR_INVALID_VALUE;

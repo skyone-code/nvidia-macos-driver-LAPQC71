@@ -148,6 +148,17 @@ static void check_update(cudaStream_t stream, uint32_t *device)
     RT(cudaGraphInstantiateWithFlags(&exec, graph, 0));
     RT(cudaGraphDestroy(graph));
 
+    graph = capture_fill(stream, device, 0x5a);
+    cudaGraphExec_t priority_exec;
+    RT(cudaGraphInstantiateWithFlags(
+        &priority_exec, graph,
+        cudaGraphInstantiateFlagAutoFreeOnLaunch |
+            cudaGraphInstantiateFlagUseNodePriority));
+    RT(cudaGraphExecDestroy(priority_exec));
+    ASSERT(cudaGraphInstantiateWithFlags(&priority_exec, graph, 1ULL << 20) ==
+           cudaErrorNotSupported);
+    RT(cudaGraphDestroy(graph));
+
     graph = capture_fill(stream, device, 0x27);
     cudaGraphExecUpdateResultInfo info;
     RT(cudaGraphExecUpdate(exec, graph, &info));

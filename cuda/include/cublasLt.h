@@ -254,6 +254,26 @@ cublasStatus_t CUBLASWINAPI cublasLtMatmulAlgoConfigSetAttribute(
     const void *buf,
     size_t sizeInBytes);
 
+cublasStatus_t CUBLASWINAPI cublasLtMatmulAlgoConfigGetAttribute(
+    const cublasLtMatmulAlgo_t *algo,
+    cublasLtMatmulAlgoConfigAttributes_t attribute,
+    void *buf,
+    size_t sizeInBytes,
+    size_t *sizeWritten);
+
+cublasStatus_t CUBLASWINAPI cublasLtMatmulAlgoInit(
+    cublasLtHandle_t lightHandle,
+    cublasComputeType_t computeType,
+    cudaDataType_t scaleType,
+    cudaDataType_t Atype,
+    cudaDataType_t Btype,
+    cudaDataType_t Ctype,
+    cudaDataType_t Dtype,
+    int algoId,
+    cublasLtMatmulAlgo_t *algo);
+
+size_t CUBLASWINAPI cublasLtGetVersion(void);
+
 cublasStatus_t CUBLASWINAPI cublasLtMatmul(cublasLtHandle_t lightHandle,
                                            cublasLtMatmulDesc_t computeDesc,
                                            const void *alpha,
