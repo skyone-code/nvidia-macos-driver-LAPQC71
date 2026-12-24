@@ -3,6 +3,7 @@
 ## 3.4.8 (LAPQC71 fork)
 
 ### New
+- Turing（sm_75）硬件光追实现 `PREFER_FAST_BUILD`（flags `0x8`）厂商布局：叶子按 128 B 三三角形块 + 20 B 尾部编码，10 槽位 completion 树（内部节点 mode `0x60`，子节点相对偏移沿用 completion 树规则），`build_flags` 通过 push constant 传入；确认槽位 meta 计数与 3 三角形块对齐的推进规则，并修复多叶/多层场景子节点偏移。RTX 2070 Super Max-Q 实卡 A/big/layers/n8/n20/n50/n70/n71/n90/n96/n512/n4096/n8192/gbig 在 `--build-flags 8` 下全部通过，默认 flags 回归同样全部通过。
 - Turing（sm_75）硬件光追支持单个 geometry 超过 4096 个三角形：按 `ceil(n / 4096)` 拆分为硬件子 geometry，使用 12 字节 geometry 表项保存逻辑 geometry 与 `primitive_base` 以还原完整 primitive 索引；同时把完成树工作数组从 1024 扩到 2048（8192 三角形需要 1111 个节点，原数组会溢出并触发 TTU fault）。RTX 2070 Super Max-Q 实卡探针 n4095/n4096/n4097/n5000/n7000/n8191/n8192、big 与多 geometry gbig 均通过。
 - Turing（sm_75）硬件光追复核 Windows 全量厂商 dump（AABB、OMM、压缩/更新、fast-build 与 1..512 三角形/TLAS 扫描）：确认头部 0x58 为完成树节点数，AABB 完成节点 mode 0x00/叶槽 meta 0x41 与量化框可还原全部输入包围盒，OMM 0x18 描述符/0x20 根/0x180 primitive 表布局，compact/update 头部标志位（0x00110003/0x00120003）与尺寸变化，fast-build 根/几何段偏移和尺寸；新增 `nvk/hwrt/turing_full_dump_check.py` 校验 44 个二进制全部通过，并更新 `docs/HWRT.md` 布局表 R01/R04/R07/R08/R11/R30..R35；`encode_ttu.comp` 把三角形 BLAS 头部 `0x58` 改为完成树节点数，重建后 A/n96/n512/n4096/n8192/big/gbig/layers 实卡探针全部通过。
 - Turing（sm_75）硬件光追解码厂商 fast-build 三角形块：`PREFER_FAST_BUILD` 的几何段按 128 B 块存储，每块 3 个 36 B 原始 fp32 三角形加 20 B 尾部，尾部 word1..3 逆序保存带 `0x80000000` 标记的 primitive id，word4 为 `(valid - 1) << 20`，头部 `0x68/0x6c` 记录块数（96 三角形 32 块，fast-trace 为 36 块）；`turing_full_dump_check.py` 新增逐槽对照 `*_geom0_verts.bin` 与 primitive 覆盖校验。
