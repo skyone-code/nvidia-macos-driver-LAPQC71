@@ -13,7 +13,9 @@ bottom-level rules that the layout table in docs/HWRT.md now cites:
     decodes back to the input AABBs; child slots have meta high byte 0x00;
   * OMM structures keep the micromap buffer address in a 128 B descriptor (0x18), the root after
     it (0x20), and the geometry section at 0x10;
-  * compaction shrinks 0x2/0x10/0x68 while 0x6c stays, and updates raise 0x74 / keep the rest.
+  * compaction shrinks 0x2/0x10/0x68 while 0x6c stays, and updates raise 0x74 / keep the rest;
+  * fast-build triangle geometry is packed as 128 B blocks of three raw 36 B float triangles plus a
+    20 B footer (primitive ids tagged with bit 31 in reverse slot order, word 4 = (count - 1) << 20).
 
 Exit status 1 on any failed check.
 """
@@ -131,6 +133,8 @@ def verify_common(path, d, j):
         if prim is not None:
             check(u32(d, 0x74) == prim, "%s 0x74=%d != prims %d" % (base, u32(d, 0x74), prim))
 
+    if "fastbuild" in base and is_triangle:
+        verify_fastbuild(path, d, j)
     if is_aabb:
         check(u32(d, 0x10) == 0, "%s AABB has geometry section %x" % (base, u32(d, 0x10)))
         verify_aabb(path, d, j)
@@ -138,6 +142,53 @@ def verify_common(path, d, j):
         verify_omm(path, d, j)
     if is_compact:
         check(u32(d, 0x68) <= u32(d, 0x6C), "%s 0x68 > 0x6c" % base)
+
+
+def verify_fastbuild(path, d, j):
+    """Fast-build leaves: 128 B blocks of 3 raw triangles, then a 20 B footer.
+
+    Footer words 1..3 hold the primitive ids of slots 2, 1, 0 (bit 31 set, 0 for an empty
+    slot) and word 4 is (valid slots - 1) << 20.  The geometry section is exactly
+    block_count * 128 bytes and 0x68/0x6c carry that count (for 96 triangles 32 vs 36 in a
+    fast-trace build, which also stores per-leaf metadata).
+    """
+    base = os.path.basename(path)
+    geo = u32(d, 0x10)
+    vpath = os.path.join(os.path.dirname(path), base[:-4] + "_geom0_verts.bin")
+    if not os.path.exists(vpath) or j is None:
+        return
+    verts = open(vpath, "rb").read()
+    prim = j.get("total_triangles", len(verts) // 36)
+    blocks = (prim + 2) // 3
+    check(u32(d, 0x68) == blocks and u32(d, 0x6C) == blocks,
+          "%s fast-build 0x68/0x6c = %d/%d, want %d blocks" %
+          (base, u32(d, 0x68), u32(d, 0x6C), blocks))
+    check(geo + blocks * 128 <= len(d), "%s fast-build geometry section overflows" % base)
+    seen = set()
+    for b in range(blocks):
+        off = geo + b * 128
+        fw = struct.unpack_from("<5I", d, off + 108)
+        check(fw[0] == 0, "%s fast-build block %d footer word 0 = %x" % (base, b, fw[0]))
+        valid = 0
+        for k in range(3):
+            tri = d[off + k * 36:off + (k + 1) * 36]
+            tag = fw[3 - k]
+            if tri == b"\0" * 36:
+                check(tag == 0, "%s fast-build block %d empty slot %d tag %x" % (base, b, k, tag))
+                continue
+            valid += 1
+            check(tag & 0x80000000 != 0, "%s fast-build block %d slot %d untagged %x" % (base, b, k, tag))
+            pid = tag & 0x7FFFFFFF
+            check(pid < prim, "%s fast-build block %d slot %d prim %d out of range" % (base, b, k, pid))
+            check(pid not in seen, "%s fast-build primitive %d repeated" % (base, pid))
+            seen.add(pid)
+            check(tri == verts[pid * 36:(pid + 1) * 36],
+                  "%s fast-build block %d slot %d bytes differ from prim %d" % (base, b, k, pid))
+        check(valid > 0, "%s fast-build block %d has no triangles" % (base, b))
+        check(fw[4] == ((valid - 1) << 20),
+              "%s fast-build block %d footer word 4 = %x, want %x" %
+              (base, b, fw[4], (valid - 1) << 20))
+    check(seen == set(range(prim)), "%s fast-build covers %d/%d primitives" % (base, len(seen), prim))
 
 
 def verify_aabb(path, d, j):
