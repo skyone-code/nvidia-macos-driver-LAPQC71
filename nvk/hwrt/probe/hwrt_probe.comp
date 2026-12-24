@@ -1,13 +1,14 @@
 #version 460
 #extension GL_EXT_ray_query : require
 
-// One ray per invocation, the committed hit written out. Non-opaque candidates are confirmed, so the answer is the nearest
-// hit under the ray flags; the host compares it with a CPU reference.
+// One ray per invocation, the committed hit and the number of triangle candidates offered written out. pc.confirm selects
+// whether non-opaque candidates are confirmed (confirm-all) or rejected (any-hit enumeration); the host compares both with
+// a CPU reference.
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
 layout(set = 0, binding = 1) buffer Rays { vec4 r[]; } rays;      // two vec4 per ray: origin and tmin, direction and tmax
-layout(set = 0, binding = 2) buffer Out { uvec4 o[]; } outb;       // per ray: distance bits, primitive, instance, type | front << 8 | geometry << 16
-layout(push_constant) uniform P { uint flags; uint mask; uint count; } pc;
+layout(set = 0, binding = 2) buffer Out { uvec4 o[]; } outb;       // per ray: distance bits, primitive | candidates << 16, instance, type | front << 8 | geometry << 16
+layout(push_constant) uniform P { uint flags; uint mask; uint count; uint confirm; } pc;
 
 void main()
 {
@@ -16,17 +17,21 @@ void main()
    vec4 a = rays.r[2 * i], b = rays.r[2 * i + 1];
    rayQueryEXT rq;
    rayQueryInitializeEXT(rq, tlas, pc.flags, pc.mask, a.xyz, a.w, b.xyz, b.w);
+   uint cand = 0;
    while (rayQueryProceedEXT(rq)) {
-      if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
-         rayQueryConfirmIntersectionEXT(rq);
+      if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+         cand++;
+         if (pc.confirm != 0)
+            rayQueryConfirmIntersectionEXT(rq);
+      }
    }
    uint ty = rayQueryGetIntersectionTypeEXT(rq, true);
    if (ty == gl_RayQueryCommittedIntersectionNoneEXT) {
-      outb.o[i] = uvec4(0xffffffffu, 0, 0, 0);
+      outb.o[i] = uvec4(0xffffffffu, cand << 16, 0, 0);
       return;
    }
    outb.o[i] = uvec4(floatBitsToUint(rayQueryGetIntersectionTEXT(rq, true)),
-                     uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true)),
+                     uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true)) | (cand << 16),
                      uint(rayQueryGetIntersectionInstanceIdEXT(rq, true)),
                      1u | (rayQueryGetIntersectionFrontFaceEXT(rq, true) ? 256u : 0u) |
                      (uint(rayQueryGetIntersectionGeometryIndexEXT(rq, true)) << 16));

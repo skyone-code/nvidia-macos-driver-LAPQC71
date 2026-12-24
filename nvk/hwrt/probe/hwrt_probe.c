@@ -5,10 +5,12 @@
  *
  *   glslangValidator -V --target-env vulkan1.2 hwrt_probe.comp -o hwrt_probe.spv
  *   cc -O1 -o hwrt_probe hwrt_probe.c -lm            (x86_64 on the target)
- *   NVK_HWRT_QUERY=1 ./hwrt_probe <vulkan loader dylib> hwrt_probe.spv <case> [--dump <dir>]
+ *   NVK_HWRT_QUERY=1 ./hwrt_probe <vulkan loader dylib> hwrt_probe.spv <case> [--dump <dir>] [--geom-opaque <mask>]
+ *       [--inst-flags <vk flags>] [--confirm <0|1>] [--flags <hex,hex,...>]
  *
  * <case>: A (one triangle), nNN (NN triangles in a strip, up to 8192), big (one triangle 100 times the others plus seven
- * small), gbig (two geometries: 4097 triangles in geometry 0, eight wide triangles in geometry 1 above them).
+ * small), gbig (two geometries: 4097 triangles in geometry 0, eight wide triangles in geometry 1 above them), layers (two
+ * overlapping layers at z=1 and z=0 for candidate/any-hit and opaque/instance flag parity).
  * Exit 0 only when every ray matches. Written to compile against the Vulkan headers. */
 #include <dlfcn.h>
 #include <math.h>
@@ -83,6 +85,10 @@ static void scene(const char *c)
          float v[9] = { x0, 1.2f, 0, x1, 1.2f, 0, x0, 2.2f, 0 };
          memcpy(b + 9 * i, v, sizeof v);
       }
+   } else if (!strcmp(c, "layers")) {
+      ngeom = 2;
+      float *a = alloc_geom(0, 1); float v0[9] = { 0, 0, 1, 1, 0, 1, 0, 1, 1 }; memcpy(a, v0, sizeof v0);
+      float *b = alloc_geom(1, 1); float v1[9] = { 0, 0, 0, 1, 0, 0, 0, 1, 0 }; memcpy(b, v1, sizeof v1);
    } else if (c[0] == 'n') {
       int n = atoi(c + 1); if (n < 1 || n > 8192) { fprintf(stderr, "case n1..n8192\n"); exit(2); }
       float *t = alloc_geom(0, n); ngeom = 1;
@@ -90,11 +96,32 @@ static void scene(const char *c)
    } else { fprintf(stderr, "unknown case %s\n", c); exit(2); }
 }
 
-/* nearest hit by Moller-Trumbore; flags handled: cull back (0x10) and cull front (0x20), front = the ray arrives against the normal */
-static int ref_hit(const float *o, const float *d, float tmin, float tmax, uint32_t flags,
-                   float *tout, uint32_t *prim, uint32_t *geom, int *front)
+/* Moller-Trumbore over every geometry, sorted near to far, then the NVK hybrid ray-query rules: flag culling, effective
+ * opacity (geometry opaque, instance force flags, ray force flags), CullOpaque/CullNoOpaque, and candidate counting. With
+ * confirm=1 the nearest non-opaque candidate is confirmed; with confirm=0 every non-opaque candidate is rejected. An
+ * opaque hit is committed immediately and ends traversal. Flags: opaque 0x01, no-opaque 0x02, terminate 0x04, cull back
+ * 0x10, cull front 0x20, cull opaque 0x40, cull no-opaque 0x80, skip triangles 0x100; instance flags match Vulkan. */
+#define MAX_REF_HITS 16384
+struct ref_isect { float t; uint32_t prim, geom; int front; };
+struct ref_result { int hit; float t; uint32_t prim, geom, candidates; int front; };
+static struct ref_isect ref_hits[MAX_REF_HITS];
+
+static int ref_isect_cmp(const void *a, const void *b)
 {
-   int hit = 0;
+   const struct ref_isect *x = a, *y = b;
+   if (x->t < y->t) return -1;
+   if (x->t > y->t) return 1;
+   if (x->geom != y->geom) return x->geom < y->geom ? -1 : 1;
+   if (x->prim != y->prim) return x->prim < y->prim ? -1 : 1;
+   return 0;
+}
+
+static struct ref_result ref_hit(const float *o, const float *d, float tmin, float tmax, uint32_t flags,
+                                uint32_t geom_opaque_mask, uint32_t inst_flags, uint32_t confirm)
+{
+   struct ref_result r = {0};
+   if (flags & 0x100u) return r;
+   int nh = 0;
    for (int g = 0; g < ngeom; g++) {
       for (int i = 0; i < ntri[g]; i++) {
          const float *v = tris[g] + 9 * i;
@@ -110,21 +137,63 @@ static int ref_hit(const float *o, const float *d, float tmin, float tmax, uint3
          if (w < 0 || u + w > 1) continue;
          float t = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv;
          if (t < tmin || t > tmax) continue;
-         int f = det > 0.f;
-         if (f && (flags & 0x20)) continue;
-         if (!f && (flags & 0x10)) continue;
-         if (!hit || t < *tout) { hit = 1; *tout = t; *prim = (uint32_t)i; *geom = (uint32_t)g; *front = f; }
+         if (nh < MAX_REF_HITS) ref_hits[nh++] = (struct ref_isect){ t, (uint32_t)i, (uint32_t)g, det > 0.f };
       }
    }
-   return hit;
+   if (nh > 1) qsort(ref_hits, (size_t)nh, sizeof ref_hits[0], ref_isect_cmp);
+   for (int k = 0; k < nh; k++) {
+      struct ref_isect h = ref_hits[k];
+      int front = h.front;
+      if (inst_flags & 0x2u) front = !front; /* VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR */
+      if (!(inst_flags & 0x1u)) { /* VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR */
+         if (front && (flags & 0x20u)) continue;
+         if (!front && (flags & 0x10u)) continue;
+      }
+      int opaque = ((geom_opaque_mask >> h.geom) & 1u) != 0;
+      if (inst_flags & 0x8u) opaque = 0; /* FORCE_NO_OPAQUE */
+      if (inst_flags & 0x4u) opaque = 1; /* FORCE_OPAQUE */
+      if (flags & 0x01u) opaque = 1;
+      if (flags & 0x02u) opaque = 0;     /* NoOpaque overrides Opaque, as in nvk_build_hit_is_opaque */
+      if (opaque && (flags & 0x40u)) continue;
+      if (!opaque && (flags & 0x80u)) continue;
+      if (opaque) {
+         r.hit = 1; r.t = h.t; r.prim = h.prim; r.geom = h.geom; r.front = front;
+         return r;
+      }
+      r.candidates++;
+      if (confirm) {
+         r.hit = 1; r.t = h.t; r.prim = h.prim; r.geom = h.geom; r.front = front;
+         return r;
+      }
+   }
+   return r;
 }
 
 int main(int argc, char **argv)
 {
-   if (argc < 4) { fprintf(stderr, "usage: hwrt_probe <vulkan loader> <spv> <case> [--dump <dir>]\n"); return 2; }
-   const char *dumpdir = argc >= 6 && !strcmp(argv[4], "--dump") ? argv[5] : NULL;
+   if (argc < 4) {
+      fprintf(stderr, "usage: hwrt_probe <vulkan loader> <spv> <case> [--dump <dir>] [--geom-opaque <mask>] [--inst-flags <vk flags>] [--confirm <0|1>] [--flags <hex,hex,...>]\n");
+      return 2;
+   }
+   const char *dumpdir = NULL;
+   uint32_t geom_opaque_mask = ~0u, inst_flags = 0, confirm = 1;
+   uint32_t flagsets[16] = { 0x01, 0x01 | 0x10, 0x01 | 0x20, 0x02 };
+   int nflag_sets = 4;
+   for (int i = 4; i < argc; i++) {
+      if (!strcmp(argv[i], "--dump") && i + 1 < argc) dumpdir = argv[++i];
+      else if (!strcmp(argv[i], "--geom-opaque") && i + 1 < argc) geom_opaque_mask = (uint32_t)strtoul(argv[++i], NULL, 0);
+      else if (!strcmp(argv[i], "--inst-flags") && i + 1 < argc) inst_flags = (uint32_t)strtoul(argv[++i], NULL, 0);
+      else if (!strcmp(argv[i], "--confirm") && i + 1 < argc) confirm = (uint32_t)strtoul(argv[++i], NULL, 0);
+      else if (!strcmp(argv[i], "--flags") && i + 1 < argc) {
+         char *arg = argv[++i]; nflag_sets = 0;
+         for (char *tok = strtok(arg, ","); tok && nflag_sets < 16; tok = strtok(NULL, ","))
+            flagsets[nflag_sets++] = (uint32_t)strtoul(tok, NULL, 0);
+         if (!nflag_sets) { fprintf(stderr, "empty --flags\n"); return 2; }
+      } else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
+   }
    scene(argv[3]);
    int total = 0; for (int g = 0; g < ngeom; g++) total += ntri[g];
+   if (total > MAX_REF_HITS) { fprintf(stderr, "scene too large for reference\n"); return 2; }
    void *h = dlopen(argv[1], RTLD_NOW); if (!h) { fprintf(stderr, "FAIL dlopen %s: %s\n", argv[1], dlerror()); return 2; }
    gipa = (PFN_vkGetInstanceProcAddr)dlsym(h, "vkGetInstanceProcAddr");
    PFN_vkCreateInstance cre = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
@@ -171,7 +240,7 @@ int main(int argc, char **argv)
       memcpy(vmap + (size_t)voff * 3, tris[g], sizeof(float) * 9 * ntri[g]);
       memset(&gs[g], 0, sizeof gs[g]);
       gs[g].sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
-      gs[g].geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR; gs[g].flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+      gs[g].geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR; gs[g].flags = ((geom_opaque_mask >> g) & 1u) ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
       gs[g].geometry.triangles = (VkAccelerationStructureGeometryTrianglesDataKHR){
          VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR, NULL,
          VK_FORMAT_R32G32B32_SFLOAT, { vb.addr + (VkDeviceAddress)voff * 12 }, 12,
@@ -204,7 +273,7 @@ int main(int argc, char **argv)
    /* top level: one identity instance */
    struct buf ib = mkbuf(sizeof(VkAccelerationStructureInstanceKHR), VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR);
    VkAccelerationStructureInstanceKHR in = { .transform = { { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } } }, .instanceCustomIndex = 0, .mask = 0xff,
-                                             .instanceShaderBindingTableRecordOffset = 0, .flags = 0, .accelerationStructureReference = blas_addr };
+                                             .instanceShaderBindingTableRecordOffset = 0, .flags = (VkGeometryInstanceFlagsKHR)inst_flags, .accelerationStructureReference = blas_addr };
    memcpy(ib.map, &in, sizeof in);
    VkAccelerationStructureGeometryKHR tg = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR };
    tg.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
@@ -229,14 +298,15 @@ int main(int argc, char **argv)
    for (int i = 0; i < NR; i++) {
       seed = seed * 1664525u + 1013904223u; float fx = (seed >> 8 & 0xffff) / 65535.f;
       seed = seed * 1664525u + 1013904223u; float fy = (seed >> 8 & 0xffff) / 65535.f;
-      float xspan = 2.f * ntri[0] + 1.f;
-      float yspan = ngeom > 1 ? 2.8f : 1.4f;
+      int layers = !strcmp(argv[3], "layers");
+      float xspan = layers ? 1.5f : 2.f * ntri[0] + 1.f;
+      float yspan = layers ? 1.5f : ngeom > 1 ? 2.8f : 1.4f;
       float x = fx * xspan - 0.5f, y = fy * yspan - 0.2f;
       /* deterministic rays at the split boundary and the second geometry, independent of the random grid */
       if (i < 8 && ntri[0] > 4096) {
          int idx = i == 0 ? 0 : i == 1 ? 4095 : i == 2 ? 4096 : i == 3 ? 4097 : ntri[0] - 1;
          x = 2.f * idx + 0.5f; y = 0.5f;
-      } else if (i >= 8 && i < 12 && ngeom > 1) {
+      } else if (i >= 8 && i < 12 && !strcmp(argv[3], "gbig")) {
          x = (float)(i - 8) * 1025.f + 400.f; y = 1.7f;
       }
       float side = (i & 1) ? -1.f : 1.f;                         /* from above and from below: both faces */
@@ -255,7 +325,7 @@ int main(int argc, char **argv)
       { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT } };
    VkDescriptorSetLayout dsl; VkDescriptorSetLayoutCreateInfo dli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 3, bind };
    CK(vkCreateDescriptorSetLayout(dev, &dli, NULL, &dsl));
-   VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 12 };
+   VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 16 };
    VkPipelineLayout pl; VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &dsl, 1, &pcr };
    CK(vkCreatePipelineLayout(dev, &pli, NULL, &pl));
    VkPipeline pipe; VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
@@ -274,28 +344,30 @@ int main(int argc, char **argv)
       { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, ds, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &obi } };
    vkUpdateDescriptorSets(dev, 3, w, 0, NULL);
 
-   const uint32_t flagsets[4] = { 0x01 /* opaque */, 0x01 | 0x10 /* cull back */, 0x01 | 0x20 /* cull front */, 0x02 /* no-opaque, every candidate confirmed */ };
    int bad = 0, hits = 0;
-   for (int fs = 0; fs < 4; fs++) {
-      uint32_t pc[3] = { flagsets[fs], 0xff, NR };
+   for (int fs = 0; fs < nflag_sets; fs++) {
+      uint32_t pc[4] = { flagsets[fs], 0xff, NR, confirm };
       memset(ob.map, 0, NR * 16);
       SUBMIT(vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe); vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
-             vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc); vkCmdDispatch(cb, NR / 64, 1, 1));
+             vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc); vkCmdDispatch(cb, NR / 64, 1, 1));
       uint32_t (*o)[4] = ob.map; int badf = 0;
       for (int i = 0; i < NR; i++) {
-         float t = 0; uint32_t prim = 0, geom = 0; int front = 0;
-         int rh = ref_hit(rays[i], rays[i] + 4, 0.f, 100.f, flagsets[fs] & 0x30, &t, &prim, &geom, &front);
+         struct ref_result rr = ref_hit(rays[i], rays[i] + 4, 0.f, 100.f, flagsets[fs], geom_opaque_mask, inst_flags, confirm);
          int gh = o[i][0] != 0xffffffffu; float gt; memcpy(&gt, &o[i][0], 4);
-         int ok = rh == gh && (!rh || (fabsf(gt - t) <= 4e-6f * fmaxf(1.f, fabsf(t)) && o[i][1] == prim &&
-                  (o[i][3] >> 16) == geom && (int)((o[i][3] >> 8) & 1) == front));
-         hits += rh; badf += !ok;
-         if (!ok && badf <= 3) printf("  ray %d: reference %s t=%g prim=%u geom=%u front=%d, device %s t=%g prim=%u geom=%u front=%u\n",
-                                      i, rh ? "hit" : "miss", t, prim, geom, front, gh ? "hit" : "miss", gt, o[i][1], o[i][3] >> 16, (o[i][3] >> 8) & 1);
+         uint32_t gprim = o[i][1] & 0xffffu, gcand = o[i][1] >> 16;
+         int ok = rr.hit == gh && rr.candidates == gcand && (!rr.hit ||
+                  (fabsf(gt - rr.t) <= 4e-6f * fmaxf(1.f, fabsf(rr.t)) && gprim == rr.prim &&
+                   (o[i][3] >> 16) == rr.geom && (int)((o[i][3] >> 8) & 1) == rr.front));
+         hits += rr.hit; badf += !ok;
+         if (!ok && badf <= 3) printf("  ray %d: reference %s t=%g prim=%u geom=%u front=%d cand=%u, device %s t=%g prim=%u geom=%u front=%u cand=%u\n",
+                                      i, rr.hit ? "hit" : "miss", rr.t, rr.prim, rr.geom, rr.front, rr.candidates,
+                                      gh ? "hit" : "miss", gt, gprim, o[i][3] >> 16, (o[i][3] >> 8) & 1, gcand);
       }
-      printf("%s flags=0x%02x: %d of %d rays differ\n", badf ? "FAIL" : "ok  ", flagsets[fs], badf, NR);
+      printf("%s flags=0x%03x: %d of %d rays differ\n", badf ? "FAIL" : "ok  ", flagsets[fs], badf, NR);
       bad += badf;
    }
-   printf("%s case %s (%d geometries, %d triangles), NVK_HWRT_QUERY=%s, %d reference hits over 4 flag sets\n", bad ? "FAIL" : "PASS",
-          argv[3], ngeom, total, getenv("NVK_HWRT_QUERY") ? getenv("NVK_HWRT_QUERY") : "unset", hits);
+   printf("%s case %s (%d geometries, %d triangles), geom-opaque=0x%x inst-flags=0x%x confirm=%u, NVK_HWRT_QUERY=%s, %d reference hits over %d flag sets\n",
+          bad ? "FAIL" : "PASS", argv[3], ngeom, total, geom_opaque_mask, inst_flags, confirm,
+          getenv("NVK_HWRT_QUERY") ? getenv("NVK_HWRT_QUERY") : "unset", hits, nflag_sets);
    return bad != 0;
 }

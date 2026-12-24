@@ -4,6 +4,7 @@
 
 ### New
 - Turing（sm_75）硬件光追支持单个 geometry 超过 4096 个三角形：按 `ceil(n / 4096)` 拆分为硬件子 geometry，使用 12 字节 geometry 表项保存逻辑 geometry 与 `primitive_base` 以还原完整 primitive 索引；同时把完成树工作数组从 1024 扩到 2048（8192 三角形需要 1111 个节点，原数组会溢出并触发 TTU fault）。RTX 2070 Super Max-Q 实卡探针 n4095/n4096/n4097/n5000/n7000/n8191/n8192、big 与多 geometry gbig 均通过。
+- Turing（sm_75）硬件光追补齐 candidate/any-hit 与 flags 组合探针：`hwrt_probe` 新增双层 `layers` 场景、instance/geometry/ray flags 选项和候选计数，覆盖 geometry opaque、instance force flags、面向翻转/裁剪、SkipTriangles、TerminateOnFirstHit、CullOpaque/CullNoOpaque 与 confirm/reject 候选枚举；同时修复 `encode_ttu.comp` 把 instance flags 写入原始 Turing instance leaf 字导致 `TRIANGLE_FLIP_FACING` 触发 TTU fault 的问题。RTX 2070 Super Max-Q 上软件/硬件两路径的 80 组组合矩阵全部通过。
 - Metal 路径性能与稳定性更新：链接器/降低器返回的 AIR 文本复用预计算哈希，避免重复 dispatch 重哈希整模块；WindowServer 的小尺寸 optimal 图像默认共享 VRAM 块，并保持其他进程的显式开关；release 构建跳过 MPS 卷积回退路径的诊断格式化。
 - Metal 元数据与绑定路径继续优化：AIR 缓存键按模块复用，IOSurface 包装缓存改用无碰撞字节键，资源集合增加直接映射缓存，稀疏 descriptor mask 只遍历已绑定项，纹理地址表仅更新变化的槽位，并跳过 release 下不需要的诊断格式化。
 - 控制面板 3D 覆盖项：`NVMTL_VSYNC`（app/on/off，设置 `CAMetalDrawable.layer.displaySyncEnabled`）、`NVMTL_ANISOTROPY`（app/off/2x/4x/8x/16x，按设备上限裁剪）、`NVMTL_TEXTURE_FILTER`（app/nearest/bilinear/trilinear，nearest 同时关闭各向异性过滤）、`NVMTL_AA`（app/off，把 MSAA 纹理与管线降为单采样，并在 pass 结束后把颜色/深度解析附件拷贝到应用指定的 resolve 纹理）。四项已加入 `tools/nullmoth_settings.py` 目录与 per-app 配置键，新增 `tools/test_3d_overrides.c` 主机测试。

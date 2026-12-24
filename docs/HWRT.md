@@ -401,10 +401,10 @@ The real missing pieces and their exact code causes:
    block with a fixed header (`0x7` fast-trace flags); compressed leaf encoding and non-fast-build layouts remain
    unmeasured. Compaction/update are not advertised by NVK for software structures either; copy relocation remains
    the only supported transform.
-4. **Candidate/any-hit parity probe.** Even though the lowering's classification is CPU-tested, the hardware-facing
-   boundary combinations (geometry opaque vs instance force flags, cull front/back, skip triangles, terminate) should
-   be run as one probe matrix once a card run is allowed, with `NVK_HWRT_QUERY=1` and the software answer compared
-   ray by ray.
+4. **Candidate/any-hit parity probe (implemented and card-verified 2026-12-24; see next section).** The lowering's
+   classification is CPU-tested, and the hardware-facing boundary combinations (geometry opaque vs instance force
+   flags, cull front/back, flip facing, skip triangles, terminate, CullOpaque/CullNoOpaque, confirm/reject candidates)
+   are now run as one probe matrix with `NVK_HWRT_QUERY=1` and the software path compared ray by ray.
 
 No clock or driver-setting change is required for item 1; it is a pure encoder/lowering/table-size change.
 
@@ -428,6 +428,28 @@ No clock or driver-setting change is required for item 1; it is a pure encoder/l
 - With `NVK_HWRT_QUERY` unset, n4095/n4096 and the smaller cases match the CPU reference, while n4097+ still misses
   the deterministic boundary rays; the installed 3.4.7 NVK behaves identically, so this is a pre-existing software
   walk limitation, not a regression from the split.
+
+### SM75 candidate/any-hit parity probe (2026-12-24, card run)
+
+- `hwrt_probe` gained a `layers` scene (two overlapping triangles at z=1 and z=0) and options `--geom-opaque <mask>`,
+  `--inst-flags <vk flags>`, `--confirm <0|1>` and `--flags <hex,hex,...>`. The shader reports the number of triangle
+  candidates offered in bits 16..31 of result word 1 (`primitive | candidates << 16`); with `confirm=1` the nearest
+  non-opaque candidate is confirmed, with `confirm=0` every candidate is rejected (any-hit enumeration). The CPU
+  reference now models nearest-first ordering, flag culling (including facing-cull disable and facing flip),
+  effective opacity precedence (geometry opaque, instance force/no-force flags, ray Opaque/NoOpaque), CullOpaque /
+  CullNoOpaque and SkipTriangles, plus the candidate count for both confirm modes.
+- Matrix on RTX 2070 Super Max-Q (TU106, SM75), WindowServer stayed up: geometry opaque masks `0x0`, `0x1`, `0x2`,
+  `0x3` x instance flags `0x0`, `0x1`, `0x2`, `0x3`, `0x4`, `0x5`, `0x6`, `0x8`, `0x9`, `0xa` x `confirm=0/1` x 16 ray-flag
+  sets (`0x0`, `0x1`, `0x2`, `0x4`, `0x6`, `0x10`, `0x20`, `0x40`, `0x80`, `0x41`, `0x81`, `0x42`, `0x82`, `0x100`,
+  `0x30`, `0x32`). All 80 combinations pass on both `NVK_HWRT_QUERY=1` and the unset software path, 256 rays per flag
+  set, 0 differing rays.
+- The first hardware run faulted for every combination with `VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR`
+  (instance flags `0x2`): `nvrm: channel FAULTED ... info32 0x1f`, `MMU fault ... FAULT_PDE`, `compute shader VA 0x0`;
+  the software path passed. Cause: `encode_ttu.comp` wrote the instance flags into raw Turing instance leaf word 12 as
+  `(lmask << 17) | (lflags << 28)`; bit 29 collided with the raw pointer/flag word and made the TTU fault. The lowering
+  already classifies instance flags from the software instance leaf, so the raw flag bits are unnecessary. Fixed by
+  writing only `lmask << 17`; rebuilt NVK (`sha256 64831dd42839...`) passes the full matrix and the existing probe
+  cases: software `A`/`n64`/`n512`/`n4095`/`n4096`, hardware additionally `big`/`n4097`/`n5000`/`n7000`/`n8191`/`n8192`/`gbig`.
 
 ## Checks that run without a card
 

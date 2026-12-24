@@ -63,7 +63,7 @@
              // P2R => CoupledAlu,
 --- a/src/nouveau/vulkan/bvh/encode_ttu.comp
 +++ b/src/nouveau/vulkan/bvh/encode_ttu.comp
-@@ -59,184 +59,421 @@
+@@ -59,184 +59,423 @@
     put32(base, off, floatBitsToUint(v));
  }
  
@@ -577,8 +577,10 @@
 +         put32(dst, 4, s.instance_id + 1u);
 +         put32(dst, 8, uint32_t(broot));
 +         uint32_t lmask = (s.custom_instance_and_mask >> 24u) & 0xffu;
-+         uint32_t lflags = (s.sbt_offset_and_flags >> 24u) & 0xfu;
-+         put32(dst, 12, (lmask << 17u) | (lflags << 28u));
++         /* Instance flags (cull disable / flip facing / force opaque / force no opaque) are classified by the lowering
++          * from the software instance leaf.  The raw Turing word is shared with pointer bits: bit 29 set there made the
++          * TTU fault, so keep the raw flag bits clear. */
++         put32(dst, 12, lmask << 17u);
 +         /* hardware stores the world-to-object transform: invert the object-to-world matrix */
 +         float m[3][3];
 +         float tr[3];
