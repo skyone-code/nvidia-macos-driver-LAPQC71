@@ -379,13 +379,20 @@ GPU's BAR1 window: refused unless the boot-arg `nmhybridp2p` is 1 (host bridge o
 and refused in every case when the NVIDIA GPU is not on the integrated GPU's root complex, its BAR1 is not a 64-bit prefetchable
 window bigger than the frame, or the integrated GPU's DMA is translated. Linux's peer-to-peer rule is the model (a path across
 the host bridge only on a known-good chipset, never by default); the list starts empty because no client chipset has a measured
-result, so by the rule no laptop qualifies until one is measured. `tools/test_hybrid_p2p.c` tests the decision and the page list. What is built, and what only a
+successful result, so by the rule no laptop qualifies until one is measured. `tools/test_hybrid_p2p.c` tests the decision and the page list. What is built, and what only a
 machine can settle (whether the read works): the page list from the NVIDIA resource's BAR1 range (`nmp_pages`: consecutive pages,
 refused beyond bit 45, which the table entry cannot address) is wired into the import path, which uses it for a VRAM-resident frame
 when the decision allows it and otherwise keeps the system-memory import and the copy paths. The table entry for a bus address that is
 not RAM is the same entry (present bit and page address); no other flag exists. Counter `debug.nmhybrid_p2p`, log
 `hybrid: zero-copy from VRAM, head N: <reason>`. Read the heading as "built, never run": the allowlist is empty, so it stays off unless a
 tester sets `nmhybridp2p=2`.
+
+Measured on SkyOne (LAPQC71 / MacBookPro16,1, i7-9750H, host bridge `8086:3ec4`, NVIDIA GPU behind PEG0 `00:01.0` `8086:1901`,
+Intel UHD 630 at `00:02.0`): forcing `nmhybridp2p=2` produces a black screen with the backlight on. The CPU root complex does not route
+the integrated GPU's display reads to a BAR1 window behind its separate PEG0 hierarchy domain; this is the host-bridge forwarding case
+PCIe does not require and Linux's P2PDMA allowlist does not cover for Intel client chipsets (only AMD Zen+ and Intel Xeon server
+platforms are listed). PEG0 exposes no ACS capability, so this is not an ACS block, and there is no capability or switch to enable.
+Keep `nmhybridp2p` off on this platform; the copy paths (level 4 CE page-off) remain required.
 
 ## Known limits
 

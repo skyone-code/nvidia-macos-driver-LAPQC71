@@ -8,7 +8,11 @@
  * May the integrated GPU's display engine read a frame straight out of the NVIDIA GPU's memory (zero copy)? The display engine would
  * be a bus master reading the NVIDIA GPU's BAR1 window across the host bridge, which only some chipsets route. Linux's peer-to-peer
  * rule (a path that crosses the host bridge is allowed only when the host bridge is on a known-good list, never by default) is the
- * model; the list here is our own and starts empty, because no client chipset has a measured result yet. A tester can force it.
+ * model; the list here is our own and starts empty, because no client chipset has a measured successful result yet. A tester can force it.
+ *
+ * Measured failure: SkyOne (LAPQC71, i7-9750H, host bridge 8086:3ec4, dGPU behind PEG0 8086:1901): nmhybridp2p=2 gives a black
+ * screen with the backlight on. The root complex does not route iGPU display reads across to the dGPU BAR1 window; do not expect
+ * P2P to work on this Intel client platform.
  *
  * Boot-arg nmhybridp2p: absent or 0 off; 1 allow when the host bridge is on the list; 2 allow regardless of the list (testers).
  * Whatever the answer, the caller falls back to the copy paths whenever the verdict is not "allowed" or a mapping fails.
