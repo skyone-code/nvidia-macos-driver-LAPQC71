@@ -59,6 +59,12 @@ volatile NvU64 nvrm_pageoff_async_begin, nvrm_pageoff_async_done, nvrm_pageoff_a
 volatile NvU64 nvrm_pageoff_async_submit_total_usec, nvrm_pageoff_async_submit_max_usec;
 volatile NvU64 nvrm_pageoff_async_wait_total_usec, nvrm_pageoff_async_wait_max_usec;
 volatile NvU64 nvrm_pageoff_async_slot_busy, nvrm_pageoff_async_submit_fail, nvrm_pageoff_async_poll_calls;
+volatile NvU64 nvrm_pageoff_async_poll_total_usec, nvrm_pageoff_async_poll_max_usec;
+volatile NvU64 nvrm_pageoff_async_interval_last_usec, nvrm_pageoff_async_wait_ewma_usec;
+// Last observed wait across async page-offs; the next wait polls at a quarter of it (clamped), skipping the first
+// immediate poll that always finds a fresh 8 MB copy unfinished. Kept lockless: only the display worker waits, and
+// even with concurrent heads a stale value merely changes the sleep length.
+static volatile NvU64 g_po_wait_ewma_usec = 1200;
 
 static inline void nvrm_pageoff_add(volatile NvU64 *total, volatile NvU64 *max, NvU64 t0)
 {
@@ -241,23 +247,31 @@ NV_STATUS nvrm_ce_copy_to_pages_wait(nv_state_t *nv, unsigned int slot, NvU64 *p
     const NvU64 tWait = osGetMonotonicTimeNs();
     NV_STATUS st = NV_ERR_TIMEOUT;
     unsigned spins = 0;
+    // Every poll maps the CE semaphore page through BAR1 and takes the RM/GPU locks, so the immediate poll after
+    // BEGIN only burns that work: an 8 MB copy cannot finish in the few microseconds before it. Sleep before the
+    // first poll and pace the rest at a quarter of the recent wait (clamped to 180-300 us): still one check per
+    // quarter of the expected copy, fewer lock/BAR1 round trips than the old 0/100/100/250... schedule.
+    NvU64 ewma = __atomic_load_n(&g_po_wait_ewma_usec, __ATOMIC_RELAXED);
+    unsigned pollUs = (unsigned)(ewma / 4);
+    if (pollUs < 180u) pollUs = 180u;
+    if (pollUs > 300u) pollUs = 300u;
+    nvrm_pageoff_async_interval_last_usec = pollUs;
     for (;;) {
-        int complete = 0;
-        NvU64 destroyNs = 0;
-        nvrm_pageoff_async_poll_calls++;
-        st = nvrm_pageoff_poll_once((int)slot, &complete, &destroyNs);
-        if (complete) { st = NV_OK; break; }
-        if (st != NV_OK) break;
-        if (++spins > 100000) { st = NV_ERR_TIMEOUT; break; }
         uint64_t deadline = 0;
-        // Every poll takes the RM/GPU locks to read the CE semaphore. Copy takes ~1.1-1.2 ms, so polling every
-        // 50-150 us made the display worker hammer the locks render submissions also need (10+ polls per frame).
-        // Check twice over the first 200 us, then sleep 250 us: ~5-6 polls per copy, with at most 250 us added to
-        // completion wakeup. The hybrid worker has a whole frame of headroom, so the lower lock traffic is cheaper.
-        const unsigned pollUs = (spins < 2) ? 100u : 250u;
         clock_interval_to_deadline(pollUs, 1000, &deadline);
         assert_wait_deadline((void *)&gPoSlots[slot], 0u, deadline);
         thread_block((void *)0);
+        int complete = 0;
+        NvU64 destroyNs = 0;
+        nvrm_pageoff_async_poll_calls++;
+        const NvU64 tPoll = osGetMonotonicTimeNs();
+        st = nvrm_pageoff_poll_once((int)slot, &complete, &destroyNs);
+        const NvU64 pollUsSpent = (osGetMonotonicTimeNs() - tPoll) / 1000;
+        nvrm_pageoff_async_poll_total_usec += pollUsSpent;
+        if (pollUsSpent > nvrm_pageoff_async_poll_max_usec) nvrm_pageoff_async_poll_max_usec = pollUsSpent;
+        if (complete) { st = NV_OK; break; }
+        if (st != NV_OK) break;
+        if (++spins > 100000) { st = NV_ERR_TIMEOUT; break; }
     }
     if (st != NV_OK && gPoSlots[slot].pDst) {
         // Timed out or failed: release the destination descriptor; the caller quarantines the panel buffer.
@@ -282,6 +296,11 @@ NV_STATUS nvrm_ce_copy_to_pages_wait(nv_state_t *nv, unsigned int slot, NvU64 *p
     }
     const NvU64 end = osGetMonotonicTimeNs();
     const NvU64 waitUs = (end - tWait) / 1000;
+    if (st == NV_OK) {
+        const NvU64 next = (ewma * 3 + waitUs) / 4;
+        __atomic_store_n(&g_po_wait_ewma_usec, next, __ATOMIC_RELAXED);
+        nvrm_pageoff_async_wait_ewma_usec = next;
+    }
     nvrm_pageoff_async_wait_total_usec += waitUs;
     if (waitUs > nvrm_pageoff_async_wait_max_usec) nvrm_pageoff_async_wait_max_usec = waitUs;
     if (pUsec) *pUsec = (end - gPoSlots[slot].tBegin) / 1000;

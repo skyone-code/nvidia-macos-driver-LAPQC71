@@ -52,6 +52,8 @@ extern "C" volatile unsigned long long nvrm_pageoff_async_begin, nvrm_pageoff_as
 extern "C" volatile unsigned long long nvrm_pageoff_async_submit_total_usec, nvrm_pageoff_async_submit_max_usec;
 extern "C" volatile unsigned long long nvrm_pageoff_async_wait_total_usec, nvrm_pageoff_async_wait_max_usec;
 extern "C" volatile unsigned long long nvrm_pageoff_async_slot_busy, nvrm_pageoff_async_submit_fail, nvrm_pageoff_async_poll_calls;
+extern "C" volatile unsigned long long nvrm_pageoff_async_poll_total_usec, nvrm_pageoff_async_poll_max_usec;
+extern "C" volatile unsigned long long nvrm_pageoff_async_interval_last_usec, nvrm_pageoff_async_wait_ewma_usec;
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_runs, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_last_runs, "runs in the last page-off");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_pages, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_last_pages, "pages in the last page-off");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_coalesced, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_coalesced, "page-offs copied per run");
@@ -77,6 +79,10 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_async_wait_max_usec, CTLFLAG_RD | CTL
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_async_slot_busy, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_async_slot_busy, "async page-off begins refused because all async slots were busy");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_async_submit_fail, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_async_submit_fail, "async page-off begins failed during CE submission");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_async_poll_calls, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_async_poll_calls, "CE completion polls taken in async page-offs");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_async_poll_total_usec, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_async_poll_total_usec, "total time spent in CE completion polls, us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_async_poll_max_usec, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_async_poll_max_usec, "longest single CE completion poll, us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_async_interval_last_usec, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_async_interval_last_usec, "poll interval chosen for the latest async wait, us");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_async_wait_ewma_usec, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&nvrm_pageoff_async_wait_ewma_usec, "EWMA of async wait used to pick the next poll interval, us");
 static volatile SInt32 gSsSysctl = 0;
 extern "C" NV_STATUS nvrm_ce_copy_to_pages(void *nv, NvU32 hClient, NvU32 hMemory, const NvU64 *pages, NvU64 pageCount,
                                            NvU64 length, NvU64 *pUsec);
@@ -118,6 +124,8 @@ extern "C" int nvrm_surfshare_pageoff(struct NVRMSurfPageoff *p, void *nv)
         sysctl_register_oid(&sysctl__debug_nvrm_pageoff_async_wait_total_usec); sysctl_register_oid(&sysctl__debug_nvrm_pageoff_async_wait_max_usec);
         sysctl_register_oid(&sysctl__debug_nvrm_pageoff_async_slot_busy); sysctl_register_oid(&sysctl__debug_nvrm_pageoff_async_submit_fail);
         sysctl_register_oid(&sysctl__debug_nvrm_pageoff_async_poll_calls);
+        sysctl_register_oid(&sysctl__debug_nvrm_pageoff_async_poll_total_usec); sysctl_register_oid(&sysctl__debug_nvrm_pageoff_async_poll_max_usec);
+        sysctl_register_oid(&sysctl__debug_nvrm_pageoff_async_interval_last_usec); sysctl_register_oid(&sysctl__debug_nvrm_pageoff_async_wait_ewma_usec);
     }
     NvU64 us = 0;
     if (p->op == NVRM_SS_PAGEOFF_BEGIN) {
