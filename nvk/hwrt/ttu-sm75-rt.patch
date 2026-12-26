@@ -2546,3 +2546,521 @@ diff -ruN a/src/vulkan/runtime/vk_acceleration_structure.h b/src/vulkan/runtime/
  
  void vk_get_as_build_sizes(VkDevice _device, VkAccelerationStructureBuildTypeKHR buildType,
                             const VkAccelerationStructureBuildGeometryInfoKHR *pBuildInfo,
+
+--- a/src/nouveau/vulkan/bvh/nvk_build_interface.h
++++ b/src/nouveau/vulkan/bvh/nvk_build_interface.h
+@@ -46,7 +46,8 @@
+    uint32_t leaf_nodes_offset;
+    uint32_t leaf_count;
+    uint32_t internal_count;
+-   uint32_t pass;           /* 0 = update leaves, 1 = refit box bounds */
++   uint32_t pass;           /* 0 = update leaves, 1 = refit box bounds, 2 = refit hardware structure */
++   uint32_t build_flags;    /* original build flags (PREFER_FAST_BUILD selects the packed raw leaf layout) */
+ };
+ 
+ /* Push constants of the hardware encode pass (bvh/encode_ttu.comp). mode 0 writes the appendix and the hardware structure from
+--- a/src/nouveau/vulkan/bvh/update.comp
++++ b/src/nouveau/vulkan/bvh/update.comp
+@@ -20,6 +20,7 @@
+ #include "vk_bvh_helpers.h"
+ #include "nvk_build_interface.h"
+ #include "nvk_bvh.h"
++#include "nvk_hwrt.h"
+ 
+ #ifndef VK_GEOMETRY_TYPE_TRIANGLES_KHR
+ #define VK_GEOMETRY_TYPE_TRIANGLES_KHR 0
+@@ -130,17 +131,221 @@
+          DEREF(an).bounds.max[c] = DEREF(INDEX(float, vp, 3u + c));
+       }
+    }
+-   if (gid == 0)
+-      DEREF(REF(nvk_bvh_header)(a.header)).hw_offset = 0u;
++   /* hw_offset is left untouched: pass 2 refits the hardware structure in place when one exists. */
+ }
+ 
+ void
++set32(uint64_t base, uint32_t off, uint32_t v)
++{
++   DEREF(REF(nvk_hwrt_word32)(OFFSET(base, off))).v = v;
++}
++
++void
++setf(uint64_t base, uint32_t off, float v)
++{
++   set32(base, off, floatBitsToUint(v));
++}
++
++uint
++exp_for(float ext)
++{
++   if (ext < 0.0001)
++      ext = 0.0001;
++   return uint(clamp(127.0 + ceil(log2(ext * 2.0)), 1.0, 254.0));
++}
++
++uint
++quant_coord(float v, float origin, float scale)
++{
++   return uint(clamp(floor((v - origin) * 256.0 / scale), 0.0, 255.0));
++}
++
++void
++widen_quant(uint q0, uint q1, out uint o0, out uint o1)
++{
++   o0 = q0;
++   o1 = q1;
++   if (o1 == o0)
++      o1 = min(o0 + 1u, 255u);
++}
++
++void
++sw_leaf_bounds(uint64_t bvh, uint32_t leaf_nodes_offset, uint32_t li, out vec3 mn, out vec3 mx)
++{
++   REF(nvk_bvh_triangle_node) t = REF(nvk_bvh_triangle_node)(OFFSET(bvh, leaf_nodes_offset + li * uint32_t(SIZEOF(nvk_bvh_triangle_node))));
++   mn = vec3(1e30);
++   mx = vec3(-1e30);
++   for (uint k = 0; k < 3; k++) {
++      vec3 p = vec3(DEREF(t).coords[k][0], DEREF(t).coords[k][1], DEREF(t).coords[k][2]);
++      mn = min(mn, p);
++      mx = max(mx, p);
++   }
++}
++
++/* pass 2: after the software refit, rewrite the hardware triangle leaves and completion boxes from the refitted software
++ * leaves.  The topology and leaf order are unchanged by MODE_UPDATE, so the geometry table, child pointers and tags stay
++ * valid and only coordinates, quantisation frames and bounds are refreshed. */
++void
++refit_hw(nvk_update_args a)
++{
++   uint32_t hw_offset = DEREF(REF(nvk_bvh_header)(a.header)).hw_offset;
++   if (hw_offset == 0u)
++      return;
++   uint64_t app = OFFSET(a.output_bvh, hw_offset);
++   if (DEREF(REF(nvk_hwrt_word32)(app)).v != NVK_HWRT_APPENDIX_MAGIC)
++      return;
++   uint64_t hw = OFFSET(app, NVK_HWRT_STRUCT_OFFSET);
++   uint32_t leaf_count = a.leaf_count;
++   bool fast_build = (a.build_flags & 0x8u) != 0u;
++
++   uint st[2048];
++   uint cn[2048];
++   uint first[2048];
++   uint par[2048];
++   uint pslot[2048];
++   uint head = 0u, tail = 1u;
++   st[0] = 0u; cn[0] = leaf_count; par[0] = 0u; pslot[0] = 0u;
++   while (head < tail) {
++      uint idx = head++;
++      uint c = cn[idx];
++      if (c > 70u) {
++         first[idx] = tail;
++         uint base = c / 10u, rem = c % 10u, cur = st[idx];
++         for (uint k = 0u; k < 10u; k++) {
++            uint cc = base + (k < rem ? 1u : 0u);
++            st[tail] = cur; cn[tail] = cc; par[tail] = idx; pslot[tail] = k;
++            tail++; cur += cc;
++         }
++      } else {
++         first[idx] = 0xffffffffu;
++      }
++   }
++   uint ncomp = tail;
++   uint leaves_off = 0x80u + ncomp * 0x80u;
++   uint leaf_st[2048];
++   uint leaf_blk[2048];
++   uint leaf_order[2048];
++   uint leaf_cur = 0u, blk_cur = 0u, nleaf = 0u;
++   int stack[2048];
++   int top = -1;
++   stack[++top] = 0;
++   while (top >= 0) {
++      int ii = stack[top--];
++      uint idx = uint(ii);
++      leaf_st[idx] = leaf_cur;
++      if (cn[idx] <= 70u) {
++         leaf_blk[idx] = blk_cur;
++         leaf_order[nleaf++] = idx;
++         leaf_cur += cn[idx];
++         blk_cur += (cn[idx] + 2u) / 3u;
++      } else {
++         for (uint k = 0u; k < 10u; k++)
++            stack[++top] = int(first[idx] + (9u - k));
++      }
++   }
++
++   /* raw triangle leaves */
++   for (uint oi = 0u; oi < nleaf; oi++) {
++      uint idx = leaf_order[oi];
++      uint tri0 = leaf_st[idx];
++      uint ntri = cn[idx];
++      if (fast_build) {
++         uint blk0 = leaf_blk[idx];
++         for (uint j = 0u; j < ntri; j++) {
++            uint li = tri0 + j;
++            REF(nvk_bvh_triangle_node) src = REF(nvk_bvh_triangle_node)(OFFSET(a.output_bvh, a.leaf_nodes_offset + li * uint32_t(SIZEOF(nvk_bvh_triangle_node))));
++            uint b = j / 3u, slot = j % 3u;
++            uint64_t dst = OFFSET(hw, leaves_off + (blk0 + b) * 128u);
++            for (uint v = 0u; v < 3u; v++)
++               for (uint c = 0u; c < 3u; c++)
++                  setf(dst, slot * 36u + (v * 3u + c) * 4u, DEREF(src).coords[v][c]);
++         }
++      } else {
++         for (uint j = 0u; j < ntri; j++) {
++            uint li = tri0 + j;
++            REF(nvk_bvh_triangle_node) src = REF(nvk_bvh_triangle_node)(OFFSET(a.output_bvh, a.leaf_nodes_offset + li * uint32_t(SIZEOF(nvk_bvh_triangle_node))));
++            uint64_t dst = OFFSET(hw, leaves_off + li * 128u);
++            for (uint v = 0u; v < 3u; v++)
++               for (uint c = 0u; c < 3u; c++)
++                  setf(dst, (v * 3u + c) * 4u, DEREF(src).coords[v][c]);
++         }
++      }
++   }
++
++   /* completion boxes: quantisation frame and per-slot bounds */
++   for (uint idx = 0u; idx < ncomp; idx++) {
++      uint64_t co = OFFSET(hw, 0x80u + idx * 0x80u);
++      bool is_leaf = cn[idx] <= 70u;
++      vec3 nmn = vec3(1e30), nmx = vec3(-1e30);
++      for (uint j = 0u; j < cn[idx]; j++) {
++         vec3 smn, smx;
++         sw_leaf_bounds(a.output_bvh, a.leaf_nodes_offset, leaf_st[idx] + j, smn, smx);
++         nmn = min(nmn, smn); nmx = max(nmx, smx);
++      }
++      vec3 ext = nmx - nmn;
++      uint ex = exp_for(ext.x), ey = exp_for(ext.y), ez = exp_for(ext.z);
++      vec3 sc = vec3(exp2(float(int(ex) - 127)), exp2(float(int(ey) - 127)), exp2(float(int(ez) - 127)));
++      set32(co, 0, (is_leaf || fast_build ? 0x00000060u : 0x00000040u) | (ex << 8u) | (ey << 16u) | (ez << 24u));
++      setf(co, 4, nmn.x); setf(co, 8, nmn.y); setf(co, 12, nmn.z);
++      if (is_leaf) {
++         uint base_cnt = cn[idx] / 10u;
++         uint rem = cn[idx] % 10u;
++         uint start = 0u;
++         for (uint s = 0u; s < 10u; s++) {
++            uint cnt = base_cnt + (s < rem ? 1u : 0u);
++            uint off = 32u + s * 8u;
++            if (cnt == 0u) {
++               set32(co, off, 0u);
++               set32(co, off + 4u, 0u);
++               continue;
++            }
++            vec3 smn = vec3(1e30), smx = vec3(-1e30);
++            for (uint j = 0u; j < cnt; j++) {
++               vec3 tmn, tmx;
++               sw_leaf_bounds(a.output_bvh, a.leaf_nodes_offset, leaf_st[idx] + start + j, tmn, tmx);
++               smn = min(smn, tmn); smx = max(smx, tmx);
++            }
++            uint qx0, qx1, qy0, qy1, qz0, qz1, t0, t1;
++            t0 = quant_coord(smn.x, nmn.x, sc.x); t1 = quant_coord(smx.x, nmn.x, sc.x); widen_quant(t0, t1, qx0, qx1);
++            t0 = quant_coord(smn.y, nmn.y, sc.y); t1 = quant_coord(smx.y, nmn.y, sc.y); widen_quant(t0, t1, qy0, qy1);
++            t0 = quant_coord(smn.z, nmn.z, sc.z); t1 = quant_coord(smx.z, nmn.z, sc.z); widen_quant(t0, t1, qz0, qz1);
++            uint cnt_b = fast_build ? (cnt + (start % 3u)) : cnt;
++            uint cnt_enc = fast_build ? (((cnt_b % 3u) << 3u) | (cnt_b / 3u)) : cnt;
++            uint meta = (cnt_enc << 8u) | 0xffu;
++            set32(co, off, qx0 | (qx1 << 8u) | (qy0 << 16u) | (qy1 << 24u));
++            set32(co, off + 4u, qz0 | (qz1 << 8u) | ((meta & 0xffu) << 16u) | ((meta >> 8u) << 24u));
++            start += cnt;
++         }
++      } else {
++         for (uint k = 0u; k < 10u; k++) {
++            uint ch = first[idx] + k;
++            vec3 smn = vec3(1e30), smx = vec3(-1e30);
++            for (uint j = 0u; j < cn[ch]; j++) {
++               vec3 tmn, tmx;
++               sw_leaf_bounds(a.output_bvh, a.leaf_nodes_offset, leaf_st[ch] + j, tmn, tmx);
++               smn = min(smn, tmn); smx = max(smx, tmx);
++            }
++            uint qx0, qx1, qy0, qy1, qz0, qz1, t0, t1;
++            t0 = quant_coord(smn.x, nmn.x, sc.x); t1 = quant_coord(smx.x, nmn.x, sc.x); widen_quant(t0, t1, qx0, qx1);
++            t0 = quant_coord(smn.y, nmn.y, sc.y); t1 = quant_coord(smx.y, nmn.y, sc.y); widen_quant(t0, t1, qy0, qy1);
++            t0 = quant_coord(smn.z, nmn.z, sc.z); t1 = quant_coord(smx.z, nmn.z, sc.z); widen_quant(t0, t1, qz0, qz1);
++            set32(co, 32u + k * 8u, qx0 | (qx1 << 8u) | (qy0 << 16u) | (qy1 << 24u));
++            set32(co, 32u + k * 8u + 4u, qz0 | (qz1 << 8u) | (0xffu << 16u));
++         }
++      }
++   }
++}
++
++void
+ main()
+ {
+    uint32_t gid = gl_GlobalInvocationID.x;
+    if (args.pass == 0) {
+       if (gid < args.leaf_count)
+          update_leaf(args, gid);
++   } else if (args.pass == 2) {
++      if (gid == 0u)
++         refit_hw(args);
+    } else {
+       if (gid >= args.internal_count) return;
+       REF(nvk_bvh_box_node) box = REF(nvk_bvh_box_node)(OFFSET(args.output_bvh, NVK_BVH_HEADER_SIZE + gid * SIZEOF(nvk_bvh_box_node)));
+--- a/src/nouveau/vulkan/nvk_acceleration_structure.c
++++ b/src/nouveau/vulkan/nvk_acceleration_structure.c
+@@ -239,6 +239,20 @@
+    for (uint32_t k = 0; k < 10u; k++)
+       n += nvk_turing_blas_complet_count(base + (k < rem ? 1u : 0u));
+    return n;
++}
++
++#define NVK_HWRT_MAX_COMPLETIONS 2048u
++#define NVK_HWRT_MAX_SUBGEOMETRIES 65536u
++
++/* The Turing encoder keeps the completion tree in 2048-entry shader arrays and writes the hardware sub-geometry index
++ * into a 16-bit leaf field.  Structures beyond either limit stay on the software BVH instead of overflowing the shader. */
++static bool
++nvk_hwrt_layout_supported(VkGeometryTypeKHR geometry_type, uint32_t leaf_node_count, uint32_t geometry_count)
++{
++   if (geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR)
++      return nvk_turing_tlas_complet_count(leaf_node_count) <= NVK_HWRT_MAX_COMPLETIONS;
++   return nvk_turing_blas_complet_count(leaf_node_count) <= NVK_HWRT_MAX_COMPLETIONS &&
++          (uint64_t)geometry_count + leaf_node_count / 4096u <= NVK_HWRT_MAX_SUBGEOMETRIES;
+ }
+ 
+ static struct nvk_hwrt_place
+@@ -325,7 +339,8 @@
+ {
+    /* AABB BLASs are walked in software (the hardware box phase is not wired for them); no hardware part is emitted,
+     * and a TLAS with such an instance marks itself software-only (below and encode_ttu.comp's bit 1). */
+-   struct nvk_as_layout l = { .hw = nvk_hwrt_build_enabled(dev) && type != VK_GEOMETRY_TYPE_AABBS_KHR,
++   struct nvk_as_layout l = { .hw = nvk_hwrt_build_enabled(dev) && type != VK_GEOMETRY_TYPE_AABBS_KHR &&
++                                    nvk_hwrt_layout_supported(type, leaf_node_count, bi->geometryCount),
+                               .curve = nvk_build_has_curves(bi) };
+    if (!l.hw && !l.curve) {
+       l.total = nvk_get_as_size_internal(type, leaf_node_count);
+@@ -509,6 +524,8 @@
+          const struct vk_acceleration_structure_build_state *state = &states[i];
+          VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
+          const VkGeometryTypeKHR type = vk_get_as_geometry_type(state->build_info);
++         if (!nvk_hwrt_layout_supported(type, state->leaf_node_count, state->build_info->geometryCount))
++            continue;
+          const struct nvk_hwrt_place place = nvk_hwrt_place(type, state->leaf_node_count, state->build_info->geometryCount);
+          uint32_t ir_leaf = 0, out_leaf = 0, leaf_type = 0;
+          nvk_get_leaf_node_size(type, &ir_leaf, &out_leaf);
+@@ -568,11 +585,13 @@
+       for (uint32_t i = 0; i < build_count; i++) {
+          const struct vk_acceleration_structure_build_state *state = &states[i];
+          if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
+-            continue; /* refit path: header.hw_offset = 0 forces the software walk */
++            continue; /* UPDATE refits the hardware leaves and completion boxes in place (update pass 2) */
+          VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
+          const VkGeometryTypeKHR type = vk_get_as_geometry_type(state->build_info);
+          if (type == VK_GEOMETRY_TYPE_AABBS_KHR)
+             continue; /* no hardware part for boxes: the software walk handles them */
++         if (!nvk_hwrt_layout_supported(type, state->leaf_node_count, state->build_info->geometryCount))
++            continue;
+          const struct nvk_hwrt_place place = nvk_hwrt_place(type, state->leaf_node_count, state->build_info->geometryCount);
+          const struct nvk_hwrt_encode_args args = {
+             .intermediate_bvh = state->build_info->scratchData.deviceAddress + state->scratch.ir_offset,
+@@ -667,6 +686,7 @@
+             .leaf_count = state->leaf_node_count,
+             .internal_count = MAX2(state->leaf_node_count, 2) - 1,
+             .pass = 0,
++            .build_flags = state->build_info->flags,
+          };
+          /* leaf_nodes_offset follows the internal box nodes: header + internal_count * sizeof(box) */
+          uargs.leaf_nodes_offset = NVK_BVH_HEADER_SIZE + uargs.internal_count * sizeof(struct nvk_bvh_box_node);
+@@ -683,6 +703,14 @@
+             dev->vk.dispatch_table.CmdDispatchBase(commandBuffer, 0, 0, 0, DIV_ROUND_UP(uargs.internal_count, 64), 1, 1);
+             vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+          }
++         /* Refit the hardware triangle leaves and completion boxes in place; the hardware appendix survives the update. */
++         if (nvk_hwrt_build_enabled(dev) &&
++             vk_get_as_geometry_type(state->build_info) == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
++            uargs.pass = 2;
++            dev->vk.dispatch_table.CmdPushConstants(commandBuffer, update_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uargs), &uargs);
++            dev->vk.dispatch_table.CmdDispatchBase(commandBuffer, 0, 0, 0, 1, 1, 1);
++            vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
++         }
+          continue;
+       }
+ 
+--- a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
++++ b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
+@@ -153,6 +153,10 @@
+    rq_variable *hw_tmin;      /* lower bound of the next hardware query */
+    rq_variable *hw_phase;     /* 0 triangles on the hardware, 1 boxes in software */
+    rq_variable *sw_flags;     /* the ray flags the software walk runs with */
++   rq_variable *hw_tie_active; /* scanning triangles at the distance of the last non-opaque hardware candidate */
++   rq_variable *hw_tie_t;      /* that distance, as float bits */
++   rq_variable *hw_tie_prim_addr; /* the primitive the hardware already offered at that distance */
++   rq_variable *hw_tie_first;  /* first tie-walk invocation: start the software walk at the root */
+ 
+    struct ray_query_intersection_vars closest;
+    struct ray_query_intersection_vars candidate;
+@@ -240,6 +244,10 @@
+    dst->hw_tmin = rq_variable_create(dst, shader, array_length, glsl_float_type(), VAR_NAME("_hw_tmin"));
+    dst->hw_phase = rq_variable_create(dst, shader, array_length, glsl_uint_type(), VAR_NAME("_hw_phase"));
+    dst->sw_flags = rq_variable_create(dst, shader, array_length, glsl_uint_type(), VAR_NAME("_sw_flags"));
++   dst->hw_tie_active = rq_variable_create(dst, shader, array_length, glsl_bool_type(), VAR_NAME("_hw_tie_active"));
++   dst->hw_tie_t = rq_variable_create(dst, shader, array_length, glsl_float_type(), VAR_NAME("_hw_tie_t"));
++   dst->hw_tie_prim_addr = rq_variable_create(dst, shader, array_length, glsl_uint64_t_type(), VAR_NAME("_hw_tie_prim_addr"));
++   dst->hw_tie_first = rq_variable_create(dst, shader, array_length, glsl_bool_type(), VAR_NAME("_hw_tie_first"));
+ 
+    dst->closest = init_ray_query_intersection_vars(dst, shader, array_length, VAR_NAME("_closest"));
+    dst->candidate =
+@@ -301,6 +309,10 @@
+ lower_rq_confirm_intersection(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
+                               struct ray_query_vars *vars)
+ {
++   if (vars->hwrt) {
++      /* Committing the candidate fixes the closest distance: same-distance triangles are no longer offered. */
++      rq_store_var(b, index, vars->hw_tie_active, nir_imm_false(b), 0x1);
++   }
+    copy_candidate_to_closest(b, index, vars);
+    insert_terminate_on_first_hit(b, index, vars, false);
+ }
+@@ -312,6 +324,8 @@
+    nir_push_if(b, nir_iand(b, nir_fge(b, rq_load_var(b, index, vars->closest.t), instr->src[1].ssa),
+                            nir_fge(b, instr->src[1].ssa, rq_load_var(b, index, vars->tmin))));
+    {
++      if (vars->hwrt)
++         rq_store_var(b, index, vars->hw_tie_active, nir_imm_false(b), 0x1);
+       copy_candidate_to_closest(b, index, vars);
+       insert_terminate_on_first_hit(b, index, vars, false);
+       rq_store_var(b, index, vars->closest.t, instr->src[1].ssa, 0x1);
+@@ -405,6 +419,10 @@
+       rq_store_var(b, index, vars->hw_app, nir_imm_int64(b, 0), 0x1);
+       rq_store_var(b, index, vars->hw_phase, nir_imm_int(b, 1), 0x1);
+       rq_store_var(b, index, vars->hw_tmin, instr->src[5].ssa, 0x1);
++      rq_store_var(b, index, vars->hw_tie_active, nir_imm_false(b), 0x1);
++      rq_store_var(b, index, vars->hw_tie_t, nir_imm_float(b, 0.0f), 0x1);
++      rq_store_var(b, index, vars->hw_tie_prim_addr, nir_imm_int64(b, 0), 0x1);
++      rq_store_var(b, index, vars->hw_tie_first, nir_imm_false(b), 0x1);
+       /* The appendix is used only when it is there and of the layout generation this compiler writes. */
+       nir_variable *off_var = nir_local_variable_create(b->impl, glsl_uint_type(), "hw_off");
+       nir_store_var(b, off_var, nir_imm_int(b, 0), 0x1);
+@@ -746,6 +764,23 @@
+    struct ray_query_vars *vars = data->vars;
+    nir_def *index = data->index;
+ 
++   nir_def *candidate_ok = nir_imm_true(b);
++   if (vars->hwrt) {
++      /* Exact-distance tie scan: accept only triangles at hw_tie_t, and on the first walk skip the primitive the
++       * hardware already returned (the walk starts at the TLAS root again). */
++      nir_def *tie_on = rq_load_var(b, index, vars->hw_tie_active);
++      nir_def *tt = rq_load_var(b, index, vars->hw_tie_t);
++      nir_def *delta = nir_fmul(b, nir_fmax(b, nir_fabs(b, tt), nir_imm_float(b, 1.0f)),
++                                nir_imm_float(b, 1e-5f));
++      /* The software and hardware intersect the same plane with a possible one-ulp difference in t, so the tie window
++       * has the same relative tolerance as the walk's tmax. */
++      nir_def *same_t = nir_iand(b, nir_fge(b, intersection->t, nir_fsub(b, tt, delta)),
++                                 nir_fge(b, nir_fadd(b, tt, delta), intersection->t));
++      nir_def *skip = nir_ieq(b, intersection->base.node_addr,
++                              rq_load_var(b, index, vars->hw_tie_prim_addr));
++      candidate_ok = nir_ior(b, nir_inot(b, tie_on), nir_iand(b, same_t, nir_inot(b, skip)));
++   }
++   nir_push_if(b, candidate_ok);
+    rq_store_var(b, index, vars->candidate.barycentrics, intersection->barycentrics, 3);
+    rq_store_var(b, index, vars->candidate.primitive_addr, intersection->base.node_addr, 1);
+    rq_store_var(b, index, vars->candidate.primitive_id, intersection->base.primitive_id, 1);
+@@ -767,17 +802,31 @@
+       nir_jump(b, nir_jump_break);
+    }
+    nir_pop_if(b, NULL);
++   nir_pop_if(b, NULL);
+ }
+ 
+-static void
+-rq_software_walk(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
++static nir_def *
++rq_software_walk_run(nir_builder *b, nir_def *index, struct ray_query_vars *vars, bool tie_walk)
+ {
+    nir_variable *inv_dir =
+       nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, 3), "inv_dir");
+    nir_store_var(b, inv_dir, nir_frcp(b, rq_load_var(b, index, vars->trav.direction)), 0x7);
++
++   nir_deref_instr *tmax_deref;
++   if (tie_walk) {
++      nir_variable *tie_tmax =
++         nir_local_variable_create(b->impl, glsl_float_type(), "tie_tmax");
++      nir_def *tt = rq_load_var(b, index, vars->hw_tie_t);
++      nir_def *delta = nir_fmul(b, nir_fmax(b, nir_fabs(b, tt), nir_imm_float(b, 1.0f)),
++                                nir_imm_float(b, 1e-5f));
++      nir_store_var(b, tie_tmax, nir_fadd(b, tt, delta), 0x1);
++      tmax_deref = nir_build_deref_var(b, tie_tmax);
++   } else {
++      tmax_deref = rq_deref_var(b, index, vars->closest.t);
++   }
+ 
+    struct nvk_ray_traversal_vars trav_vars = {
+-      .tmax = rq_deref_var(b, index, vars->closest.t),
++      .tmax = tmax_deref,
+       .origin = rq_deref_var(b, index, vars->trav.origin),
+       .dir = rq_deref_var(b, index, vars->trav.direction),
+       .inv_dir = nir_build_deref_var(b, inv_dir),
+@@ -795,9 +844,17 @@
+       .index = index,
+    };
+ 
++   nir_def *walk_flags;
++   if (tie_walk) {
++      walk_flags = nir_ior(b, rq_load_var(b, index, vars->flags),
++                           nir_imm_int(b, SpvRayFlagsSkipAABBsKHRMask));
++   } else {
++      walk_flags = vars->hwrt ? rq_load_var(b, index, vars->sw_flags) : rq_load_var(b, index, vars->flags);
++   }
++
+    struct nvk_ray_traversal_args args = {
+       .root_bvh_base = rq_load_var(b, index, vars->root_bvh_base),
+-      .flags = vars->hwrt ? rq_load_var(b, index, vars->sw_flags) : rq_load_var(b, index, vars->flags),
++      .flags = walk_flags,
+       .cull_mask = rq_load_var(b, index, vars->cull_mask),
+       .origin = rq_load_var(b, index, vars->origin),
+       .tmin = rq_load_var(b, index, vars->tmin),
+@@ -808,7 +865,13 @@
+       .data = &data,
+    };
+ 
+-   nir_def *incomplete = nvk_build_ray_traversal(b, &args);
++   return nvk_build_ray_traversal(b, &args);
++}
++
++static void
++rq_software_walk(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
++{
++   nir_def *incomplete = rq_software_walk_run(b, index, vars, false);
+    rq_store_var(b, index, vars->incomplete,
+                 nir_iand(b, rq_load_var(b, index, vars->incomplete), incomplete), 1);
+ }
+@@ -958,6 +1021,12 @@
+             }
+             nir_push_else(b, NULL);
+             {
++               /* Ties: the TTU cannot exclude the returned primitive, so the next Proceed scans this exact distance
++                * in software before the hardware query resumes at t_bits + 1. */
++               rq_store_var(b, index, vars->hw_tie_active, nir_imm_true(b), 0x1);
++               rq_store_var(b, index, vars->hw_tie_t, t_bits, 0x1);
++               rq_store_var(b, index, vars->hw_tie_prim_addr, prim_addr, 0x1);
++               rq_store_var(b, index, vars->hw_tie_first, nir_imm_true(b), 0x1);
+                nir_jump(b, nir_jump_break);   /* a candidate for the shader to confirm */
+             }
+             nir_pop_if(b, NULL);
+@@ -991,7 +1060,28 @@
+    {
+       nir_push_if(b, rq_load_var(b, index, vars->incomplete));
+       {
+-         rq_hybrid_body(b, index, vars);
++         nir_push_if(b, rq_load_var(b, index, vars->hw_tie_active));
++         {
++            nir_push_if(b, rq_load_var(b, index, vars->hw_tie_first));
++            {
++               rq_store_var(b, index, vars->trav.bvh_base, rq_load_var(b, index, vars->root_bvh_base), 1);
++               rq_store_var(b, index, vars->trav.origin, rq_load_var(b, index, vars->origin), 7);
++               rq_store_var(b, index, vars->trav.direction, rq_load_var(b, index, vars->direction), 7);
++               rq_store_var(b, index, vars->trav.current_node, nir_imm_int(b, NVK_BVH_ROOT_NODE), 0x1);
++               rq_store_var(b, index, vars->trav.stack_ptr, nir_imm_int(b, 0), 0x1);
++               rq_store_var(b, index, vars->trav.stack_base, nir_imm_int(b, -1), 0x1);
++            }
++            nir_pop_if(b, NULL);
++            nir_def *tie_more = rq_software_walk_run(b, index, vars, true);
++            rq_store_var(b, index, vars->hw_tie_first, nir_imm_false(b), 0x1);
++            rq_store_var(b, index, vars->hw_tie_active, tie_more, 0x1);
++         }
++         nir_pop_if(b, NULL);
++         nir_push_if(b, nir_inot(b, rq_load_var(b, index, vars->hw_tie_active)));
++         {
++            rq_hybrid_body(b, index, vars);
++         }
++         nir_pop_if(b, NULL);
+       }
+       nir_pop_if(b, NULL);
+    }

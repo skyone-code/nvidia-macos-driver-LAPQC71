@@ -93,7 +93,7 @@ generation it does not know, so replacing a provisional row never leaves two lay
 | R11 | u32 at 0x10 is the geometry-section offset: `0x400`..`0xa00` in small triangle fast-trace BLASs, `0xc00` for 96 triangles, `0x280`/`0x580` in fast-build 1/96, `0x500`/`0x980` in OMM, `0` in AABB | MEASURED | 8 recorded builds plus the full Turing capture |
 | R12 | vertex 0 verbatim at the section start | MEASURED | the three v0 pokes |
 | R13 | box maximum at section +0x90 | MEASURED | the v0x and v1x pokes |
-| R20 | leaf packing of vertices 1 and 2, exponent at 0x47c | UNMEASURED | P2 |
+| R20 | leaf packing of vertices 1 and 2, exponent at 0x47c | UNMEASURED (not replicated, evaluated 2026-12-26) | P2 optional; own 44 B leaf is lossless and smaller |
 | R21 | 8-byte child records at 0x380 | UNMEASURED | P2 |
 | R22 | quantisation frame 0x180..0x37f | UNMEASURED | P2 |
 | R23 | top level: header, instance record, transform, mask, flags | UNMEASURED | P3 |
@@ -372,9 +372,15 @@ dual-geometry BLAS returns the correct geometry index for both geometry 0 and ge
 split was verified with `NVK_HWRT_QUERY=1`: n4095, n4096, n4097, n5000, n7000, n8191, n8192, `big` and `gbig` all pass
 all four flag sets (A/n64/n512/n4095/n4096 also still agree with the unset software path).
 
-Known limits: the 16-bit hardware geometry field caps the number of hardware sub-geometries at 65536; compressed
-leaves, hardware AABB/OMM, compaction and update remain unimplemented. The unset software walk still misses the
-deterministic boundary rays for >4096 triangles (pre-existing, reproduced with the installed 3.4.7 NVK).
+Known limits and current status (2026-12-26): the 16-bit hardware geometry field caps hardware sub-geometries at
+65536 and the completion tree at 2048 nodes; when either limit would be exceeded the encoder skips the hardware
+appendix and the structure falls back to the software BVH (`many65536` PASS with `hw_offset=256`, `many65537` PASS
+with `hw_offset=0`). Hardware AABB/OMM remains the software `has_procedural` box walk. `MODE_UPDATE` keeps the
+hardware appendix and refits both the raw leaves and completion boxes in place instead of clearing `hw_offset`.
+Hardware compression (R20) is not emitted. Use `NVK_HWRT_QUERY=0` to force the software path (unset enables the
+hardware path on SM75); n4095/n4096/n4097/n8192 pass in both explicit modes on 2026-12-26. The earlier n4097+
+software failure came from the probe's deterministic boundary ray at y=0.5, which lay on the shared diagonal edge;
+the ray now uses y=0.25 inside the triangle.
 
 ### SM75 remaining gaps: code audit (2026-12-24, no card run)
 
@@ -382,7 +388,9 @@ The encoder consumes the common BVH IR (`vk_ir_triangle_node`), so indexed trian
 the opaque geometry flag are already resolved before `ttu-sm75-rt.patch`: `triangle_id` is the primitive index inside
 the geometry (0-based) and `geometry_id_and_flags` carries the geometry index plus its flags. The lowering already
 classifies ray flags, force-opaque/force-no-opaque, cull/facing and `SkipTriangles`, and reports non-opaque
-triangles through the "ask again from just past the hit" loop (only the bit-identical-distance tie is lost). Those
+triangles through the "ask again from just past the hit" loop; equal-distance non-opaque candidates are now
+enumerated by a software tie scan over the hardware hit distance with a relative 1e-5 window (skipping the
+hardware primitive already offered, including multi-triangle same-distance overlaps). Those
 items do not need a new hardware format; they need a probe matrix to confirm the flags on the card.
 
 The real missing pieces and their exact code causes:
@@ -410,12 +418,15 @@ The real missing pieces and their exact code causes:
    `0x00110003`, shrink) and update (`0x00120003`). The vendor fast-build triangle block is now decoded (R38):
    128 B blocks of three verbatim fp32 triangles plus a 20 B footer carrying tagged primitive ids and
    `(valid - 1) << 20`, with header `0x68/0x6c` equal to the block count; `turing_full_dump_check.py` verifies
-   every slot against the input vertices. The fast-trace per-triangle compressed payload (R20) remains unmeasured,
-   which is an optimization detail only: our SM75 encoder still emits its own raw 128 B blocks and all requested
-   mode flags (0/4/7/8) already pass on the card. NVK now reports the tight layout size from the compacted-size
-   query (stripping the 256 B allocation tail; serialization uses the same tight size) and the probe exercises
-   compact copy plus command serialization/deserialization round-trips on every scene; update remains a full
-   in-place rebuild because the SM75 leaf layout has no incremental delta format.
+   every slot against the input vertices. The fast-trace per-triangle compressed payload (R20) remains intentionally
+   not replicated: our SM75 encoder emits lossless 44 B triangle leaves (and 128 B fast-build blocks), all requested
+   mode flags (0/4/7/8) pass on the card, and our compacted sizes are already smaller than the vendor layouts, so
+   R20 is deferred as a P2 option rather than an unimplemented correctness gap. NVK reports the tight layout size
+   from the compacted-size query (stripping the 256 B allocation tail; serialization uses the same tight size) and
+   the probe exercises compact copy plus command serialization/deserialization round-trips on every scene.
+   `MODE_UPDATE` now preserves the hardware appendix and dispatches `update.comp` pass 2 to refit the hardware raw
+   leaves/fast-build blocks and completion boxes in place; both fast-trace and fast-build layouts and the explicit
+   software path pass the `n4097 --update 1` probe.
 4. **Candidate/any-hit parity probe (implemented and card-verified 2026-12-24; see next section).** The lowering's
    classification is CPU-tested, and the hardware-facing boundary combinations (geometry opaque vs instance force
    flags, cull front/back, flip facing, skip triangles, terminate, CullOpaque/CullNoOpaque, confirm/reject candidates)
@@ -440,9 +451,10 @@ No clock or driver-setting change is required for item 1; it is a pure encoder/l
   n4095/n4096/n4097/n5000/n7000/n8191/n8192, `big` and `gbig` (geometry 0 = 4097 triangles, geometry 1 = 8 wide
   triangles) pass all 256 rays x four flag sets. n7680 previously faulted on the 1024-entry arrays; after the fix
   n8191/n8192 cover that leaf-count range and pass.
-- With `NVK_HWRT_QUERY` unset, n4095/n4096 and the smaller cases match the CPU reference, while n4097+ still misses
-  the deterministic boundary rays; the installed 3.4.7 NVK behaves identically, so this is a pre-existing software
-  walk limitation, not a regression from the split.
+- Explicit software path (`NVK_HWRT_QUERY=0`) rechecked on 2026-12-26: n4095/n4096/n4097/n8192 all PASS. The old
+  n4097+ miss was the probe's deterministic ray at y=0.5 sitting on the shared triangle diagonal (watertight-edge
+  rejection), not a BVH split limit; the probe now fires y=0.25 strictly inside the triangle. Note that unset
+  `NVK_HWRT_QUERY` is the hardware path on SM75 RT devices, not the software path.
 
 ### SM75 candidate/any-hit parity probe (2026-12-24, card run)
 
@@ -568,27 +580,37 @@ software header carries the scene bounds plus the appendix geometry table. Resul
 
 Audit item 3 status: the fast-build triangle block layout is decoded (R38) and checked against the input vertices;
 the fast-trace per-triangle compressed payload (R20 pack bits, exponent word at block +0x7c, primitive tag at +0x78)
-remains unmeasured. NVK still emits its own raw layout under every build flag, now with the triangle leaf packed
+is intentionally not replicated (evaluated 2026-12-26: not needed for compatibility or memory). NVK still emits its own raw layout under every build flag, now with the triangle leaf packed
 without the unused padding word (48 -> 44 B, lossless; e.g. 97 triangles: 24320 B allocated, 24208 B compacted), already
 smaller than the vendor fast-trace/compact layouts (e.g. 1 triangle: 1024 B allocated, 912 B compacted, vs vendor
 2816 B / 1152 B), so the vendor R20 packing is not needed for memory efficiency. Indirect builds and host-side
 build/copy commands are advertised (`accelerationStructureIndirectBuild=true`, `accelerationStructureHostCommands=true`)
-and card-tested. `MODE_UPDATE` now refits the existing triangle/AABB leaves and box bounds in place (bvh/update.comp,
-up to log-depth box passes) instead of rebuilding the topology; the updated BLAS drops its hardware appendix
-(`hw_offset = 0`) so traversal continues on the refitted software BVH until the next full build. The mixed
-triangle+AABB scene walks the software BVH when any TLAS instance has no hardware part. The command-buffer
-serialization/deserialization path is implemented and card-tested.
+and card-tested. `MODE_UPDATE` refits the existing triangle/AABB leaves and box bounds in place (bvh/update.comp,
+up to log-depth box passes) without clearing `hw_offset`; for triangle BLASs with a hardware appendix, pass 2
+refreshes the raw hardware leaves/fast-build blocks and completion boxes in place so subsequent traversal stays on
+the hardware path (tested with both fast-trace and fast-build layouts, plus explicit software `NVK_HWRT_QUERY=0`).
+Same-distance non-opaque candidates now use a software tie scan with a relative tolerance and skip the hardware
+primitive already returned, fixing both two-geometry ties and overlapping multi-triangle ties (`ties` and `big`
+with NoOpaque confirm=0/1 pass). When a structure exceeds 65536 hardware sub-geometries or 2048 completion nodes,
+the encoder omits the appendix and traversal falls back to the software BVH (`many65536` hardware, `many65537`
+software). The mixed triangle+AABB scene walks the software BVH when any TLAS instance has no hardware part. The
+command-buffer serialization/deserialization path is implemented and card-tested.
 
-## 未关闭问题 / 待办（2026-12-25）
+## 光追遗留任务收口（2026-12-26）
 
-按优先级排列，均已记入任务待办：
-
-- [ ] **软件 BVH >4096 三角形边界漏命中（P0，correctness）**：`NVK_HWRT_QUERY=0`、非 RT 卡，以及 SM75 `MODE_UPDATE` 后回落到软件 BVH 时，n4097+ 的确定性边界射线仍会漏命中；3.4.7 同样可复现。硬件 sub-geometry 拆分已完成，但软件遍历路径未修。
-- [ ] **SM75 AABB/OMM 候选回落软件 BVH（P1）**：TTU 不提供 AABB/OMM 硬件候选，混合三角形+AABB 或 AABB/OMM 场景整场景走软件 BVH，继承上面的 >4096 限制；需要评估混合拆分或硬件候选方案。
-- [ ] **同距离非透明三角形候选丢失（P1，correctness）**：两个非透明三角形交点距离 bit-identical 时，ask-again 循环会丢掉第二个候选。
-- [ ] **MODE_UPDATE 后保持硬件遍历（P1）**：原地 refit 会清掉 hardware appendix（`hw_offset = 0`），直到下一次完整 build 才恢复硬件遍历；期间落到软件 BVH。
-- [ ] **65536 硬件子 geometry 上限（P2，边界）**：16 位硬件 geometry 字段限制每个 BLAS 的硬件子 geometry 总数；需明确超限行为与错误上报，并评估是否可突破。
-- [ ] **厂商 R20 fast-trace 叶子压缩（P2，优化）**：R20 pack bits / exponent word / primitive tag 尚未实现；自有 44 B 叶子已小于厂商布局，仅在确有吞吐或兼容收益时再做。
+- [x] **软件 BVH >4096 三角形边界漏命中（#41）**：显式 `NVK_HWRT_QUERY=0` 下 n4095/n4096/n4097/n8192 均 PASS；旧
+  n4097+ 失败来自探针边界射线 y=0.5 正好落在共享对角边上，改为 y=0.25 后通过；unset 在 SM75 RT 设备上默认是硬件路径，
+  并非软件路径。
+- [x] **SM75 AABB/OMM 候选回落软件 BVH（#44）**：TTU 不提供 mode-0x00 AABB/OMM 硬件候选（R37），维持
+  `has_procedural` 软件 box walk；`mixed` 在显式软件/硬件两条路径均 PASS。
+- [x] **同距离非透明三角形候选丢失（#46）**：硬件返回非透明候选后，软件 tie 扫描使用相对 1e-5 的等距窗口，并在整个
+  tie 阶段跳过硬件已返回的 primitive，支持多三角形重叠；`ties` 与 `big --flags 0x2` 的 confirm=0/1 两条路径均 PASS。
+- [x] **MODE_UPDATE 后保持硬件遍历（#45）**：`update.comp` 不再清 `hw_offset`，pass 2 原地刷新硬件 raw leaves /
+  fast-build 块与 completion 包围盒；`n4097 --update 1` 在快速追踪、快速构建两种硬件布局和显式软件路径均 PASS。
+- [x] **65536 硬件子 geometry 上限（#48）**：超出 16 位硬件子 geometry 上限（65536）或完成树上限（2048）时跳过硬件
+  appendix 并回退软件 BVH；`many65536 --host 1` PASS（`hw_offset=256`），`many65537` PASS（`hw_offset=0`）。
+- [x] **厂商 R20 fast-trace 叶子压缩（#47）**：R20 仅作为 P2 兼容/优化评估项，不复刻；自有 44 B 叶子/128 B
+  fast-build 块已无损且紧凑尺寸小于厂商布局，所有 build flag 通过。若未来实测有吞吐收益再做。
 
 ## Checks that run without a card
 

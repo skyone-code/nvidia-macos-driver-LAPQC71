@@ -12,8 +12,9 @@
  *
  * <case>: A (one triangle), nNN (NN triangles in a strip, up to 8192), big (one triangle 100 times the others plus seven
  * small), gbig (two geometries: 4097 triangles in geometry 0, eight wide triangles in geometry 1 above them), layers (two
- * overlapping layers at z=1 and z=0 for candidate/any-hit and opaque/instance flag parity), mixed (triangles in geometry 0
- * and AABBs in geometry 1 for the mixed AABB/triangle probe).
+ * overlapping layers at z=1 and z=0 for candidate/any-hit and opaque/instance flag parity), ties (two geometries with
+ * identical triangles at the same distance, for non-opaque tie enumeration), mixed (triangles in geometry 0 and AABBs in
+ * geometry 1 for the mixed AABB/triangle probe).
  * Exit 0 only when every ray matches. Written to compile against the Vulkan headers. */
 #include <dlfcn.h>
 #include <math.h>
@@ -59,7 +60,7 @@ static struct buf mkbuf(VkDeviceSize size, VkBufferUsageFlags usage)
 }
 
 /* ---- the scene and the CPU reference ------------------------------------------------------------------------------- */
-#define MAX_GEOMS 4
+#define MAX_GEOMS 65540
 static float *tris[MAX_GEOMS];
 static int ntri[MAX_GEOMS];
 static float *aabbs[MAX_GEOMS];
@@ -105,6 +106,11 @@ static void scene(const char *c)
       ngeom = 2;
       float *a = alloc_geom(0, 1); float v0[9] = { 0, 0, 1, 1, 0, 1, 0, 1, 1 }; memcpy(a, v0, sizeof v0);
       float *b = alloc_geom(1, 1); float v1[9] = { 0, 0, 0, 1, 0, 0, 0, 1, 0 }; memcpy(b, v1, sizeof v1);
+   } else if (!strcmp(c, "ties")) {
+      ngeom = 2;
+      float v[9] = { 0, 0, 0, 1, 0, 0, 0, 1, 0 };
+      memcpy(alloc_geom(0, 1), v, sizeof v);
+      memcpy(alloc_geom(1, 1), v, sizeof v);
    } else if (!strcmp(c, "mixed")) {
       ngeom = 2;
       float *t = alloc_geom(0, 2);
@@ -121,6 +127,10 @@ static void scene(const char *c)
       int n = atoi(c + 1); if (n < 1 || n > 8192) { fprintf(stderr, "case n1..n8192\n"); exit(2); }
       float *t = alloc_geom(0, n); ngeom = 1;
       for (int i = 0; i < n; i++) { float x = 2.f * i; float v[9] = { x, 0, 0, x + 1, 0, 0, x, 1, 0 }; memcpy(t + 9 * i, v, sizeof v); }
+   } else if (!strncmp(c, "many", 4)) {
+      int n = atoi(c + 4); if (n < 1 || n > 65539) { fprintf(stderr, "case many1..many65539\n"); exit(2); }
+      float *t = alloc_geom(0, 1); float v[9] = { 0, 0, 0, 1, 0, 0, 0, 1, 0 }; memcpy(t, v, sizeof v);
+      ngeom = n;
    } else { fprintf(stderr, "unknown case %s\n", c); exit(2); }
 }
 
@@ -318,8 +328,8 @@ int main(int argc, char **argv)
       ab = mkbuf(24 * (VkDeviceSize)total_aabb, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR);
       amap = ab.map;
    }
-   VkAccelerationStructureGeometryKHR gs[MAX_GEOMS];
-   uint32_t cnt[MAX_GEOMS];
+   static VkAccelerationStructureGeometryKHR gs[MAX_GEOMS];
+   static uint32_t cnt[MAX_GEOMS];
    for (int g = 0; g < ngeom; g++) {
       memset(&gs[g], 0, sizeof gs[g]);
       gs[g].sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
@@ -332,7 +342,7 @@ int main(int argc, char **argv)
             { ab.addr + (VkDeviceAddress)aoff * 24 }, 24 };
          cnt[g] = (uint32_t)naabb[g];
          aoff += (uint32_t)naabb[g];
-      } else {
+      } else if (ntri[g] > 0) {
          memcpy(vmap + (size_t)voff * 3, tris[g], sizeof(float) * 9 * ntri[g]);
          gs[g].geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
          gs[g].geometry.triangles = (VkAccelerationStructureGeometryTrianglesDataKHR){
@@ -341,6 +351,13 @@ int main(int argc, char **argv)
             (uint32_t)(3 * ntri[g] - 1), VK_INDEX_TYPE_NONE_KHR };
          cnt[g] = (uint32_t)ntri[g];
          voff += (uint32_t)(3 * ntri[g]);
+      } else {
+         gs[g].geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+         gs[g].geometry.triangles = (VkAccelerationStructureGeometryTrianglesDataKHR){
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR, NULL,
+            VK_FORMAT_R32G32B32_SFLOAT, { vb.addr + (VkDeviceAddress)voff * 12 }, 12,
+            0, VK_INDEX_TYPE_NONE_KHR };
+         cnt[g] = 0;
       }
    }
    if (compact_query)
@@ -362,8 +379,8 @@ int main(int argc, char **argv)
    VkAccelerationStructureCreateInfoKHR ci = { VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, NULL, 0, bstore.b, 0, sz.accelerationStructureSize, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR };
    CK(vkCreateAccelerationStructureKHR(dev, &ci, NULL, &blas));
    bgi.dstAccelerationStructure = blas; bgi.scratchData.deviceAddress = (bscratch.addr + 255) & ~255ull;
-   VkAccelerationStructureBuildRangeInfoKHR ranges[MAX_GEOMS];
-   const VkAccelerationStructureBuildRangeInfoKHR *pr[MAX_GEOMS];
+   static VkAccelerationStructureBuildRangeInfoKHR ranges[MAX_GEOMS];
+   static const VkAccelerationStructureBuildRangeInfoKHR *pr[MAX_GEOMS];
    for (int g = 0; g < ngeom; g++) { ranges[g] = (VkAccelerationStructureBuildRangeInfoKHR){ cnt[g], 0, 0, 0 }; pr[g] = &ranges[g]; }
    if (indirect) {
       struct buf ir = mkbuf((VkDeviceSize)ngeom * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -607,11 +624,16 @@ int main(int argc, char **argv)
          uint32_t gprim = o[i][1] & 0xffffu, gcand = o[i][1] >> 16;
          uint32_t gtype = o[i][3] & 0xffu;
          /* Each instance references its own BLAS, so geometry indices are BLAS-local (0 for both mixed BLASes). */
+         uint32_t dev_geom = o[i][3] >> 16;
          uint32_t exp_geom = mixed_scene ? 0 : rr.geom;
          uint32_t exp_inst = mixed_scene && rr.geom == 1 ? 1 : 0;
-         int prim_ok = gprim == rr.prim;
+         int prim_ok = gprim == rr.prim && (mixed_scene || dev_geom == rr.geom);
          for (int k2 = 0; !prim_ok && k2 < ref_nalt; k2++)
-            if (ref_alt[k2].prim == gprim && ref_alt[k2].geom == rr.geom && ref_alt[k2].type == rr.type) prim_ok = 1;
+            if (ref_alt[k2].prim == gprim && ref_alt[k2].type == rr.type &&
+                (mixed_scene || dev_geom == ref_alt[k2].geom)) {
+               prim_ok = 1;
+               if (!mixed_scene) exp_geom = ref_alt[k2].geom;
+            }
          /* A confirmed hit at a distance shared by several primitives may confirm any of them, so the candidate count
           * is allowed to include the other tied primitives walked before it. */
          int cand_ok = rr.candidates == gcand || (rr.hit && confirm && ref_nalt > 1 &&
