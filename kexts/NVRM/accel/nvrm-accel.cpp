@@ -1628,10 +1628,14 @@ static NVVidMemory *nvres_vidmem(IOAccelResource2 *r)
 bool NVResource::addToAperture()
 {
     NVVidMemory *m = nvres_vidmem(this);
+    // A GPU-only surface (phys 0, handle-backed VRAM) is still a valid vidmem resource here: the family's normal
+    // path already gets nullptr from getApertureMemoryDescriptor while the aperture gate is closed (debug.nvaccelfb=1).
+    // Returning true preserves that behaviour without pretending a BAR1 physical address exists.
     if (fApLogged < 4) { fApLogged++;
-        ALOG("NVResource::addToAperture -> true (vidmem %p phys 0x%llx %llu bytes, already in BAR1)",
-             m, m ? m->fPhys : 0ull, m ? m->fBytes : 0ull); }
-    return m && m->fPhys && m->fBytes;
+        ALOG("NVResource::addToAperture -> true (vidmem %p phys 0x%llx %llu bytes, %s)",
+             m, m ? m->fPhys : 0ull, m ? m->fBytes : 0ull,
+             (m && m->fPhys) ? "already in BAR1" : "GPU-only VRAM, no persistent BAR1 mapping"); }
+    return m && m->fBytes;
 }
 
 void NVResource::removeFromAperture() { }
@@ -1710,7 +1714,7 @@ bool NVVidMemory::allocPhysical()
     r.version = NVRM_VRAM_ABI_VERSION;
     r.size    = want;
     IOReturn ret = owner->askFramebufferForVram(&r, true);
-    if (ret != kIOReturnSuccess || !r.handle || !r.phys) {
+    if (ret != kIOReturnSuccess || !r.handle || !r.actualSize) {
         // A full BAR1 window refuses every frame (~100/s on a 256 MB BAR1, a third of everything the machine logs:
         // #387). Same throttle as the framebuffer's nvAllocVram: the first eight, then every 256th with the count;
         // debug.nvaccel_vm_refused keeps the exact total.
@@ -1729,8 +1733,9 @@ bool NVVidMemory::allocPhysical()
     fRmHandle = r.handle; fKva = r.kva; fPhys = r.phys; fBytes = r.actualSize; fAllocationCookie = r.allocationCookie;
     OSAddAtomic64(1, &gCntVmAlloc); OSAddAtomic64((SInt64)fBytes, &gCntVmAllocBytes);
     *(volatile unsigned long long *)((unsigned char *)this + kNvVidMemPhysOff) = fPhys;
-    ALOGV("NVVidMemory::allocPhysical(%p): %llu bytes of REAL VRAM -- phys 0x%llx kva %p [BAR1 %llu]",
-         this, fBytes, fPhys, fKva, r.mappedTotal);
+    ALOGV("NVVidMemory::allocPhysical(%p): %llu bytes of REAL VRAM -- %s phys 0x%llx kva %p [BAR1 mapped %llu]",
+         this, fBytes, fPhys ? "BAR1-backed" : "GPU-only (handle backed, no persistent BAR1 map)",
+         fPhys, fKva, r.mappedTotal);
     return true;
 }
 
@@ -1829,6 +1834,20 @@ static SInt64 gCntHyFrames, gCntHyWords, gCntHyWordsSkipped, gCntHyFlips, gCntHy
 static int gHyAsync = 1;
 static SInt64 gCntHyAsync, gCntHyAsyncDrop;
 static int gHyAsyncWaitMaxUs;
+// Level 4 DMA per-stage timing (diagnostic only): wait_render / lookup+acquire / copy / present / whole frame.
+static SInt64 gCntHyDmaTries;
+static SInt64 gHyDmaWaitTotalUs, gHyDmaWaitMaxUs, gHyDmaWaitLastUs;
+static SInt64 gHyDmaLookupTotalUs, gHyDmaLookupMaxUs, gHyDmaLookupLastUs;
+static SInt64 gHyDmaAcquireTotalUs, gHyDmaAcquireMaxUs, gHyDmaAcquireLastUs;
+static SInt64 gHyDmaCopyTotalUs, gHyDmaCopyMaxUs, gHyDmaCopyLastUs;
+static SInt64 gHyDmaPresentTotalUs, gHyDmaPresentMaxUs, gHyDmaPresentLastUs;
+static SInt64 gHyDmaFrameTotalUs, gHyDmaFrameMaxUs, gHyDmaFrameLastUs;
+static int gHyDmaAsync = 1;   // debug.nvaccel_hybrid_dma_async: 1 = submit CE copy, release family lock, wait outside
+static SInt64 gCntHyDmaAsync;
+// Level 4 miss/fallback attribution: why frames that enter the staged path do not reach an async CE copy.
+static SInt64 gCntHyDmaMissRender, gCntHyDmaMissLock, gCntHyDmaMissFmt, gCntHyDmaMissSize;
+static SInt64 gCntHyDmaMissNotVram, gCntHyDmaMissDmaLen, gCntHyDmaMissOther;
+static SInt64 gCntHyDmaAcquireFail, gCntHyDmaBeginFail, gCntHyDmaSync, gCntHyDmaPresentFail;
 #define NVIOP_LOG_MAX 40
 static unsigned gIopLogs = 0;
 static SInt32 gIopK6Logs;
@@ -2195,6 +2214,40 @@ NVACCEL_CNT(nmhybrid_async_frames,   gCntHyAsync,        "hybrid: frames complet
 NVACCEL_CNT(nmhybrid_async_drop,     gCntHyAsyncDrop,    "hybrid: queued frames replaced by a newer one before the worker reached them");
 SYSCTL_INT(_debug, OID_AUTO, nmhybrid_async_wait_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gHyAsyncWaitMaxUs, 0,
            "hybrid: longest WindowServer wait for the previous async transaction, us");
+// Level 4 DMA stage timing (all in microseconds; average = total / nmhybrid_dma_tries).
+NVACCEL_CNT(nmhybrid_dma_tries, gCntHyDmaTries, "hybrid: level-4 DMA frames that entered the staged frame path");
+SYSCTL_QUAD(_debug, OID_AUTO, nmhybrid_dma_wait_last_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHyDmaWaitLastUs, "DMA wait_render last us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmhybrid_dma_wait_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHyDmaWaitMaxUs, "DMA wait_render max us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmhybrid_dma_wait_total_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHyDmaWaitTotalUs, "DMA wait_render total us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmhybrid_dma_lookup_last_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHyDmaLookupLastUs, "DMA lock/lookup last us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmhybrid_dma_lookup_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHyDmaLookupMaxUs, "DMA lock/lookup max us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmhybrid_dma_lookup_total_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHyDmaLookupTotalUs, "DMA lock/lookup total us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmhybrid_dma_acquire_last_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHyDmaAcquireLastUs, "DMA acquire last us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmhybrid_dma_acquire_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHyDmaAcquireMaxUs, "DMA acquire max us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmhybrid_dma_acquire_total_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHyDmaAcquireTotalUs, "DMA acquire total us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmhybrid_dma_copy_last_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHyDmaCopyLastUs, "DMA ce_copy wall last us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmhybrid_dma_copy_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHyDmaCopyMaxUs, "DMA ce_copy wall max us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmhybrid_dma_copy_total_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHyDmaCopyTotalUs, "DMA ce_copy wall total us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmhybrid_dma_present_last_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHyDmaPresentLastUs, "DMA present last us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmhybrid_dma_present_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHyDmaPresentMaxUs, "DMA present max us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmhybrid_dma_present_total_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHyDmaPresentTotalUs, "DMA present total us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmhybrid_dma_frame_last_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHyDmaFrameLastUs, "DMA whole-frame last us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmhybrid_dma_frame_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHyDmaFrameMaxUs, "DMA whole-frame max us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmhybrid_dma_frame_total_us, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHyDmaFrameTotalUs, "DMA whole-frame total us");
+SYSCTL_INT(_debug, OID_AUTO, nmhybrid_dma_async, CTLFLAG_RW | CTLFLAG_LOCKED, &gHyDmaAsync, 0,
+           "hybrid: 1 = level-4 copy submits asynchronously and waits without the accelerator/RM locks, 0 = old synchronous copy");
+NVACCEL_CNT(nmhybrid_dma_async_frames, gCntHyDmaAsync, "hybrid: level-4 DMA frames copied with the lock-free async CE wait");
+NVACCEL_CNT(nmhybrid_dma_miss_render, gCntHyDmaMissRender, "hybrid: level-4 frames skipped because the surface was not ready yet");
+NVACCEL_CNT(nmhybrid_dma_miss_lock, gCntHyDmaMissLock, "hybrid: level-4 frames skipped because the accelerator family lock was busy");
+NVACCEL_CNT(nmhybrid_dma_miss_fmt, gCntHyDmaMissFmt, "hybrid: level-4 frames skipped because the surface is not 8-bit BGRA");
+NVACCEL_CNT(nmhybrid_dma_miss_size, gCntHyDmaMissSize, "hybrid: level-4 frames skipped because the surface does not match scan-out size/pitch");
+NVACCEL_CNT(nmhybrid_dma_miss_notvram, gCntHyDmaMissNotVram, "hybrid: level-4 frames skipped because the newest pixels are already in system memory");
+NVACCEL_CNT(nmhybrid_dma_miss_dmalen, gCntHyDmaMissDmaLen, "hybrid: level-4 frames skipped because the surface is longer than its GPU memory or panel buffer");
+NVACCEL_CNT(nmhybrid_dma_miss_other, gCntHyDmaMissOther, "hybrid: level-4 frames skipped for another lock/lookup refusal");
+NVACCEL_CNT(nmhybrid_dma_acquire_fail, gCntHyDmaAcquireFail, "hybrid: level-4 frames skipped because no panel buffer could be acquired");
+NVACCEL_CNT(nmhybrid_dma_begin_fail, gCntHyDmaBeginFail, "hybrid: level-4 frames whose async CE begin failed and fell back to sync copy");
+NVACCEL_CNT(nmhybrid_dma_sync, gCntHyDmaSync, "hybrid: level-4 frames that took the synchronous CE copy path");
+NVACCEL_CNT(nmhybrid_dma_present_fail, gCntHyDmaPresentFail, "hybrid: level-4 frames whose panel flip failed after the copy");
 NVACCEL_CNT(nvaccel_iop_flip_unwritten, gCntIopUnwritten,     "copied because the family marked VRAM newest on a copy the plugin never wrote");
 NVACCEL_CNT(nvaccel_iop_copy_unwritten, gCntIopCopyUnwritten, "copied frames that skipped the page-off because the plugin never wrote the VRAM copy");
 // The two decisions the display pipe makes from the family's validity bits, kept as pure functions so they can be
@@ -2480,6 +2533,20 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nmhybrid_import_fail);
     sysctl_register_oid(&sysctl__debug_nmhybrid_async);       sysctl_register_oid(&sysctl__debug_nmhybrid_async_frames);
     sysctl_register_oid(&sysctl__debug_nmhybrid_async_drop);  sysctl_register_oid(&sysctl__debug_nmhybrid_async_wait_max_us);
+    sysctl_register_oid(&sysctl__debug_nmhybrid_dma_tries);
+    sysctl_register_oid(&sysctl__debug_nmhybrid_dma_async); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_async_frames);
+    sysctl_register_oid(&sysctl__debug_nmhybrid_dma_miss_render); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_miss_lock);
+    sysctl_register_oid(&sysctl__debug_nmhybrid_dma_miss_fmt); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_miss_size);
+    sysctl_register_oid(&sysctl__debug_nmhybrid_dma_miss_notvram); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_miss_dmalen);
+    sysctl_register_oid(&sysctl__debug_nmhybrid_dma_miss_other); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_acquire_fail);
+    sysctl_register_oid(&sysctl__debug_nmhybrid_dma_begin_fail); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_sync);
+    sysctl_register_oid(&sysctl__debug_nmhybrid_dma_present_fail);
+    sysctl_register_oid(&sysctl__debug_nmhybrid_dma_wait_last_us); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_wait_max_us); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_wait_total_us);
+    sysctl_register_oid(&sysctl__debug_nmhybrid_dma_lookup_last_us); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_lookup_max_us); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_lookup_total_us);
+    sysctl_register_oid(&sysctl__debug_nmhybrid_dma_acquire_last_us); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_acquire_max_us); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_acquire_total_us);
+    sysctl_register_oid(&sysctl__debug_nmhybrid_dma_copy_last_us); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_copy_max_us); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_copy_total_us);
+    sysctl_register_oid(&sysctl__debug_nmhybrid_dma_present_last_us); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_present_max_us); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_present_total_us);
+    sysctl_register_oid(&sysctl__debug_nmhybrid_dma_frame_last_us); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_frame_max_us); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_frame_total_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h4);      sysctl_register_oid(&sysctl__debug_nvaccel_igpu);
     sysctl_register_oid(&sysctl__debug_nvaccel_heads_published); sysctl_register_oid(&sysctl__debug_nvaccel_heads_registered);
     sysctl_register_oid(&sysctl__debug_nvaccel_heads_piped);
@@ -2698,8 +2765,10 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
     const volatile unsigned short *valid = *(unsigned short *volatile const *)(r + kNvResValid);
     const unsigned long long want = *(const volatile unsigned long long *)((const unsigned char *)vm + 0x40);
     if (vm->fScanout || r[kNvResType] != 0xc0 || (flags & 0x8000) || !valid || plane > 15 ||
-        !want || vm->fParkBytes < want || !vm->fParkPhys || !vm->fParkKva)
+        !want || vm->fParkBytes < want)
         return true;  // Preserve the original refusal and CPU-copy fallback.
+    // GPU-only parked backing has fParkPhys == 0 and fParkKva == null; it is still the same VRAM handle the plugin
+    // draws into, so wire() must restore it here instead of refusing the dirty mark and forcing a CPU copy.
     void *const handle = vm->fParkHandle;
     void *const mapping = vm->fParkKva;
     const unsigned long long bytes = vm->fParkBytes, phys = vm->fParkPhys, cookie = vm->fParkCookie;
@@ -3463,12 +3532,30 @@ static void nvAccelHybridHome(IOService *fb, unsigned head)
 struct NVHyDmaCtx {
     NVDisplayPipe *pipe; IOService *fb; IOSurface *s; const OSSymbol *sym; NVResource *res; NVVidMemory *vm; NVRMRmHandles h;
     NMHybridReq q; unsigned long long len; unsigned id; void *cache; NVAccel *accel;
+    int dmaSlot; bool unlocked;   // async CE copy slot, and whether the accelerator family lock was already given back
 };
-static int hyDmaRender(void *c) { NVHyDmaCtx *x = (NVHyDmaCtx *)c; nvSurfWaitReady(x->id); return 0; }
+static inline void hyDmaTime(uint64_t t0, SInt64 *total, SInt64 *max, SInt64 *last)
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    const SInt64 us = (SInt64)(ns / 1000);
+    OSAddAtomic64(us, total);
+    *last = us;
+    if (us > *max) *max = us;
+}
+static int hyDmaRender(void *c) { NVHyDmaCtx *x = (NVHyDmaCtx *)c; const uint64_t t0 = mach_absolute_time(); const bool ready = nvSurfWaitReady(x->id); if (!ready) OSAddAtomic64(1, &gCntHyDmaMissRender); hyDmaTime(t0, &gHyDmaWaitTotalUs, &gHyDmaWaitMaxUs, &gHyDmaWaitLastUs); return 0; }
 static int hyDmaLockLookup(void *c)
 {
+    const uint64_t t0 = mach_absolute_time();
     NVHyDmaCtx *x = (NVHyDmaCtx *)c;
-    if (!nvFamLock(x->accel, true)) return -1;
+    // The family lock is held briefly by WindowServer's surface marks and submits; retry instead of
+    // dropping this frame to Level 2 on the first try. This runs on the detached hybrid worker, not on
+    // the display flip path; 64 x 4 us bounds the wait at about 256 us, which covers bursts of submits
+    // while the async surface copies keep WindowServer's main thread busy, and still falls back before
+    // a frame deadline if the lock is really held.
+    bool locked = nvFamLock(x->accel, true);
+    for (unsigned i = 0; !locked && i < 64; i++) { IODelay(4); locked = nvFamLock(x->accel, true); }
+    if (!locked) { OSAddAtomic64(1, &gCntHyDmaMissLock); hyDmaTime(t0, &gHyDmaLookupTotalUs, &gHyDmaLookupMaxUs, &gHyDmaLookupLastUs); return -1; }
     x->cache = _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej((void *)x->accel, (void *)x->s, 0);
     OSObject *ctx = x->cache ? *(OSObject *volatile *)((unsigned char *)x->cache + 0x20) : nullptr;
     x->res = OSDynamicCast(NVResource, ctx);
@@ -3480,46 +3567,94 @@ static int hyDmaLockLookup(void *c)
         ? nmh_dma_eligible(gNmHybrid, 1, x->s->getPixelFormat(), (unsigned)x->s->getWidth(), (unsigned)x->s->getHeight(), (unsigned)x->s->getBytesPerRow(),
                            sq.width, sq.height, sq.pitch, x->vm->fBytes, (unsigned long long)sq.pitch * sq.height)
         : NMH_E_NOTVRAM;
-    if (why == NMH_OK) return 0;
+    if (why == NMH_OK) { hyDmaTime(t0, &gHyDmaLookupTotalUs, &gHyDmaLookupMaxUs, &gHyDmaLookupLastUs); return 0; }
+    switch (why) {
+        case NMH_E_FMT:     OSAddAtomic64(1, &gCntHyDmaMissFmt); break;
+        case NMH_E_SIZE:    OSAddAtomic64(1, &gCntHyDmaMissSize); break;
+        case NMH_E_NOTVRAM: OSAddAtomic64(1, &gCntHyDmaMissNotVram); break;
+        case NMH_E_DMALEN:  OSAddAtomic64(1, &gCntHyDmaMissDmaLen); break;
+        default:            OSAddAtomic64(1, &gCntHyDmaMissOther); break;
+    }
     if (x->cache) { ((OSObject *)x->cache)->release(); x->cache = nullptr; }
     nvFamUnlock(x->accel);
+    hyDmaTime(t0, &gHyDmaLookupTotalUs, &gHyDmaLookupMaxUs, &gHyDmaLookupLastUs);
     return -1;
 }
 static void hyDmaUnlock(void *c)
 {
     NVHyDmaCtx *x = (NVHyDmaCtx *)c;
+    if (x->unlocked) return;
+    x->unlocked = true;
     if (x->cache) { ((OSObject *)x->cache)->release(); x->cache = nullptr; }
     nvFamUnlock(x->accel);
 }
 static int hyDmaAcquire(void *c, int *idx)
 {
+    const uint64_t t0 = mach_absolute_time();
     NVHyDmaCtx *x = (NVHyDmaCtx *)c;
     nvSVZero(&x->q, sizeof x->q);
     x->q.version = NMH_ABI_VERSION; x->q.op = NMH_OP_ACQUIRE; x->q.flags = NMH_REQ_DEVICE_WRITES;
     IOReturn rr = x->fb->callPlatformFunction(x->sym, false, &x->q, nullptr, nullptr, nullptr);
-    if (rr != kIOReturnSuccess || !x->q.pages || !x->q.npages || (unsigned long long)x->q.npages * 4096 < x->len) return -1;
-    *idx = x->q.slot;
-    return 0;
+    const int ok = (rr == kIOReturnSuccess && x->q.pages && x->q.npages && (unsigned long long)x->q.npages * 4096 >= x->len);
+    if (ok) *idx = x->q.slot; else OSAddAtomic64(1, &gCntHyDmaAcquireFail);
+    hyDmaTime(t0, &gHyDmaAcquireTotalUs, &gHyDmaAcquireMaxUs, &gHyDmaAcquireLastUs);
+    return ok ? 0 : -1;
 }
 static int hyDmaCopy(void *c, int idx)
 {
+    const uint64_t t0 = mach_absolute_time();
     NVHyDmaCtx *x = (NVHyDmaCtx *)c; (void)idx;
     struct NVRMSurfPageoff p; nvSVZero(&p, sizeof p);
     p.version = NVRM_SS_RM_VERSION; p.status = NVRM_SS_OFF; p.kapiDevice = x->h.kapiDevice; p.kapiMemory = x->vm->fRmHandle;
     p.pages = x->q.pages; p.pageCount = (x->len + 4095) >> 12; p.length = x->len;
     IOService *nvrm = nvAccelNVRM(x->pipe->fAccel);
-    const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_SS_FN_PAGEOFF);
-    if (nvrm && sym) nvrm->callPlatformFunction(sym, false, &p, nullptr, nullptr, nullptr);
-    if (sym) sym->release();
-    if (p.status == 0) return 0;
-    if (p.status == 0x65u) { OSAddAtomic64(1, &gCntHyDmaTimeout); return 2; }
-    return 1;
+    // One cached symbol for the life of the driver: the page-off runs for every displayed frame, and creating and
+    // releasing the symbol each time was per-frame allocation work on the display worker.
+    static const OSSymbol *sym;
+    if (!sym) sym = OSSymbol::withCStringNoCopy(NVRM_SS_FN_PAGEOFF);
+    int rc = 1;
+    if (!nvrm || !sym) return 1;
+    bool async = false;
+    if (gHyDmaAsync) {
+        p.op = NVRM_SS_PAGEOFF_BEGIN;
+        nvrm->callPlatformFunction(sym, false, &p, nullptr, nullptr, nullptr);
+        if (p.status == 0) {
+            async = true;
+            x->dmaSlot = (int)p.slot;
+            // The DMA is queued: give the accelerator family lock back now, so WindowServer's GPU work runs while the
+            // copy engine fills the panel buffer instead of queueing behind a 1 ms page-off.
+            hyDmaUnlock(x);
+            struct NVRMSurfPageoff w; nvSVZero(&w, sizeof w);
+            w.version = NVRM_SS_RM_VERSION; w.op = NVRM_SS_PAGEOFF_WAIT; w.slot = p.slot;
+            nvrm->callPlatformFunction(sym, false, &w, nullptr, nullptr, nullptr);
+            if (w.status == 0) { rc = 0; OSAddAtomic64(1, &gCntHyDmaAsync); }
+            else if (w.status == 0x65u || w.status == 60u) rc = 2;
+            else rc = 1;
+            x->dmaSlot = -1;
+        } else {
+            if (OSAddAtomic64(1, &gCntHyDmaBeginFail) == 0)
+                ALOG("hybrid: async page-off begin failed (status 0x%x), falling back to sync CE copy", (unsigned)p.status);
+        }
+    }
+    if (!async) {
+        OSAddAtomic64(1, &gCntHyDmaSync);
+        p.op = NVRM_SS_PAGEOFF_SYNC;
+        nvrm->callPlatformFunction(sym, false, &p, nullptr, nullptr, nullptr);
+        rc = p.status == 0 ? 0 : (p.status == 0x65u || p.status == 60u ? 2 : 1);
+    }
+    if (rc == 2) OSAddAtomic64(1, &gCntHyDmaTimeout);
+    hyDmaTime(t0, &gHyDmaCopyTotalUs, &gHyDmaCopyMaxUs, &gHyDmaCopyLastUs);
+    return rc;
 }
 static int hyDmaPresent(void *c, int idx)
 {
+    const uint64_t t0 = mach_absolute_time();
     NVHyDmaCtx *x = (NVHyDmaCtx *)c;
     x->q.op = NMH_OP_PRESENT; x->q.slot = idx;
-    return x->fb->callPlatformFunction(x->sym, false, &x->q, nullptr, nullptr, nullptr) == kIOReturnSuccess ? 0 : -1;
+    const int rc = x->fb->callPlatformFunction(x->sym, false, &x->q, nullptr, nullptr, nullptr) == kIOReturnSuccess ? 0 : -1;
+    if (rc) OSAddAtomic64(1, &gCntHyDmaPresentFail);
+    hyDmaTime(t0, &gHyDmaPresentTotalUs, &gHyDmaPresentMaxUs, &gHyDmaPresentLastUs);
+    return rc;
 }
 static void hyDmaAbort(void *c, int idx)
 {
@@ -3539,11 +3674,15 @@ static bool nvAccelHybridDma(NVDisplayPipe *pipe, IOService *fb, unsigned head, 
     x.len = (unsigned long long)s->getBytesPerRow() * s->getHeight();
     x.accel = NVAccel::resolve(pipe->fAccel);
     if (!x.accel || !nvSVPend(x.id, 2, nullptr)) return false;           // the newest pixels are not only in the GPU's memory: level 3
-    x.sym = OSSymbol::withCStringNoCopy(NMH_FN_IMPORT);
+    static const OSSymbol *importSym;
+    if (!importSym) importSym = OSSymbol::withCStringNoCopy(NMH_FN_IMPORT);
+    x.sym = importSym;
     if (!x.sym) return false;
     struct nmh_dma_ops ops = { &x, hyDmaRender, hyDmaLockLookup, hyDmaUnlock, hyDmaAcquire, hyDmaCopy, hyDmaPresent, hyDmaAbort, hyDmaQuarantine };
+    const uint64_t tFrame = mach_absolute_time();
+    OSAddAtomic64(1, &gCntHyDmaTries);
     const int rc = nmh_dma_frame(&ops);
-    x.sym->release();
+    hyDmaTime(tFrame, &gHyDmaFrameTotalUs, &gHyDmaFrameMaxUs, &gHyDmaFrameLastUs);
     const bool done = rc == NMH_DMA_DONE;
     if (!done && rc != NMH_DMA_NOT_ELIGIBLE && gHyFailLogs < 8) { gHyFailLogs++; ALOG("hybrid: fallback to copy: copy-engine frame not shown (step result %d)", rc); }
     if (done) {

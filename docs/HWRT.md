@@ -1,19 +1,14 @@
 # Ray queries on the RT cores
 
-Status in 2.9: written, tested offline, **off by default**. Software traversal on the shader cores is what runs until the
-measurements at the end of this document pass on a card.
+Status in 3.4.8: **enabled by default on SM75 devices with RT cores** (TU102/TU104/TU106; TU116/TU117 have no RT core and
+stay on the software path). Non-SM75 devices also keep software traversal. Both the acceleration-structure builder and the
+NIR lowering call the same `nvk_hwrt_query_enabled(pdev)` predicate, so structures and shaders always agree.
 
-What is proven and what is not: the lowering's algorithm (flags, candidates, boxes) is checked against a brute-force reference
-on the CPU; the machine code of the query and of the lowering is checked on the CPU; the encode pass compiles and its index
-mapping is checked by a C port. **The node and leaf contents the encoder writes (layout generation 1) have never been run on a
-card**: the header rows R01..R13 are measured, the rest are our own rule. A structure the card cannot read faults the GPU
-channel, so the first run follows the P0 ladder below and nothing else turns the switch on.
-
-- `NVK_HWRT_QUERY=1` in the process environment (or in the user's block of `nvrm610.conf`) switches the hardware part on for
-  that process: acceleration structures then carry a second part for the RT cores, and ray queries use it.
-- `NVMTL_HWRT=1` does the same for the Cyberpunk 2077 profile only (`plugin/nvmtl_app_profile.h`). A user's own
+- `NVK_HWRT_QUERY=0` in the process environment (or in the user's block of `nvrm610.conf`) forces the software path.
+- `NVK_HWRT_QUERY=1` (or any non-empty value not starting with `0`) forces the hardware part on, including for testing on
+  other chips.
+- `NVMTL_HWRT=1` selects the hardware path for the Cyberpunk 2077 profile only (`plugin/nvmtl_app_profile.h`). A user's own
   `NVK_HWRT_QUERY` always wins.
-- Unset, nothing in the build or the shaders changes: the software structure and the software walk are what they were.
 
 ## What the RT cores answer
 
@@ -114,6 +109,9 @@ generation it does not know, so replacing a provisional row never leaves two lay
 | R33 | fast-build (`PREFER_FAST_BUILD`, 0x8): word 0 stays `0x00100003`, root moves to `0x200`, geometry section to `0x280` (1 tri) / `0x580` (96), total falls to 768 / 5504 B; `0x58` is still the completion-node count (1 / 5) | MEASURED (dump) | `blas_1tri_fastbuild`, `blas_96tri_fastbuild` |
 | R34 | update (`ALLOW_UPDATE`, 0x1): word 0 is `0x00120003`; initial and updated buffers share the word, root moves (1 tri `0x480`, 96 tri `0x580`) and sizes grow over the fast-trace build (2944/8832 B) | MEASURED (dump) | `dump_state/blas_*_update*` |
 | R35 | geometry flags: non-opaque triangle leaves set bit 31 of the slot meta word (`word1 = 0x81ffff00` for one triangle vs `0x01ffff00` for opaque) | MEASURED (dump) | `blas_1tri_nonopaque`, `blas_96tri_nonopaque` |
+| R36 | top-level instance leaf BLAS root pointer is the BLAS address plus the completion-root offset stored at BLAS header `0x20` (not a fixed `+0x80`); a fake BLAS holding a vendor `blas_1tri` dump hits through a TLAS built by the encoder | MEASURED (probe) | `fake_aabb_probe` with vendor `blas_1tri`: candidate triangle, t=1, bary=0.2/0.2; TLAS encoder reads the root offset from the BLAS hardware header |
+| R37 | SM75 TTU does not deliver candidates from vendor AABB completions (mode `0x00`): a TLAS over a fake BLAS containing vendor `blas_1aabb`/`blas_16aabb` (relocated root `0x400`, software bounds and appendix table filled) misses every probe ray, while the same harness against `blas_1tri` hits; patching the AABB root mode to `0x40` faults on the vendor leaf pointer, proving TLAS->BLAS root traversal occurs | MEASURED (negative, probe) | `fake_aabb_probe`; mode high-nibble sweep only `0x40..0x70` dereference and none hits, direct BLAS-root queries and single-bit TLAS instance/word3/request-tag sweeps do not hit, and vendor leaf meta/box edits do not hit |
+| R38 | fast-build triangle geometry is a sequence of 128 B blocks: three 36 B raw triangles (nine fp32 verbatim each) at +0/+36/+72, then a 20 B footer at +0x6c with word0 = 0, words 1..3 = primitive id of slots 2, 1, 0 tagged `0x80000000` (0 = empty slot), word4 = `(valid - 1) << 20`; header `0x68`/`0x6c` equal the block count (`1`/`32` for 1/96 triangles, vs 36 in the fast-trace build) | MEASURED (dump) | `blas_1tri_fastbuild`, `blas_96tri_fastbuild`; `turing_full_dump_check.py` verifies every slot's 36 bytes against `*_geom0_verts.bin`, the tagged primitive ids, and full 0..N-1 coverage |
 
 Generation 1 writes, for the rows it has no measurement for: 2-child nodes of 128 bytes in the layout of
 `nvk_hwrt_layout.h`, triangle leaves of 64 bytes holding the nine floats verbatim, and a top level of 128-byte instance
@@ -399,17 +397,25 @@ The real missing pieces and their exact code causes:
    the table from the first primitive of each sub-geometry; the lowering adds `primitive_base` to `prim` and returns
    `logical_geometry`. This is host-testable in `hwrt_ref.c` before any card run; the 16-bit hardware geometry field
    still caps the number of sub-geometries at 65536.
-2. **Hardware AABB/OMM.** The full Turing capture now contains 1/16-AABB and 1/16-OMM structures (see below);
-   the AABB completion mode (`0x00`), leaf meta (`0x41`), child links and quantised-box encoding are decoded from
-   those dumps (`turing_full_dump_check.py` validates all 16 boxes). Still open is the query side: the current
-   lowering only receives triangle results from the TTU and runs the software box walk (`has_procedural`), so a
-   probe must establish whether the TTU returns a box candidate and in which result field before the encoder and
-   lowering can switch to hardware boxes/OMM.
-3. **Compressed/fast-build variants.** The full Turing capture measures the header/tree differences for fast-build
-   (root 0x200, geometry 0x280/0x580, 768/5504 B), compaction (word0 `0x00110003`, shrink) and update (`0x00120003`);
-   the vendor raw triangle-block packing is still not decoded, and our SM75 encoder still emits its own uncompressed
-   128 B blocks while ignoring the requested mode. All requested mode flags (0/4/7/8) already pass on the card with
-   that layout. Compaction/update are not advertised by NVK for software structures either.
+2. **Hardware AABB/OMM (closed 2026-12-24, card probe).** The full Turing capture contains 1/16-AABB and
+   1/16-OMM structures (see below); the AABB completion mode (`0x00`), leaf meta (`0x41`), child links and
+   quantised-box encoding are decoded from those dumps (`turing_full_dump_check.py` validates all 16 boxes).
+   `fake_aabb_probe` puts the vendor AABB dumps through a TLAS built by the encoder: the same harness hits vendor
+   `blas_1tri` but misses every ray on 1/16-AABB, and forcing the root mode to `0x40` faults on the stale leaf
+   pointer, proving the TTU reaches the root yet does not traverse mode-`0x00` AABB completions. Single-bit
+   TLAS/request edits and direct root queries add no hit (R36/R37), so SM75 keeps the software `has_procedural`
+   box walk for AABB and OMM; no hardware AABB/OMM candidate path exists to implement.
+3. **Compressed/fast-build variants (closed 2026-12-24, dump decode).** The full Turing capture measures the
+   header/tree differences for fast-build (root 0x200, geometry 0x280/0x580, 768/5504 B), compaction (word0
+   `0x00110003`, shrink) and update (`0x00120003`). The vendor fast-build triangle block is now decoded (R38):
+   128 B blocks of three verbatim fp32 triangles plus a 20 B footer carrying tagged primitive ids and
+   `(valid - 1) << 20`, with header `0x68/0x6c` equal to the block count; `turing_full_dump_check.py` verifies
+   every slot against the input vertices. The fast-trace per-triangle compressed payload (R20) remains unmeasured,
+   which is an optimization detail only: our SM75 encoder still emits its own raw 128 B blocks and all requested
+   mode flags (0/4/7/8) already pass on the card. NVK now reports the tight layout size from the compacted-size
+   query (stripping the 256 B allocation tail; serialization uses the same tight size) and the probe exercises
+   compact copy plus command serialization/deserialization round-trips on every scene; update remains a full
+   in-place rebuild because the SM75 leaf layout has no incremental delta format.
 4. **Candidate/any-hit parity probe (implemented and card-verified 2026-12-24; see next section).** The lowering's
    classification is CPU-tested, and the hardware-facing boundary combinations (geometry opaque vs instance force
    flags, cull front/back, flip facing, skip triangles, terminate, CullOpaque/CullNoOpaque, confirm/reject candidates)
@@ -478,8 +484,8 @@ No clock or driver-setting change is required for item 1; it is a pure encoder/l
   without a fault, so the Turing TTU does not read header word 0xd0 during traversal. The driver's mode-1 copy still
   updates 0xd0 for bookkeeping, but traversal correctness no longer depends on it.
 - **Build flags:** `--build-flags 0, 4 (prefer fast trace), 8 (prefer fast build), 7` all pass case A on the hardware
-  path. The SM75 encoder ignores the requested mode and always emits the measured uncompressed layout with header
-  word 1 = 5; these runs confirm the emitted structure is usable under every request, not a vendor fast-build layout.
+  path. Since the fast-build layout below is implemented, flag `0x8` emits the vendor `PREFER_FAST_BUILD` tree; the
+  other modes keep the uncompressed layout with header word 1 = 5.
 - **Vendor dump check:** the first 2026-12-23 archive (7 scenarios) has 96- and 100-primitive builds confirming
   header 0x60/0x70/0x74 and geometry section offsets 0xc00/0xc80 (R08/R11). Its `blas_multigeom` has 2 geometries
   but header 0x58 = 10 and `blas_96tri` has 1 geometry but 0x58 = 11, which disproves the earlier "0x58 is geometry
@@ -509,7 +515,9 @@ binaries checked, 0 failures). The rows R01/R04/R07/R08/R11/R30..R35 record what
   (1 tri 2816->1152 B, 96 tri 7936->4864 B) while keeping the same reachable completion tree.
 - **Fast build:** `PREFER_FAST_BUILD` (0x8) keeps word0 `0x00100003` but moves root to `0x200` and the geometry
   section to `0x280`/`0x580`, shrinking 1 tri 2560->768 B and 96 tri 7680->5504 B; 0x58 is still 1/5 completion
-  nodes. The vendor fast-build triangle block packing itself remains undecoded.
+  nodes. The geometry section is 128 B blocks of three verbatim fp32 triangles plus a 20 B footer with the three
+  tagged primitive ids and `(valid - 1) << 20` (R38); 32 blocks cover 96 triangles exactly, against 36 blocks in the
+  fast-trace build. `turing_full_dump_check.py` checks all 96 slots against the dumped input vertices.
 - **Update:** `ALLOW_UPDATE | PREFER_FAST_TRACE` (0x5) gives word0 `0x00120003` on both initial and updated
   buffers; the updated root moves (`0x480`/`0x580`) and the buffers are 2944/8832 B.
 - **Non-opaque geometry:** bit 31 of the leaf slot meta word is set (`0x81` vs `0x01`), matching the earlier
@@ -519,9 +527,68 @@ The SM75 encoder now writes the header `0x58` as its own completion-node count (
 leaves) and keeps TLAS at 1; rebuilt `libvulkan_nouveau.dylib` and re-ran card cases A/n96/n512/n4096/n8192/big/
 gbig/layers with `NVK_HWRT_QUERY=1` (all PASS, WindowServer stayed up).
 
-Remaining for audit items 2 and 3: a card probe for the TTU's AABB/OMM result delivery (the completion-tree encoding
-is no longer a blocker), and decoding the vendor fast-build/compressed triangle blocks if we want to match their
-build mode instead of emitting our own layout under every flag.
+### SM75 fast-build encoder implementation and slot cursor rule (2026-12-24, card run)
+
+`encode_ttu.comp` now requests the vendor `PREFER_FAST_BUILD` layout when `build_flags & 0x8` is set
+(`nvk_acceleration_structure.c` pushes `build_info->flags`; `nvk_hwrt_encode_args.padding` is now `build_flags`):
+leaf blocks are 128 B holding three verbatim 36 B triangles + the 20 B footer, leaves hold up to 10 slots, and
+internal completion nodes use mode `0x60` with contiguous child slots (`w20 = pslot << 28`,
+`w24 = parent - index`, `w28 = first_child - index`); fast-build leaf completions set `w28 = 1`, header `0x10`
+points at the leaf block section, and `0x68/0x6c/0x74/0x78/0x7c` carry the block count/leaf count/flags.
+
+The hardware slot meta byte decodes as `count = 3 * (meta & 7) + ((meta >> 3) & 3)`. For a slot starting after
+an already consumed triangle cursor `c`, the hardware aligns the start to the containing 3-triangle block
+(`base = c - c % 3`) and extends the cursor to `base + count`; if that does not advance past `c` it tests the
+triangle at `c` without advancing. The encoder therefore stores `count = (start % 3) + slot_triangles` for each
+leaf slot, so every slot starts exactly at `start` and the cursor advances monotonically through the leaf's block
+stream without overlapping prior slots.
+
+Verified on RTX 2070 Super Max-Q with `NVK_HWRT_QUERY=1`: `--build-flags 8` passes A, big, layers, n8, n20, n50,
+n70, n71, n90, n96, n512, n4096, n8192 and gbig (0 of 256 rays differ on all four flag sets for every case);
+default flags 0 also pass the same 14 cases. Host `run_host_tests.sh` and `turing_full_dump_check.py` pass
+(44 binaries, 0 failures).
+
+### SM75 AABB candidate probe: TTU ignores mode-0x00 completions (2026-12-24, card run)
+
+`nvk/hwrt/probe/turing/fake_aabb_probe.c/.comp` builds a TLAS through the encoder over a fake BLAS made of raw vendor
+bytes (no AABB encoder): the vendor file is placed at `hw_offset + 0x100` with the vendor root at `+0x400`, and the
+software header carries the scene bounds plus the appendix geometry table. Results:
+
+- **Control (vendor triangle):** the same harness with `blas_1tri.bin` returns a triangle candidate at t=1,
+  barycentrics 0.2/0.2, confirming the TLAS root read (R36) and result protocol.
+- **Vendor AABB (`blas_1aabb.bin`, `blas_16aabb.bin`):** every ray misses, including rays through the input box,
+  from inside, along +z, from the node origin, and on the diagonal. Changing the root mode byte high nibble sweeps
+  0x00..0xF0: only 0x40..0x70 dereference the node leaf pointer (and fault at the stale vendor pointer), while
+  0x00 never tests the box slots. Direct BLAS-root queries across root-kind high nibbles, single-bit TLAS instance
+  leaf flag/word3 sweeps, request tag single-bit sweeps, leaf meta/quant edits and node `w4/w5` edits all stay misses.
+- **Conclusion for audit item 2:** Turing's TTU does not report procedural AABB candidates from mode-0x00 completion
+  trees; the vendor AABB structure is a compact software-traversal BVH (its header lacks the `0x1000` triangle
+  hardware bit). NVK should keep hardware traversal for triangles and the existing `has_procedural` software box walk
+  for AABB/OMM. No hardware AABB encoder/lowering path is needed for correctness on SM75.
+
+Audit item 3 status: the fast-build triangle block layout is decoded (R38) and checked against the input vertices;
+the fast-trace per-triangle compressed payload (R20 pack bits, exponent word at block +0x7c, primitive tag at +0x78)
+remains unmeasured. NVK still emits its own raw layout under every build flag, now with the triangle leaf packed
+without the unused padding word (48 -> 44 B, lossless; e.g. 97 triangles: 24320 B allocated, 24208 B compacted), already
+smaller than the vendor fast-trace/compact layouts (e.g. 1 triangle: 1024 B allocated, 912 B compacted, vs vendor
+2816 B / 1152 B), so the vendor R20 packing is not needed for memory efficiency. Indirect builds and host-side
+build/copy commands are advertised (`accelerationStructureIndirectBuild=true`, `accelerationStructureHostCommands=true`)
+and card-tested. `MODE_UPDATE` now refits the existing triangle/AABB leaves and box bounds in place (bvh/update.comp,
+up to log-depth box passes) instead of rebuilding the topology; the updated BLAS drops its hardware appendix
+(`hw_offset = 0`) so traversal continues on the refitted software BVH until the next full build. The mixed
+triangle+AABB scene walks the software BVH when any TLAS instance has no hardware part. The command-buffer
+serialization/deserialization path is implemented and card-tested.
+
+## 未关闭问题 / 待办（2026-12-25）
+
+按优先级排列，均已记入任务待办：
+
+- [ ] **软件 BVH >4096 三角形边界漏命中（P0，correctness）**：`NVK_HWRT_QUERY=0`、非 RT 卡，以及 SM75 `MODE_UPDATE` 后回落到软件 BVH 时，n4097+ 的确定性边界射线仍会漏命中；3.4.7 同样可复现。硬件 sub-geometry 拆分已完成，但软件遍历路径未修。
+- [ ] **SM75 AABB/OMM 候选回落软件 BVH（P1）**：TTU 不提供 AABB/OMM 硬件候选，混合三角形+AABB 或 AABB/OMM 场景整场景走软件 BVH，继承上面的 >4096 限制；需要评估混合拆分或硬件候选方案。
+- [ ] **同距离非透明三角形候选丢失（P1，correctness）**：两个非透明三角形交点距离 bit-identical 时，ask-again 循环会丢掉第二个候选。
+- [ ] **MODE_UPDATE 后保持硬件遍历（P1）**：原地 refit 会清掉 hardware appendix（`hw_offset = 0`），直到下一次完整 build 才恢复硬件遍历；期间落到软件 BVH。
+- [ ] **65536 硬件子 geometry 上限（P2，边界）**：16 位硬件 geometry 字段限制每个 BLAS 的硬件子 geometry 总数；需明确超限行为与错误上报，并评估是否可突破。
+- [ ] **厂商 R20 fast-trace 叶子压缩（P2，优化）**：R20 pack bits / exponent word / primitive tag 尚未实现；自有 44 B 叶子已小于厂商布局，仅在确有吞吐或兼容收益时再做。
 
 ## Checks that run without a card
 

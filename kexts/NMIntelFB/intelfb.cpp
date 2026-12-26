@@ -75,6 +75,24 @@ SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_pres_max_us, CTLFLAG_RD | CTLFLAG_LOCKED
             "longest time from a VBL callback to a present, in us");
 SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_pres_total_us, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&gVblToPresTotalUs,
             "sum of VBL-to-present times, in us");
+static unsigned long long gGuardCalls, gGuardSlow, gGuardNearQueries, gGuardNearTrue;
+static unsigned long long gGuardIters, gGuardDelays, gGuardTotalUs, gGuardMaxUs;
+SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_guard_calls, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&gGuardCalls,
+            "SURFLIVE guard loops run after arming a surface");
+SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_guard_slow, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&gGuardSlow,
+            "guard loops that took the 20-iteration near-vblank path");
+SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_guard_near_q, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&gGuardNearQueries,
+            "near-vblank checks performed for a still-pending surface replacement");
+SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_guard_near_true, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&gGuardNearTrue,
+            "near-vblank checks that matched");
+SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_guard_iters, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&gGuardIters,
+            "total SURFLIVE reads performed by guard loops");
+SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_guard_delays, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&gGuardDelays,
+            "10 us IODelay calls spent inside slow guard loops");
+SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_guard_total_us, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&gGuardTotalUs,
+            "sum of slow guard-loop durations, in us");
+SYSCTL_QUAD(_debug, OID_AUTO, nmintelfb_guard_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, (long long *)&gGuardMaxUs,
+            "longest slow guard-loop duration, in us");
 static bool gVblSysctlRegistered = false;
 static void vblRegisterSysctl() {
     if (gVblSysctlRegistered) return;
@@ -87,6 +105,14 @@ static void vblRegisterSysctl() {
     sysctl_register_oid(&sysctl__debug_nmintelfb_pres_us);
     sysctl_register_oid(&sysctl__debug_nmintelfb_pres_max_us);
     sysctl_register_oid(&sysctl__debug_nmintelfb_pres_total_us);
+    sysctl_register_oid(&sysctl__debug_nmintelfb_guard_calls);
+    sysctl_register_oid(&sysctl__debug_nmintelfb_guard_slow);
+    sysctl_register_oid(&sysctl__debug_nmintelfb_guard_near_q);
+    sysctl_register_oid(&sysctl__debug_nmintelfb_guard_near_true);
+    sysctl_register_oid(&sysctl__debug_nmintelfb_guard_iters);
+    sysctl_register_oid(&sysctl__debug_nmintelfb_guard_delays);
+    sysctl_register_oid(&sysctl__debug_nmintelfb_guard_total_us);
+    sysctl_register_oid(&sysctl__debug_nmintelfb_guard_max_us);
 }
 
 // display firmware hand-over: a root helper writes the verified file here (package/nm_dmc_push); debug.nmintelfb_dmc_want names the
@@ -431,6 +457,7 @@ private:
     struct nmh_ring fRing;
     uint32_t fHyPitch = 0, fHyHeight = 0;
     uint32_t fBootModeW = 0, fBootModeH = 0;   // geometry the boot surface was last programmed for
+    uint32_t fHyPlaneW = 0, fHyPlaneH = 0, fHyPlaneStride = 0;   // primary-plane geometry last programmed (owned frames only change PLANE_SURF)
     unsigned fScalerLogs = 0;
     uint64_t fImportPendingAbs = 0;  // first arm of the current import pending streak; 0 = nothing waiting
     [[maybe_unused]] uint32_t fHyFlips = 0;
@@ -444,14 +471,19 @@ private:
     void hybridModeProperties();
     void hybridHome();
     IOReturn hybridImport(NMHybridReq *q);
+    bool hybridNearVblank();
+    void hybridGuardFlip(int oldP, uint32_t oldSurf, uint32_t newSurf, bool preferNew, int *oldLatched, int *newLatched);
     // level 3: buffers this driver owns (nm_hybrid.h, struct nmh_own)
     struct nmh_own fOwn;
     IOBufferMemoryDescriptor *fOwnMd[NMH_OWN_BUFS] = {};
     unsigned long long *fOwnPages[NMH_OWN_BUFS] = {};    // bus address of each page, kept for the copy engine (level 4)
     uint32_t fOwnPageCount = 0;
     bool fOwnReady = false;
+    uint32_t fOwnWarmup = 0;   // 1 = guard the first takeover (hold the firmware surface until an owned frame has content); 2 = holding
+    bool fSurfCleared = false; // stale firmware boot surface zeroed once the owned path is live (home/mode changes show black, not an old progress bar)
     bool ownSetup();
     void ownRelease();
+    bool ownedFrameHasContent(int slot);
     void hybridReleaseImports();
     void hybridClearMapped();
     // sleep and wake (nm_hybrid_resume.h): boot-arg nmhybridresume=1
@@ -1655,6 +1687,7 @@ void NMIntelFB::hybridProgramBootSurface()
     wr(PLANE_SURF(fPipe), fSurf);
     (void)rd(PLANE_SURF(fPipe));
     fBootModeW = fModeW; fBootModeH = fModeH;
+    fHyPlaneW = fModeW; fHyPlaneH = fModeH; fHyPlaneStride = strideReg;
     IFBLOG("hybrid: boot surface %ux%u stride 0x%08x (scaler %s)", fModeW, fModeH, strideReg, scaled ? "on" : "off");
     if (fScalerLogs < 12) {
         fScalerLogs++;
@@ -1668,7 +1701,7 @@ void NMIntelFB::hybridProgramBootSurface()
 
 bool NMIntelFB::hybridResetForMode()
 {
-    if (!fRegs || fPipe < 0 || fPipe > 2) { fHyReady = false; fHyBad = false; fHyImportMapped = false; fHyImportBad = false; fHyPitch = fHyHeight = 0; fBootModeW = fBootModeH = 0; return true; }
+    if (!fRegs || fPipe < 0 || fPipe > 2) { fHyReady = false; fHyBad = false; fHyImportMapped = false; fHyImportBad = false; fHyPitch = fHyHeight = 0; fBootModeW = fBootModeH = 0; fHyPlaneW = fHyPlaneH = fHyPlaneStride = 0; return true; }
     if (fHyReady && (fOwnReady || fRing.live != -1 || fRing.pending != NMH_NONE)) hybridHome();
     if (fOwnReady) {
         if (!nmh_own_may_free(&fOwn)) {
@@ -1680,27 +1713,32 @@ bool NMIntelFB::hybridResetForMode()
     hybridReleaseImports();
     nmh_ring_init(&fRing, 0, 0);
     fImportPendingAbs = 0;
-    fHyReady = false; fHyBad = false; fHyImportMapped = false; fHyImportBad = false; fHyPitch = fHyHeight = 0; fBootModeW = fBootModeH = 0;
+    fHyReady = false; fHyBad = false; fHyImportMapped = false; fHyImportBad = false; fHyPitch = fHyHeight = 0; fBootModeW = fBootModeH = 0; fHyPlaneW = fHyPlaneH = fHyPlaneStride = 0;
     return true;
 }
 
 void NMIntelFB::hybridWriteSurf(uint32_t surf, uint32_t strideReg)
 {
-    if (surf == fSurf) {
-        // the boot surface is always the native panel raster: restore plane size and disable the pipe scaler
-        hybridScaler(false, 0, 0);
+    const bool boot = (surf == fSurf);
+    const uint32_t wantW = boot ? fWidth : fModeW;
+    const uint32_t wantH = boot ? fHeight : fModeH;
+    // Owned/DMA frames all share one geometry: only PLANE_SURF changes per frame. Reprogram the scaler, size and
+    // stride only when the geometry actually changes, instead of rewriting nine MMIO registers on every present.
+    if (fHyPlaneW != wantW || fHyPlaneH != wantH || fHyPlaneStride != strideReg) {
+        if (boot) {
+            // the boot surface is always the native panel raster: restore plane size and disable the pipe scaler
+            hybridScaler(false, 0, 0);
+        } else {
+            const bool scaled = fModeW != fWidth || fModeH != fHeight;
+            hybridScaler(scaled, fModeW, fModeH);
+        }
         wr(PLANE_POS(fPipe), 0);
-        wr(PLANE_SIZE(fPipe), ((fWidth - 1) & 0xFFFFu) | (((fHeight - 1) & 0xFFFFu) << 16));
+        wr(PLANE_SIZE(fPipe), ((wantW - 1) & 0xFFFFu) | (((wantH - 1) & 0xFFFFu) << 16));
         wr(PLANE_STRIDE(fPipe), strideReg);
-        fBootModeW = fWidth; fBootModeH = fHeight;
-    } else {
-        const bool scaled = fModeW != fWidth || fModeH != fHeight;
-        hybridScaler(scaled, fModeW, fModeH);
-        wr(PLANE_POS(fPipe), 0);
-        wr(PLANE_SIZE(fPipe), ((fModeW - 1) & 0xFFFFu) | (((fModeH - 1) & 0xFFFFu) << 16));
-        wr(PLANE_STRIDE(fPipe), strideReg);
-        fBootModeW = fBootModeH = 0;
+        fHyPlaneW = wantW; fHyPlaneH = wantH; fHyPlaneStride = strideReg;
     }
+    if (boot) { fBootModeW = fWidth; fBootModeH = fHeight; }
+    else      { fBootModeW = fBootModeH = 0; }
     wr(PLANE_SURF(fPipe), surf);        // writing the surface register arms the update for the next vertical blank
     (void)rd(PLANE_SURF(fPipe));
     if (fScalerLogs < 12) {
@@ -1792,9 +1830,34 @@ bool NMIntelFB::ownSetup()
     wr(kGfxFlshCntl, 1);
     nmh_own_init(&fOwn);
     fOwnReady = true;
+    // Only the first takeover after boot can receive WindowServer's blank pre-UI frames. Re-arm the drop after a
+    // later mode change would discard a good desktop frame for no reason.
+    fOwnWarmup = fSurfCleared ? 0 : 1;
     IFBLOG("hybrid: %d owned buffers x %llu KiB mapped after the import slots", NMH_OWN_BUFS, (unsigned long long)(fRing.slot_bytes / 1024));
     return true;
 }
+bool NMIntelFB::ownedFrameHasContent(int slot)
+{
+    if (slot < 0 || slot >= NMH_OWN_BUFS) return true;
+    IOBufferMemoryDescriptor *md = fOwnMd[slot];
+    if (!md || !fModeW || !fModeH) return true;
+    const size_t rowBytes = fModeRowBytes;
+    if (rowBytes < (size_t)fModeW * 4 || md->getLength() < rowBytes * fModeH) return true;
+    const uint8_t *base = (const uint8_t *)md->getBytesNoCopy();
+    if (!base) return true;
+    // WindowServer hands over blank black frames for the first few refreshes after takeover (the progress window is
+    // not on screen yet). Skip the top eighth (the cursor corner) and sample the centre every 4 rows / 16 pixels:
+    // any non-zero RGB means the boot UI has actually been drawn into this frame.
+    const uint32_t y0 = fModeH / 8;
+    unsigned nz = 0;
+    for (uint32_t y = y0; y < fModeH; y += 4) {
+        const uint32_t *p = (const uint32_t *)(base + (size_t)y * rowBytes);
+        for (uint32_t x = 0; x < fModeW; x += 16)
+            if ((p[x] & 0x00FFFFFFu) != 0 && ++nz >= 32) return true;
+    }
+    return false;
+}
+
 void NMIntelFB::ownRelease()
 {
     const uint64_t pages = fRing.slot_bytes / NMH_PAGE;
@@ -2113,8 +2176,59 @@ void NMIntelFB::resumeRun()
     ifbStep(rc == NMR_OK || rc == NMR_ALREADY_LIT ? NMH_STEP_RESUME_DONE : NMH_STEP_RESUME_FAILED);
     if (rc == NMR_OK || rc == NMR_ALREADY_LIT) {
         // the plane is on the firmware surface again; import slots and owned buffers must be mapped anew
+        fHyPlaneW = fHyPlaneH = fHyPlaneStride = 0;   // registers may have been reset while asleep
         if (fHyReady) { nmh_ring_init(&fRing, fRing.base, fRing.slot_bytes); fImportPendingAbs = 0; }
         if (fOwnReady) { nmh_own_home(&fOwn); }
+    }
+}
+
+// A SURF write can only race a latch when a vertical blank is about to happen; inside the frame the armed surface
+// cannot change until the next blank, so the present path skips the SURFLIVE guard unless the next blank falls
+// within the guard's own ~210 us lookahead (or the frame timing is not known yet). The old 1 ms window waited 190 us
+// even when the blank was 0.9 ms away and no latch could possibly be observed.
+bool NMIntelFB::hybridNearVblank()
+{
+    gGuardNearQueries++;
+    if (!fLastVblAbs || !fFrameNs) { gGuardNearTrue++; return true; }
+    uint64_t since = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - fLastVblAbs, &since);
+    const uint64_t period = (uint64_t)fFrameNs;
+    const bool near = since < 250000ull || since >= period || period - since <= 250000ull;
+    if (near) gGuardNearTrue++;
+    return near;
+}
+
+// If the old armed surface latched just before the new SURF write it is live now and must stay reserved; if the
+// write replaced it, it will never be scanned and can go back to the free list. A blank racing the write is caught
+// by reading SURFLIVE for a short moment. The two callers disagree only on which surface they test first.
+void NMIntelFB::hybridGuardFlip(int oldP, uint32_t oldSurf, uint32_t newSurf, bool preferNew, int *oldLatched, int *newLatched)
+{
+    const bool slow = oldP != NMH_NONE && hybridNearVblank();
+    const int guard = slow ? 20 : 1;
+    gGuardCalls++;
+    if (slow) gGuardSlow++;
+    uint64_t t0 = 0;
+    if (slow) t0 = mach_absolute_time();
+    int iters = 0;
+    for (int i = 0; i < guard; i++) {
+        iters++;
+        const uint32_t live = rd(PLANE_SURFLIVE(fPipe)) & ~0xFFFu;
+        if (preferNew) {
+            if (live == newSurf) { *newLatched = 1; break; }
+            if (oldP != NMH_NONE && live == oldSurf) { *oldLatched = 1; break; }
+        } else {
+            if (oldP != NMH_NONE && live == oldSurf) { *oldLatched = 1; break; }
+            if (live == newSurf) { *newLatched = 1; break; }
+        }
+        if (i + 1 < guard) { IODelay(10); gGuardDelays++; }
+    }
+    gGuardIters += (unsigned long long)iters;
+    if (slow) {
+        uint64_t dt = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &dt);
+        const uint64_t us = dt / 1000ull;
+        gGuardTotalUs += us;
+        if (us > gGuardMaxUs) gGuardMaxUs = us;
     }
 }
 
@@ -2169,6 +2283,30 @@ IOReturn NMIntelFB::hybridImport(NMHybridReq *q)
         // blank miss it too, so it stayed on screen for two refreshes and a moving window jumped.
         retireOwnedFlip();
         if (fOwn.st[q->slot] != NMH_OB_WRITER) { q->result = NMH_E_BUSY; return kIOReturnBadArgument; }
+        if (fOwnWarmup && fRing.live < 0) {
+            // After the first takeover WindowServer presents blank frames before the progress UI window is on screen.
+            // Arming the plane with one of those turns the old boot image into a black flash, so keep scanning the
+            // firmware surface until a frame actually has pixels, then switch and let the boot surface be cleared.
+            if (!fSurfCleared && !ownedFrameHasContent(q->slot)) {
+                const uint32_t live = rd(PLANE_SURFLIVE(fPipe));
+                nmh_own_abort(&fOwn, q->slot);
+                if (fOwnWarmup != 2) {
+                    fOwnWarmup = 2;
+                    IFBLOG("hybrid: holding boot surface on blank owned frame (slot %d, SURFLIVE 0x%x, fSurf 0x%x)", q->slot, live, fSurf);
+                }
+                return kIOReturnSuccess;
+            }
+            fOwnWarmup = 0;
+            IFBLOG("hybrid: first owned frame has content (slot %d) - taking the plane", q->slot);
+        }
+        if (!fSurfCleared && fSurfMap && ((rd(PLANE_SURFLIVE(fPipe)) & ~0xFFFu) != fSurf)) {
+            // The plane has moved to an owned frame: wipe the frozen firmware boot image so a later home/mode
+            // change cannot flash the old progress bar back. New CPU-fallback frames overwrite it normally.
+            fSurfCleared = true;
+            bzero((void *)fSurfMap->getVirtualAddress(), (size_t)fSurfMap->getLength());
+            __sync_synchronize();
+            IFBLOG("hybrid: cleared stale firmware boot surface");
+        }
         // Timing probe: how long after the last VBL does WindowServer get the frame to the plane? > 6.9 ms misses a refresh.
         if (fLastVblAbs) {
             uint64_t dt = 0; absolutetime_to_nanoseconds(mach_absolute_time() - fLastVblAbs, &dt);
@@ -2196,13 +2334,7 @@ IOReturn NMIntelFB::hybridImport(NMHybridReq *q)
         // write replaced it, it will never be scanned and can go back to the free list. A blank that races the
         // write is caught by reading SURFLIVE for a short moment.
         int oldLatched = 0, newLatched = 0;
-        const int guard = oldP != NMH_NONE ? 20 : 1;
-        for (int i = 0; i < guard; i++) {
-            const uint32_t live = rd(PLANE_SURFLIVE(fPipe)) & ~0xFFFu;
-            if (oldP != NMH_NONE && live == oldSurf) { oldLatched = 1; break; }
-            if (live == newSurf) { newLatched = 1; break; }
-            if (i + 1 < guard) IODelay(10);
-        }
+        hybridGuardFlip(oldP, oldSurf, newSurf, false, &oldLatched, &newLatched);
         if (oldLatched && oldQ >= 0) {
             if (fOwn.live >= 0 && fOwn.live != oldQ) fOwn.st[fOwn.live] = NMH_OB_FREE;
             fOwn.st[oldQ] = NMH_OB_LIVE; fOwn.live = oldQ; fRing.live = oldP;
@@ -2273,13 +2405,7 @@ IOReturn NMIntelFB::hybridImport(NMHybridReq *q)
         // If the old armed surface latched just before this write it is live now and must stay reserved; if the new
         // one latched, the flip is already done. A blank racing the write is caught by reading SURFLIVE for a moment.
         int oldLatched = 0, newLatched = 0;
-        const int guard = oldP != NMH_NONE ? 20 : 1;
-        for (int i = 0; i < guard; i++) {
-            const uint32_t live = rd(PLANE_SURFLIVE(fPipe)) & ~0xFFFu;
-            if (live == newSurf) { newLatched = 1; break; }
-            if (oldP != NMH_NONE && live == oldSurf) { oldLatched = 1; break; }
-            if (i + 1 < guard) IODelay(10);
-        }
+        hybridGuardFlip(oldP, oldSurf, newSurf, true, &oldLatched, &newLatched);
         if (oldLatched) fRing.live = oldP;
         if (newLatched) {
             fRing.live = q->slot; fRing.pending = NMH_NONE; fRing.polls = 0; fImportPendingAbs = 0;

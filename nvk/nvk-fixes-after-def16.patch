@@ -199,3 +199,96 @@
              NVRM_CLOSE(dev->osEvent);
              dev->osEvent = -1;
              dev->hEvent = 0;
+
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
+@@ -97,6 +97,7 @@
+    struct nvkmd_mem base;
+    NvHandle hMemoryPhys;
+    bool isSystemMem;
++   bool deviceReadOnly;   /* OS02 ALLOC_USER_READ_ONLY -> RM marks DEVICE_READ_ONLY; OS46 map must say ACCESS_READ_ONLY */
+    void *hostPtr;   /* b72 host-pointer import: the caller's pages (map returns this, nothing to unmap); NULL otherwise */
+ };
+ 
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
+@@ -78,6 +78,7 @@
+                        NvHandle hMemoryPhys, uint64_t size_B,
+                        enum nvkmd_va_flags va_flags,
+                        uint8_t pte_kind, uint64_t va_align_B,
++                       bool device_read_only,
+                        struct nvkmd_mem **mem_out)
+ {
+    struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(dev->base.pdev);
+@@ -101,6 +102,7 @@
+                   mem_flags, size_B, dev->base.pdev->bind_align_B);
+    mem->hMemoryPhys = hMemoryPhys;
+    mem->isSystemMem = (mem_flags & NVKMD_MEM_GART) != 0;
++   mem->deviceReadOnly = device_read_only;
+ 
+    result = nvkmd_dev_alloc_va(&dev->base, log_obj,
+                                va_flags, pte_kind,
+@@ -308,7 +310,7 @@
+    }
+ 
+    return create_mem_or_close_bo(dev, log_obj, flags, hMemoryPhys, size_B,
+-                                 va_flags, pte_kind, nvbig_va_align_B,
++                                 va_flags, pte_kind, nvbig_va_align_B, false,
+                                  mem_out);
+ }
+ 
+@@ -348,7 +350,7 @@
+ 
+    /* VRAM, generic pte kind: the plugin places a LINEAR image at the surface's bytesPerRow in it */
+    return create_mem_or_close_bo(dev, log_obj, NVKMD_MEM_LOCAL | NVKMD_MEM_VRAM | NVKMD_MEM_SHARED, h, e.size, NVKMD_VA_GART, 0,
+-                                 _dev->pdev->bind_align_B, mem_out);
++                                 _dev->pdev->bind_align_B, false, mem_out);
+ }
+ 
+ /* b72 host-pointer import — the GPU reads and writes the CALLER'S pages (Metal newBufferWithBytesNoCopy). The kext
+@@ -377,17 +379,32 @@
+    drm.fd = pdev->devFd;
+    NV_STATUS st = NV_ERR_INSERT_DUPLICATE_NAME;
+    NvHandle h = 0;
++   NvU32 os02_flags = NVRM_HOST_OS02_FLAGS;
++   bool device_read_only = false;
+    for (int tries = 0; tries < 16 && st == NV_ERR_INSERT_DUPLICATE_NAME; tries++) {
+       h = 0x5eb00000u | (__atomic_add_fetch(&nvrm_host_handle_next, 1, __ATOMIC_RELAXED) & 0xfffffu);
+-      st = nvRmApiAllocMemory(&drm, pdev->hDevice, h, NV01_MEMORY_SYSTEM_OS_DESCRIPTOR, NVRM_HOST_OS02_FLAGS, host_ptr, size_B - 1);
++      st = nvRmApiAllocMemory(&drm, pdev->hDevice, h, NV01_MEMORY_SYSTEM_OS_DESCRIPTOR, os02_flags, host_ptr, size_B - 1);
+    }
++   /* b72: pages the linker mapped read-only fail IOMemoryDescriptor::prepare() for a read-write pin and RM
++    * answers NV_ERR_NOT_SUPPORTED. RM can pin them read-only (OS02 user read-only implies device read-only):
++    * retry once with that attribute; buffers that really need GPU/CPU writes still fail and get copied. */
++   if (st == NV_ERR_NOT_SUPPORTED) {
++      os02_flags |= (1u << 21);   /* NVOS02_FLAGS_ALLOC_USER_READ_ONLY */
++      device_read_only = true;
++      st = NV_ERR_INSERT_DUPLICATE_NAME;
++      for (int tries = 0; tries < 16 && st == NV_ERR_INSERT_DUPLICATE_NAME; tries++) {
++         h = 0x5eb00000u | (__atomic_add_fetch(&nvrm_host_handle_next, 1, __ATOMIC_RELAXED) & 0xfffffu);
++         st = nvRmApiAllocMemory(&drm, pdev->hDevice, h, NV01_MEMORY_SYSTEM_OS_DESCRIPTOR, os02_flags, host_ptr, size_B - 1);
++      }
++   }
+    if (st != NV_OK)
+       return vk_errorf(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE, "NV_ESC_RM_ALLOC_MEMORY(OS descriptor %p, %llu B) -> NV_STATUS %#x",
+                        host_ptr, (unsigned long long)size_B, st);
+    flags &= ~(NVKMD_MEM_LOCAL | NVKMD_MEM_VRAM | NVKMD_MEM_BAR | NVK69_MEM_GPU_CACHED);
+    flags |= NVKMD_MEM_GART | NVKMD_MEM_CAN_MAP;
+    struct nvkmd_mem *mem = NULL;
+-   VkResult r = create_mem_or_close_bo(dev, log_obj, flags, h, size_B, NVKMD_VA_GART, 0 /* pte_kind */, pg, &mem);
++   VkResult r = create_mem_or_close_bo(dev, log_obj, flags, h, size_B, NVKMD_VA_GART, 0 /* pte_kind */, pg,
++                                       device_read_only, &mem);
+    if (r != VK_SUCCESS)
+       return r;   /* create_mem_or_close_bo already freed h, which unpins */
+    nvkmd_nvrm_mem(mem)->hostPtr = host_ptr;
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
+@@ -180,6 +180,8 @@
+ 
+    NvU32 gpuMapFlags = 0;
+    gpuMapFlags |= DRF_DEF(OS46, _FLAGS, _PAGE_KIND, _VIRTUAL);
++   if (mem->deviceReadOnly)
++      gpuMapFlags |= DRF_DEF(OS46, _FLAGS, _ACCESS, _READ_ONLY);
+    if (mem->isSystemMem) {
+       gpuMapFlags |= DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
+    } else {

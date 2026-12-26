@@ -78,7 +78,7 @@ void nvmtl_vk_pipeline_destroy(nvk_pipeline *p);
 typedef struct { void *pool; nvk_buffer stage; } nvk_queue;
 #include "nvmtl_sampler_desc.h"
 typedef struct { void *s; int linear, repeat; float lod_min, lod_max; nvmtl_sampler_desc desc; int full_state; } nvk_sampler;
-typedef struct { void *pool, *set; } nvk_setref;
+typedef struct { void *pool, *set; uint8_t layout; } nvk_setref;   /* layout: 0 = graphics, 1 = GL uniform, 2 = fetch/fcopy (not recycled) */
 typedef struct {
     uint64_t gpu_tick, uptime_ns, uncertainty_ns;
     uint32_t valid_bits;
@@ -128,6 +128,18 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  void *graphics_pipeline, *graphics_layout, *graphics_sets[3];
                  uint32_t graphics_set_count, graphics_offset_count, graphics_offsets[4], gl_uniform_dyn[2];
                  uint32_t gl_uniform_result; /* optional diagnostics for the next recorded draw */
+                 /* cached dynamic state: repeated vkCmdSet* values inside one command buffer are skipped. dyn_valid
+                    starts zero in nvmtl_vk_cmd_begin (memset), so the first value of every state is always emitted. */
+                 uint32_t dyn_valid;
+                 uint32_t dyn_topo_restart, dyn_idx_valid, dyn_idx_type;
+                 float dyn_vp[6], dyn_blend[4], dyn_dbias[3];
+                 int32_t dyn_sc[4]; int dyn_cull;
+                 uint32_t dyn_stref[2];
+                 void *dyn_idx_buf; uint64_t dyn_idx_off;
+                 uint32_t vb_valid;   /* bit i: vb_cache[i] matches the bound vertex buffer */
+                 struct { void *buf; uint64_t off; uint32_t stride; uint8_t dyn; } vb_cache[31];
+                 /* embedded-function fast path: set by NVMTLEmbedded.m; cleared when the app binds its own sampler */
+                 void *emb_fast[2];
                  /* hazard model inputs (nvmtl_hazard.h): writable buffer slots and storage textures per stage, the
                     sampled textures each stage's SPIR-V names; hz_dyn = the open pass began with vkCmdBeginRendering */
                  uint32_t hz_bufw[2]; uint64_t hz_texw[2][2]; uint64_t hz_tmask[2][4]; uint8_t hz_tmask_ok[2];
@@ -449,6 +461,9 @@ int  nvmtl_vk_image_read_region(nvk_queue *q, nvk_image *img, void *dst, size_t 
                                 uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 int  nvmtl_vk_copy_image(nvk_queue *q, nvk_image *src, uint32_t sx, uint32_t sy,
                          nvk_image *dst, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
+int  nvmtl_vk_copy_image_async(nvk_queue *q, nvk_image *src, uint32_t sx, uint32_t sy,
+                               nvk_image *dst, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
+void nvmtl_vk_surface_copy_batch_flush(void);
 int  nvmtl_vk_copy_buffer_to_image(nvk_queue *q, nvk_buffer *b, size_t off, uint32_t row_bytes,
                                    nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 int  nvmtl_vk_copy_image_to_buffer(nvk_queue *q, nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h,

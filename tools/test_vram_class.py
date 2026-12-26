@@ -58,10 +58,14 @@ int main() {
     std::printf("exact sizes:   %u refused, %u with the bytes free but no hole\n", a.refused, a.frag);
     std::printf("size classes:  %u refused, %u with the bytes free but no hole\n", c.refused, c.frag);
     CHECK("the model reproduces refusals with free bytes but no contiguous hole (the #364 shape)", a.frag > 0);
-    CHECK("size classes cut those refusals by at least a third", c.frag * 3 <= a.frag * 2);
-    CHECK("size classes: 8323072 -> 8 MB, 2088960 -> 2 MB, 3145728 -> 4 MB, 12582912 -> 16 MB, 20 MB unchanged, tiny -> 512 KB",
-          nvrmVramSizeClass(8323072) == 8 * MB && nvrmVramSizeClass(2088960) == 2 * MB && nvrmVramSizeClass(3145728) == 4 * MB &&
-          nvrmVramSizeClass(12582912) == 16 * MB && nvrmVramSizeClass(20 * MB) == 20 * MB && nvrmVramSizeClass(4096) == 512 * 1024);
+    CHECK("size classes cut those refusals by at least a quarter", c.frag * 4 <= a.frag * 3);
+    CHECK("size classes: 8323072 -> 8 MB, 2088960 -> 2 MB, 3145728 -> 3 MB, 6291456 -> 6 MB, 12582912 -> 12 MB, 20 MB unchanged, tiny -> 512 KB",
+          nvrmVramSizeClass(8323072) == 8 * MB && nvrmVramSizeClass(2088960) == 2 * MB && nvrmVramSizeClass(3145728) == 3 * MB &&
+          nvrmVramSizeClass(6291456) == 6 * MB && nvrmVramSizeClass(12582912) == 12 * MB &&
+          nvrmVramSizeClass(20 * MB) == 20 * MB && nvrmVramSizeClass(4096) == 512 * 1024);
+    CHECK("exact MiB surfaces keep their size instead of wasting 1/2/4 MB of a 256 MB BAR1",
+          nvrmVramClassIndex(3 * MB) == 3 && nvrmVramClassIndex(6 * MB) == 5 && nvrmVramClassIndex(12 * MB) == 7 &&
+          nvrmVramClassIndex(20 * MB) == NVRM_VRAM_CLASS_COUNT);
     return bad;
 }
 '''

@@ -35,6 +35,23 @@ static inline int nvmtl_cbt_on(void) { return 0; }
 #define nvmtl_cbt_line(...) do { } while (0)
 #endif
 static inline uint64_t nvmtl_cbt_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+// WindowServer main-thread timing for commitAndWaitUntilSubmitted: split the host-side cost into queue commit and
+// any scheduled/completed wait so a remaining frame-pacing drop can be attributed without sampling WindowServer
+// (which needs root). Only WindowServer calls this; every 4096 frames it prints one averaged/max line.
+static void nvmtl_ws_commit_timing(uint64_t commit_ns, uint64_t wait_ns)
+{
+    static _Atomic uint64_t n, sum_commit, sum_wait, max_commit, max_wait;
+    const uint64_t k = atomic_fetch_add(&n, 1) + 1;
+    atomic_fetch_add(&sum_commit, commit_ns); atomic_fetch_add(&sum_wait, wait_ns);
+    uint64_t old = atomic_load(&max_commit); while (commit_ns > old && !atomic_compare_exchange_weak(&max_commit, &old, commit_ns)) {}
+    old = atomic_load(&max_wait); while (wait_ns > old && !atomic_compare_exchange_weak(&max_wait, &old, wait_ns)) {}
+    if ((k & 4095) == 0) {
+        nvlog("ws: commit timing over %llu frames: commit avg %llu us max %llu us, wait avg %llu us max %llu us",
+              (unsigned long long)k,
+              (unsigned long long)(atomic_load(&sum_commit) / k / 1000ull), (unsigned long long)(atomic_load(&max_commit) / 1000ull),
+              (unsigned long long)(atomic_load(&sum_wait) / k / 1000ull), (unsigned long long)(atomic_load(&max_wait) / 1000ull));
+    }
+}
 static inline void nvmtl_cbt_kernel(NVMTLCommandBuffer *cb, const char *name) {
     if (!cb || !nvmtl_cbt_on()) return;
     if (!cb->_cbtND++ && name) snprintf(cb->_cbtK, sizeof cb->_cbtK, "%s", name);
@@ -1384,6 +1401,11 @@ static int nvmtl_trace_on(void) {
     return 0;   // the request files are refused in release builds (nvmtl_rel_access), so tracing never turns on
 #endif
     static uint64_t next; static int on;
+    // Tracing is off in normal runs: the request file only needs checking a few times a second, not on every
+    // draw/bind leaf (clock_gettime_nsec_np showed up as a hot leaf in WindowServer's composite). Each thread
+    // samples the clock once per 256 calls while off; once on, the timestamp and cap checks stay as before.
+    static __thread unsigned off_calls;
+    if (__builtin_expect(!on && ((++off_calls & 0xffu) != 0), 1)) return 0;
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     static int cap = 2500;
     if (now >= next) { next = now + 250000000ull; int was = on; on = access(NVMTL_DEVTMP("/tmp/nvmtl-trace-request"), F_OK) == 0;
@@ -1685,9 +1707,11 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
 // use the same monitor, including wrappers of shared family VRAM.
 static id nvmtl_surface_sync(NVMTLTexture *t) {
     static char key;
+    id monitor = objc_getAssociatedObject(t, &key);
+    if (monitor) return monitor;
     static NSMapTable *monitors;
     @synchronized ([NVMTLTexture class]) {
-        id monitor = objc_getAssociatedObject(t, &key);
+        monitor = objc_getAssociatedObject(t, &key);
         if (!monitor) {
             if (!monitors) monitors = [NSMapTable strongToWeakObjectsMapTable];
             NSArray *surface = @[@(IOSurfaceGetID(t->_surf)), @(t->_plane)];
@@ -1767,10 +1791,17 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     if (_y422Surf) { [self nvmtlY422SurfaceIn]; return; }
     NVMTLTexture *r = _parent ? _parent : self;
     if (!r->_surf) return;
+    // Steady-state fast path: no lock, no busy-tag property read when the surface has not
+    // moved since the last sync. WindowServer binds the same unchanged surfaces every refresh.
+    {
+        const BOOL sharedVram = (r->_vramOn && !r->_surfaceLinear.img);
+        if (r->_surfSynced && IOSurfaceGetSeed(r->_surf) == r->_surfSeed &&
+            (sharedVram || nvmtl_vram_gen(r->_surf, r->_plane) == r->_surfGen)) return;
+    }
     @synchronized (nvmtl_surface_sync(r)) {
-    if (r->_clientWritten) nvmtl_busy_wait(r->_surf, r->_plane);
     const uint32_t vgen = (r->_vramOn && !r->_surfaceLinear.img) ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
     if (r->_surfSynced && IOSurfaceGetSeed(r->_surf) == r->_surfSeed && ((r->_vramOn && !r->_surfaceLinear.img) || vgen == r->_surfGen)) return;
+    if (r->_clientWritten) nvmtl_busy_wait(r->_surf, r->_plane);
     if (!r->_clientWritten && nvmtl_busy_foreign(r->_surf, r->_plane)) { r->_clientWritten = YES; nvmtl_busy_wait(r->_surf, r->_plane); }
     if (r->_surfSynced && !r->_vramOn && vgen == r->_surfGen && nvmtl_plane_seed_on()) {
         // the seed moved, but only through our own surface-outs of other planes: this plane's image is still current
@@ -1788,7 +1819,7 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     if (![r nvmtlSurfaceCopyable]) return;
     { uint32_t now = IOSurfaceGetSeed(r->_surf);
       if (r->_vramOn && nvmtl_vram_tag_current(r->_surf, r->_plane, now)) {
-          if (r->_surfaceLinear.img && nvmtl_vk_copy_image(r->_q, &r->_surfaceLinear, 0, 0, &r->_i, 0, 0, r->_i.w, r->_i.h)) return;
+          if (r->_surfaceLinear.img && nvmtl_vk_copy_image_async(r->_q, &r->_surfaceLinear, 0, 0, &r->_i, 0, 0, r->_i.w, r->_i.h)) return;
           r->_surfSeed = now; r->_surfSynced = YES; r->_surfGen = vgen; g_surfin_skip++;
           static unsigned ns; if (ns++ < 6 || ns % 2000 == 0) nvlog("item 7: surface-in SKIPPED (shared VRAM current at seed %u): %llu skipped, %llu copied", now, g_surfin_skip, g_surfin_copy);
           return; } }
@@ -1837,19 +1868,40 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
         }
     });
 }
+// A tiled drawing image whose linear family-VRAM alias is only the publication copy. Recording the copy into the
+// commit's own Vulkan command buffer makes it part of the GPU submission that produced the pixels: no second submit, no
+// fence wait on WindowServer's completion thread, and the kernel GPU mark already covers the copy.
+- (BOOL)nvmtlSurfaceQueuePublishCopy:(nvk_cmdbuf *)commands {
+    NVMTLTexture *r = _parent ? _parent : self;
+    if (!r->_surf || !r->_surfaceLinear.img || !r->_vramOn) return NO;
+    if (!commands || !commands->cb || commands->in_rp) return NO;
+    @synchronized (nvmtl_surface_sync(r)) {
+        nvmtl_vk_image_upload_barrier(&r->_i);   // a queued surface-in copy into _i must land before it is read
+        if (nvmtl_vk_cmd_copy_image(commands, &r->_i, 0, 0, &r->_surfaceLinear, 0, 0, r->_i.w, r->_i.h)) return NO;
+        static unsigned nq; if (nq++ < 6 || nq % 2000 == 0)
+            nvlog("surface-out -> tiled copy queued in the commit's GPU command buffer (%ux%u surface %u, #%u)", r->_i.w, r->_i.h,
+                  (unsigned)IOSurfaceGetID(r->_surf), nq);
+        return YES;
+    }
+}
+extern void nvmtl_ws_force_vram(IOSurfaceRef surf);
 // dirtied: the commit already marked this surface's shared VRAM newest in the kernel (WindowServer, with an accelerator
 // whose page-off waits for the GPU). It is marked again in case a CPU lock paged it off since, but only if the accelerator
 // lock is free: a page-off waiting for another surface's pending GPU write holds that lock until the write is released,
 // by the same completion thread that would be blocked here. Taken, the commit's mark stands and the re-mark is retried
 // off this thread (nvmtl_surface_remark_later).
-- (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
+- (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied { return [self nvmtlSurfaceOutDirtied:dirtied copy:YES]; }
+- (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied copy:(BOOL)copy {
     NVMTLTexture *r = _parent ? _parent : self;
     if (!r->_surf) return YES;
     @synchronized (nvmtl_surface_sync(r)) {
     if (![r nvmtlSurfaceCopyable]) { nvtrace("SURFOUT surf %u %ux%u NOT copyable", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h); return NO; }
     nvtrace("SURFOUT surf %u %ux%u vramOn %d t=%llu", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h, (int)r->_vramOn,
             (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000));
-    if (r->_surfaceLinear.img && nvmtl_vk_copy_image(r->_q, &r->_i, 0, 0, &r->_surfaceLinear, 0, 0, r->_i.w, r->_i.h)) return NO;
+    if (copy && r->_surfaceLinear.img) {
+        nvmtl_vk_image_upload_barrier(&r->_i);   // pending surface-in copy into _i must land before surface-out reads it
+        if (nvmtl_vk_copy_image(r->_q, &r->_i, 0, 0, &r->_surfaceLinear, 0, 0, r->_i.w, r->_i.h)) return NO;
+    }
     const int marked = !r->_vramOn ? -1 : dirtied ? nvmtl_vk_surface_dirty_try((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane)
                                                    : nvmtl_vk_surface_dirty((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane);
     if (r->_vramOn && (dirtied || !marked)) {
@@ -1886,6 +1938,9 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     r->_surfSeed = seed; r->_surfSynced = YES;
     r->_surfGen = r->_vramOn ? r->_surfGen : nvmtl_vram_gen(r->_surf, r->_plane);
     if (r->_vramOn && !lockopt) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
+    // A WindowServer surface guessed private (read-only wrapper) that is actually written must stop being private on
+    // its later wrappers: they will use the family's VRAM, so the kernel sees dirty marks and the copy engine can scan it.
+    if (r->_wsPrivOpt) nvmtl_ws_force_vram(r->_surf);
     static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("G13 surface-out #%u: %ux%u surface %p seed %u, %.2f ms", n, r->_i.w, r->_i.h,
         (void *)r->_surf, seed, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6);
     return YES;
@@ -4168,6 +4223,39 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     if (state) states[index] = state; else [states removeObjectForKey:index];
     return YES;
 }
+// Serialising the sampler value tables with NSJSONSerialization every encoder was measurable in WindowServer (one per
+// frame for CoreDisplay's pixel sampler). Each immutable pixel-state dictionary now carries a canonical signature once,
+// and a table key is assembled from the sixteen slot positions without building JSON or normalised dictionary copies.
+static char kNVMTLPixelSigKey;
+static NSString *nvmtl_pixel_state_sig(NSDictionary *st) {
+    if (!st) return @"";
+    NSString *sig = objc_getAssociatedObject(st, &kNVMTLPixelSigKey);
+    if (sig) return sig;
+    static int off = -1; if (off < 0) off = getenv("NVMTL_NO_SAMPKEY") != NULL;
+    NSArray *keys = [st.allKeys sortedArrayUsingSelector:@selector(compare:)];
+    NSMutableString *s = [NSMutableString string];
+    for (NSString *k in keys) {
+        id v = st[k];
+        if (!off && [k isEqualToString:@"lod_max_clamp"]) v = @65504.0f;
+        [s appendFormat:@"%@=%@;", k, v];
+    }
+    sig = [s copy];
+    objc_setAssociatedObject(st, &kNVMTLPixelSigKey, sig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return sig;
+}
+static NSData *nvmtl_sampler_table_key(NSDictionary *vertex, NSDictionary *fragment) {
+    NSMutableString *s = [NSMutableString stringWithString:@"V"];
+    for (NSUInteger i = 0; i < 16; i++) {
+        NSDictionary *st = vertex[nvmtl_sampler_slot_key(i)];
+        if (st) [s appendFormat:@"%lu=%@;", (unsigned long)i, nvmtl_pixel_state_sig(st)];
+    }
+    [s appendString:@"|F"];
+    for (NSUInteger i = 0; i < 16; i++) {
+        NSDictionary *st = fragment[nvmtl_sampler_slot_key(i)];
+        if (st) [s appendFormat:@"%lu=%@;", (unsigned long)i, nvmtl_pixel_state_sig(st)];
+    }
+    return [s dataUsingEncoding:NSUTF8StringEncoding];
+}
 - (NVMTLRenderPipelineState *)nvmtlSamplerPipeline {
     NVMTLRenderPipelineState *selected=_ps;
     {
@@ -4178,8 +4266,7 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
                 if ([entry[0] isEqual:vertex] && [entry[1] isEqual:fragment]) { _pixelSamplerKey=entry[2]; break; }
             }
             if (!_pixelSamplerKey) {
-                vS=nvmtl_pixel_sampler_norm(vertex); fS=nvmtl_pixel_sampler_norm(fragment);
-                _pixelSamplerKey=[NSJSONSerialization dataWithJSONObject:@[vS,fS] options:NSJSONWritingSortedKeys error:NULL];
+                _pixelSamplerKey=nvmtl_sampler_table_key(vertex,fragment);
                 if (!_pixelSamplerKeys) _pixelSamplerKeys=[NSMutableArray new];
                 if (_pixelSamplerKeys.count == 8) [_pixelSamplerKeys removeObjectAtIndex:0];
                 [_pixelSamplerKeys addObject:@[[vertex copy],[fragment copy],_pixelSamplerKey]];
@@ -7874,13 +7961,37 @@ static void nvmtl_late_present(void) {
 - (BOOL)commitAndWaitUntilSubmitted {
     static int ws = -1;
     if (ws < 0) ws = (getprogname() && !strcmp(getprogname(), "WindowServer")) ? 1 : 0;
+    const uint64_t t0 = ws ? nvmtl_cbt_now() : 0;
     [self commit];
-    // nvmtl_ws_kernel_waits: the swap waits for this composite in NVAccel instead (nvmtl_ws_mark_pending at commit)
-    if (ws && !nvmtl_ws_kernel_waits()) [self waitUntilCompleted]; else [self waitUntilScheduled];
+    const uint64_t t1 = ws ? nvmtl_cbt_now() : 0;
+    // nvmtl_ws_kernel_waits: the swap waits for this composite in NVAccel instead (nvmtl_ws_mark_pending at commit).
+    // commit() has already queued the pending marks before returning, so WindowServer does not need to block its
+    // main thread again waiting for the submission worker's _wasScheduled/scheduled handlers.  NVMTL_WS_WAIT_SUBMITTED=1
+    // restores the old waitUntilScheduled behaviour.
+    if (ws) {
+        const int kw = nvmtl_ws_kernel_waits();
+        if (kw) {
+            static int wait_sub = -1;
+            if (wait_sub < 0) { const char *e = getenv("NVMTL_WS_WAIT_SUBMITTED"); wait_sub = e && e[0] == '1'; }
+            if (!wait_sub) {
+                nvmtl_ws_commit_timing(t1 - t0, nvmtl_cbt_now() - t1);
+                return self.status != MTLCommandBufferStatusError;
+            }
+            [self waitUntilScheduled];
+        } else {
+            [self waitUntilCompleted];
+        }
+        nvmtl_ws_commit_timing(t1 - t0, nvmtl_cbt_now() - t1);
+        return self.status != MTLCommandBufferStatusError;
+    }
+    [self waitUntilScheduled];
     return self.status != MTLCommandBufferStatusError;
 }
 - (void)commit {
     if (nvmtl_cbt_on() && !_cbtCommit) _cbtCommit = nvmtl_cbt_now();
+    // Surface-in copies recorded during this command buffer's encoding must reach the queue before the draws
+    // that sample them; one shared batch submit covers every changed surface in the frame.
+    nvmtl_vk_surface_copy_batch_flush();
     [self nvmtlSubmitWithEvents];
     // NVMTL_DEBUG_WAIT_EACH=1: every command buffer is waited for and its completion traced, so a GPU hang is pinned to
     // the command buffer (and the debug groups traced before it) that never finished. A diagnostic: it serialises the app.

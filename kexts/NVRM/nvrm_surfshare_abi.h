@@ -45,6 +45,12 @@ struct NVRMSurfShareRm {
     unsigned int hClient, hObject;
     unsigned int status;
 };
+enum {
+    NVRM_SS_PAGEOFF_SYNC  = 0,
+    NVRM_SS_PAGEOFF_BEGIN = 1,
+    NVRM_SS_PAGEOFF_WAIT  = 2,
+    NVRM_SS_PAGEOFF_ABORT = 3,
+};
 struct NVRMSurfPageoff {
     unsigned int version;
     unsigned int status;
@@ -53,5 +59,9 @@ struct NVRMSurfPageoff {
     unsigned long long pageCount;
     unsigned long long length;
     unsigned long long usec;
+    unsigned int op;
+    unsigned int slot;
+    unsigned int done;
+    unsigned int pad;
 };
 #endif

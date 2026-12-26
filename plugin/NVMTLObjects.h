@@ -55,6 +55,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
   uint32_t _baseSlice, _baseLevel;
   uint32_t _surfSeed, _surfGen; BOOL _surfSynced, _surfOwned;
   nvk_buffer _vramBuf; BOOL _vramOn;
+  BOOL _wsPrivOpt;   // a WindowServer read-only wrapper guessed private; promote to family VRAM once written
   nvk_image _surfaceLinear;   // shared linear publication image when _i is a tiled GPU copy
   nvk_buffer _hostPages;   // this surface's pages imported for the host copies (nvmtl_host_pages), kept while they hold
   BOOL _stex;
@@ -68,6 +69,10 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
 - (void)nvmtlSurfaceIn;
 - (BOOL)nvmtlSurfaceOut;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;
+// Record the tiled-GPU-image -> family-VRAM linear publication copy in this commit's Vulkan command buffer.
+- (BOOL)nvmtlSurfaceQueuePublishCopy:(nvk_cmdbuf *)commands;
+// copy=NO skips the synchronous tiled copy when the commit already embedded it in its GPU command buffer.
+- (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied copy:(BOOL)copy;
 @end
 @interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
   NSDictionary *_refl; NSDictionary *_airNames; NSArray *_arguments;
@@ -298,6 +303,8 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 - (NVMTLResSet *)nvmtlTakeAll;
 @end
 @interface NVMTLFunction () { @public NSString *_label; } @end
+// Cached per-function static-sampler / embedded-plan summary (NVMTLEmbedded.m). NULL until first use.
+@interface NVMTLFunction () { @public void *_embFast; } @end
 // machine code compiled ahead of time for this function (NVMTLSass.m), nil otherwise
 @interface NVMTLFunction () { @public id _sassKernel; } @end
 @interface NVMTLLibrary () { @public NSString *_label; } @end

@@ -274,6 +274,40 @@ static BOOL nvmtl_embedded_info_due(_Atomic uint64_t *counter) {
     return n <= 8 || (n && !(n & (n - 1)));
 }
 static _Atomic uint64_t nvmtl_embedded_empty_count, nvmtl_embedded_bound_count;
+typedef struct {
+    NSArray *statics;
+    NSArray<NVMTLEmbeddedPlan *> *embedded;
+    uint32_t keep;
+    uint32_t nstatic;
+    uint32_t fast_ok;
+    struct { uint32_t slot; NVMTLSamplerState * __unsafe_unretained s; } st[16];
+} NVMTLEmbFast;
+static NVMTLEmbFast *nvmtl_embedded_fast(NVMTLFunction *fn) {
+    NVMTLEmbFast *f = fn->_embFast;
+    if (f) return f;
+    @synchronized(fn) {
+        f = fn->_embFast;
+        if (f) return f;
+        NSArray<NSArray *> *statics = nvmtl_static_samplers_on() ? nvmtl_static_samplers(fn) : nil;
+        NSArray<NVMTLEmbeddedPlan *> *embedded = nvmtl_embedded_plan(fn);
+        f = (NVMTLEmbFast *)calloc(1, sizeof *f);
+        if (!f) return NULL;
+        f->statics = statics; f->embedded = embedded;
+        uint32_t keep = 0, k = 0;
+        for (NSArray *pair in statics) {
+            uint32_t slot = [pair[0] unsignedIntValue];
+            if (slot < 32) keep |= 1u << slot;
+            if (k < 16) { f->st[k].slot = slot; f->st[k].s = pair[1]; k++; }
+        }
+        for (NVMTLEmbeddedPlan *plan in embedded)
+            if (plan->wantSampler && plan->slot < 32) keep |= 1u << plan->slot;
+        f->keep = keep; f->nstatic = k;
+        f->fast_ok = (embedded.count == 0 && statics.count <= 16);
+        __sync_synchronize();
+        fn->_embFast = f;
+        return f;
+    }
+}
 static void nvmtl_clear_embedded_slot(NVMTLCommandBuffer *cb, uint32_t set, uint32_t slot, BOOL sampler) {
     if (sampler) nvmtl_vk_bind_parked_sampler(&cb->_c, set, slot, NULL);
     else {
@@ -284,13 +318,28 @@ static void nvmtl_clear_embedded_slot(NVMTLCommandBuffer *cb, uint32_t set, uint
 void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
 {
     if (!cb || !fn) return;
-    NSArray<NSArray *> *statics = nvmtl_static_samplers_on() ? nvmtl_static_samplers(fn) : nil;
-    NSArray<NVMTLEmbeddedPlan *> *embedded = nvmtl_embedded_plan(fn);
+    NVMTLEmbFast *fast = nvmtl_embedded_fast(fn);
+    if (fast && fast->fast_ok && cb->_c.emb_fast[set] == (void *)fast) return;
+    NSArray<NSArray *> *statics = fast ? fast->statics : (nvmtl_static_samplers_on() ? nvmtl_static_samplers(fn) : nil);
+    NSArray<NVMTLEmbeddedPlan *> *embedded = fast ? fast->embedded : nvmtl_embedded_plan(fn);
     // give the app back any sampler slot an earlier shader parked its own sampler in and this one leaves alone
-    uint32_t keep = 0;
-    for (NSArray *pair in statics) { uint32_t i = [pair[0] unsignedIntValue]; if (i < 32) keep |= 1u << i; }
-    for (NVMTLEmbeddedPlan *plan in embedded) if (plan->wantSampler && plan->slot < 32) keep |= 1u << plan->slot;
+    uint32_t keep = fast ? fast->keep : 0;
+    if (!fast) {
+        for (NSArray *pair in statics) { uint32_t i = [pair[0] unsignedIntValue]; if (i < 32) keep |= 1u << i; }
+        for (NVMTLEmbeddedPlan *plan in embedded) if (plan->wantSampler && plan->slot < 32) keep |= 1u << plan->slot;
+    }
     nvmtl_vk_parked_samplers_keep(&cb->_c, set, keep);
+    if (fast && fast->fast_ok) {
+        for (uint32_t k = 0; k < fast->nstatic; k++) {
+            NVMTLSamplerState *s = fast->st[k].s;
+            nvmtl_retain_resource(cb, s);
+            if (nvmtl_vk_bind_parked_sampler(&cb->_c, set, fast->st[k].slot, &s->_s))
+                nvlog("static sampler slot %u: bind FAILED", fast->st[k].slot);
+        }
+        __sync_synchronize();
+        cb->_c.emb_fast[set] = (void *)fast;
+        return;
+    }
     for (NSArray *pair in statics) {
         NVMTLSamplerState *s = pair[1];
         nvmtl_retain_resource(cb, s);
@@ -298,6 +347,7 @@ void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn
             nvlog("static sampler slot %@: bind FAILED", pair[0]);
     }
     if (!embedded.count) return;
+    cb->_c.emb_fast[set] = NULL;   // this shader can overwrite sampler slots another cached shader bound
     extern int nvmtl_vk_emb_same(nvk_cmdbuf *, uint32_t, const void *, const uint64_t *, uint32_t);
     extern void nvmtl_vk_emb_note(nvk_cmdbuf *, uint32_t, const void *, const uint64_t *, uint32_t);
     uint64_t embKey[480]; uint32_t embN = 0; BOOL embKeyed = embedded.count * 3 <= 480, embSurf = NO;
